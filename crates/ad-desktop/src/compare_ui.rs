@@ -1,7 +1,7 @@
 //! ADR-0068 Multi Compare interface: the mode buttons, ten coloured slots
 //! under the top bar, the bottom block and the Basic «Compare» button.
 use super::{Actions, ViewerUi};
-use crate::compare::{Arrangement, SLOT_COLORS, SLOTS, View};
+use crate::compare::{Arrangement, SLOT_COLORS, SLOTS, SubMode, View};
 use crate::icons::Icon;
 use egui::{Color32, RichText};
 
@@ -157,53 +157,73 @@ impl ViewerUi {
             .resizable(false)
             .show(root, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // Sub-modes: «В линейку» works; the others come next.
-                    for (icon, label, hint, ready) in [
+                    // Sub-modes: «Вьюпорты» and «В линейку»; «Свободный» next.
+                    #[cfg(test)]
+                    self.submode_rects.clear();
+                    for (icon, label, hint, submode) in [
                         (
                             Icon::Camera,
                             "Вьюпорты",
-                            "Каждая модель в своём вьюпорте — следующий шаг",
-                            false,
+                            "Каждая модель в своём вьюпорте со своей камерой",
+                            Some(SubMode::Viewports),
                         ),
                         (
                             Icon::Radar,
                             "В линейку",
                             "Все модели в одной сцене: линия, квадрат или круг",
-                            true,
+                            Some(SubMode::Lineup),
                         ),
                         (
                             Icon::Waypoint,
                             "Свободный",
                             "Свободная расстановка по полу — следующие шаги",
-                            false,
+                            None,
                         ),
                     ] {
                         let response = ui.add_enabled(
-                            ready,
+                            submode.is_some(),
                             self.icons
                                 .button(icon, 22., label)
-                                .selected(ready)
+                                .selected(submode == Some(view.submode))
                                 .corner_radius(10.),
                         );
-                        if ready {
-                            response.on_hover_text(hint);
-                        } else {
+                        let Some(submode) = submode else {
                             response.on_disabled_hover_text(hint);
+                            continue;
+                        };
+                        let response = response.on_hover_text(hint);
+                        #[cfg(test)]
+                        self.submode_rects.push((submode, response.rect));
+                        if response.clicked() && submode != view.submode {
+                            actions.compare_submode = Some(submode);
                         }
                     }
                     ui.separator();
-                    for (arrangement, label, hint) in [
-                        (Arrangement::Line, "Линия", "Модели в одну линию"),
-                        (Arrangement::Square, "Квадрат", "Модели сеткой, почти квадратом"),
-                        (Arrangement::Circle, "Круг", "Модели по кругу"),
-                    ] {
-                        let response = ui
-                            .add(egui::Button::selectable(view.arrangement == arrangement, label))
-                            .on_hover_text(hint);
+                    if view.submode == SubMode::Viewports {
+                        let sync = ui
+                            .add(egui::Button::selectable(view.sync_cameras, "Синхронная камера"))
+                            .on_hover_text("Вращение, сдвиг и приближение в одном вьюпорте повторяются во всех");
                         #[cfg(test)]
-                        self.arrangement_rects.push((arrangement, response.rect));
-                        if response.clicked() {
-                            actions.compare_arrangement = Some(arrangement);
+                        {
+                            self.sync_rect = sync.rect;
+                        }
+                        if sync.clicked() {
+                            actions.compare_sync = Some(!view.sync_cameras);
+                        }
+                    } else {
+                        for (arrangement, label, hint) in [
+                            (Arrangement::Line, "Линия", "Модели в одну линию"),
+                            (Arrangement::Square, "Квадрат", "Модели сеткой, почти квадратом"),
+                            (Arrangement::Circle, "Круг", "Модели по кругу"),
+                        ] {
+                            let response = ui
+                                .add(egui::Button::selectable(view.arrangement == arrangement, label))
+                                .on_hover_text(hint);
+                            #[cfg(test)]
+                            self.arrangement_rects.push((arrangement, response.rect));
+                            if response.clicked() {
+                                actions.compare_arrangement = Some(arrangement);
+                            }
                         }
                     }
                     let height = ui
@@ -231,6 +251,58 @@ impl ViewerUi {
                     });
                 });
             });
+    }
+
+    /// «Вьюпорты»: the model's name in its slot colour at the top of each
+    /// viewport and a thin frame around it (the cells match the renderer's).
+    pub(super) fn viewport_labels(&mut self, root: &egui::Ui, view: &View) {
+        if view.submode != SubMode::Viewports {
+            return;
+        }
+        let models: Vec<(usize, &str)> = view
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| entry.as_ref().map(|e| (slot, e.name.as_str())))
+            .collect();
+        let scene = self.scene;
+        let cells = crate::compare::viewport_grid(
+            models.len(),
+            [scene.min.x, scene.min.y, scene.width(), scene.height()],
+            crate::compare::VIEWPORT_GAP,
+        );
+        let painter = root.painter().with_clip_rect(scene);
+        for ((slot, name), cell) in models.into_iter().zip(cells) {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(cell[0], cell[1]),
+                egui::vec2(cell[2], cell[3]),
+            );
+            let [r, g, b] = SLOT_COLORS[slot % SLOTS];
+            let colour = Color32::from_rgb(r, g, b);
+            painter.rect_stroke(
+                rect,
+                4.,
+                egui::Stroke::new(if view.shown == Some(slot) { 2. } else { 1. }, colour),
+                egui::StrokeKind::Inside,
+            );
+            let galley = painter.layout(
+                name.to_owned(),
+                egui::FontId::proportional(13.),
+                Color32::from_rgb(245, 246, 250),
+                (rect.width() - 24.).max(20.),
+            );
+            let plate = egui::Rect::from_min_size(
+                rect.min + egui::vec2(6., 6.),
+                galley.size() + egui::vec2(16., 6.),
+            )
+            .intersect(rect);
+            painter.rect_filled(
+                plate,
+                plate.height() / 2.,
+                Color32::from_rgba_unmultiplied(r, g, b, 170),
+            );
+            painter.galley(plate.min + egui::vec2(8., 3.), galley, Color32::WHITE);
+        }
     }
 
     /// Basic: the «Compare» button at the bottom-left of the viewport.

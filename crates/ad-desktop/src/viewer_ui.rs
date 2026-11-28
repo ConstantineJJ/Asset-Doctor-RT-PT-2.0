@@ -103,6 +103,8 @@ pub struct Actions {
     pub compare_remove: Option<usize>,
     pub compare_arrangement: Option<crate::compare::Arrangement>,
     pub compare_same_height: Option<bool>,
+    pub compare_submode: Option<crate::compare::SubMode>,
+    pub compare_sync: Option<bool>,
     pub fit: bool,
     pub cancel: bool,
     /// Start a read-only repair preview for this source primitive.
@@ -318,6 +320,10 @@ pub struct ViewerUi {
     arrangement_rects: Vec<(crate::compare::Arrangement, egui::Rect)>,
     #[cfg(test)]
     same_height_rect: egui::Rect,
+    #[cfg(test)]
+    submode_rects: Vec<(crate::compare::SubMode, egui::Rect)>,
+    #[cfg(test)]
+    sync_rect: egui::Rect,
     pub context: egui::Context,
     input: Option<egui_winit::State>,
     pub show_tree: bool,
@@ -576,6 +582,10 @@ impl Default for ViewerUi {
             arrangement_rects: Vec::new(),
             #[cfg(test)]
             same_height_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            submode_rects: Vec::new(),
+            #[cfg(test)]
+            sync_rect: egui::Rect::NOTHING,
             context,
             input: None,
             show_tree: false,
@@ -1816,6 +1826,9 @@ impl ViewerUi {
                     self.playback_bar(&context,asset,&mut actions);
                     self.compare_button(&context,&mut actions);
                 } else {
+                    if let Some(view)=compare.as_ref() {
+                        self.viewport_labels(root,view);
+                    }
                     self.strip_rect=egui::Rect::NOTHING;
                     self.corner_rect=egui::Rect::NOTHING;
                     self.bar_rect=egui::Rect::NOTHING;
@@ -2307,6 +2320,8 @@ mod tests {
             slots: (0..crate::compare::SLOTS).map(|_| None).collect(),
             shown: Some(0),
             queued: 1,
+            submode: crate::compare::SubMode::Lineup,
+            sync_cameras: false,
             arrangement: crate::compare::Arrangement::Line,
             same_height: false,
         };
@@ -2354,6 +2369,27 @@ mod tests {
         let height = ui.same_height_rect;
         let actions = click(&mut ui, None, height, size);
         assert_eq!(actions.compare_same_height, Some(true));
+        // «Вьюпорты»: chosen from the block; there, «Синхронная камера»
+        // takes the place of the arrangements.
+        let viewports = ui
+            .submode_rects
+            .iter()
+            .find(|(m, _)| *m == crate::compare::SubMode::Viewports)
+            .unwrap()
+            .1;
+        let actions = click(&mut ui, None, viewports, size);
+        assert_eq!(
+            actions.compare_submode,
+            Some(crate::compare::SubMode::Viewports)
+        );
+        if let Some(view) = ui.compare.as_mut() {
+            view.submode = crate::compare::SubMode::Viewports;
+        }
+        warm(&mut ui, None, size);
+        assert!(ui.arrangement_rects.is_empty());
+        let sync = ui.sync_rect;
+        let actions = click(&mut ui, None, sync, size);
+        assert_eq!(actions.compare_sync, Some(true));
         // The Basic mode button asks to go back.
         let basic = ui.mode_rects.iter().find(|(c, _)| !c).unwrap().1;
         let actions = click(&mut ui, None, basic, size);

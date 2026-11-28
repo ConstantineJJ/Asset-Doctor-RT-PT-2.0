@@ -69,7 +69,11 @@ hotfixes.
     line, a square or a circle; «Одна высота» scales every model (view
     only) to the same height. Light, shadows and the SkyBox apply to all.
     A click on a slot turns the camera to that model; **F** frames them all.
-  - The «Вьюпорты» and «Свободный» sub-modes come next.
+  - «Вьюпорты» (viewports): each model in its own part of the window (two
+    side by side, four in quarters, up to 5 × 2), each with its own camera;
+    «Синхронная камера» repeats a turn, move or zoom in every viewport. The
+    panorama background and shadows are off there.
+  - The «Свободный» sub-mode comes next.
 - **Mouse (ADR-0043, defaults).**
   - Left button selects and drags objects; right button opens the context
     menu.

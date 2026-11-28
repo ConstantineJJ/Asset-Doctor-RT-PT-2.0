@@ -97,6 +97,13 @@ impl Camera {
         self.yaw = (self.yaw - dx * 0.005) % std::f32::consts::TAU;
         self.pitch = (self.pitch + dy * 0.005).clamp(-1.5, 1.5);
     }
+    /// ADR-0068 synchronous cameras: the same turn as another camera (its
+    /// own centre and zoom stay).
+    pub fn copy_orientation(&mut self, other: &Camera) {
+        self.yaw = other.yaw;
+        self.pitch = other.pitch;
+        self.ortho = other.ortho;
+    }
     /// A fixed view around the current centre and zoom.
     pub fn set_view(&mut self, view: View) {
         let (yaw, pitch, ortho) = view.angles();

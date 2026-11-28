@@ -24,6 +24,8 @@ pub const SLOT_COLORS: [[u8; 3]; SLOTS] = [
 /// Starting CPU budget of all Compare models together (ADR-0068 §2), to be
 /// tuned after measuring the owner's models.
 pub const CPU_BUDGET: u64 = 16 << 30;
+/// Gap between «Вьюпорты» cells, in interface points.
+pub const VIEWPORT_GAP: f32 = 4.;
 /// Compare documents get ids far above Basic import tickets, so a Compare
 /// model never shares a document id (picking, Work-Tree, GPU scene tag)
 /// with a Basic one.
@@ -45,6 +47,16 @@ pub struct Entry {
     pub holder: Holder,
 }
 
+/// Compare sub-modes (owner 2026-11-28); «Свободный» comes later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubMode {
+    /// Every model in its own viewport with its own camera.
+    Viewports,
+    /// Every model in one scene on a shared floor.
+    #[default]
+    Lineup,
+}
+
 /// «В линейку» arrangements (owner 2026-11-28).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Arrangement {
@@ -57,6 +69,9 @@ pub enum Arrangement {
 pub struct Compare {
     pub slots: Vec<Option<Entry>>,
     pub shown: Option<usize>,
+    pub submode: SubMode,
+    /// Viewports: every camera follows the same gestures.
+    pub sync_cameras: bool,
     pub arrangement: Arrangement,
     /// Auto-height: every model scaled (view only) to the same height.
     pub same_height: bool,
@@ -100,6 +115,8 @@ impl Compare {
         Self {
             slots: (0..SLOTS).map(|_| None).collect(),
             shown: None,
+            submode: SubMode::Lineup,
+            sync_cameras: false,
             arrangement: Arrangement::Line,
             same_height: false,
             gpu_budget: u64::MAX,
@@ -270,27 +287,7 @@ pub fn gpu_accounted_bytes(asset: &PreparedAsset) -> u64 {
 /// is put with its bottom centre on the floor point of its place; with
 /// `same_height` all get the mean height. Input order is kept.
 pub fn arrange(bounds: &[Bounds], arrangement: Arrangement, same_height: bool) -> Vec<ScenePlace> {
-    let heights: Vec<f32> = bounds.iter().map(|b| b.max[1] - b.min[1]).collect();
-    let usable: Vec<f32> = heights
-        .iter()
-        .copied()
-        .filter(|h| h.is_finite() && *h > 1e-6)
-        .collect();
-    let target = if usable.is_empty() {
-        1.
-    } else {
-        usable.iter().sum::<f32>() / usable.len() as f32
-    };
-    let scales: Vec<f32> = heights
-        .iter()
-        .map(|&h| {
-            if same_height && h.is_finite() && h > 1e-6 {
-                target / h
-            } else {
-                1.
-            }
-        })
-        .collect();
+    let scales = scales(bounds, same_height);
     // Footprint after scaling (X width, Z depth) and a gap between models.
     let sizes: Vec<(f32, f32)> = bounds
         .iter()
@@ -355,11 +352,23 @@ pub fn arrange(bounds: &[Bounds], arrangement: Arrangement, same_height: bool) -
             }
         }
     };
+    stand(bounds, &scales, &spots)
+}
+
+/// ADR-0068 «Вьюпорты»: every model alone, its bottom centre at the origin
+/// (with «Одна высота» the same scale as in the lineup).
+pub fn arrange_apart(bounds: &[Bounds], same_height: bool) -> Vec<ScenePlace> {
+    let scales = scales(bounds, same_height);
+    stand(bounds, &scales, &vec![[0., 0.]; bounds.len()])
+}
+
+/// Each model's bottom centre on its floor spot, scaled.
+fn stand(bounds: &[Bounds], scales: &[f32], spots: &[[f32; 2]]) -> Vec<ScenePlace> {
     bounds
         .iter()
-        .zip(&scales)
+        .zip(scales)
         .zip(spots)
-        .map(|((b, &s), [x, z])| {
+        .map(|((b, &s), &[x, z])| {
             let bottom = [
                 (b.min[0] + b.max[0]) / 2.,
                 b.min[1],
@@ -375,6 +384,57 @@ pub fn arrange(bounds: &[Bounds], arrangement: Arrangement, same_height: bool) -
             } else {
                 ScenePlace::default()
             }
+        })
+        .collect()
+}
+
+/// «Одна высота»: every model scaled to the mean height (flat ones keep 1).
+fn scales(bounds: &[Bounds], same_height: bool) -> Vec<f32> {
+    let heights: Vec<f32> = bounds.iter().map(|b| b.max[1] - b.min[1]).collect();
+    let usable: Vec<f32> = heights
+        .iter()
+        .copied()
+        .filter(|h| h.is_finite() && *h > 1e-6)
+        .collect();
+    let target = if usable.is_empty() {
+        1.
+    } else {
+        usable.iter().sum::<f32>() / usable.len() as f32
+    };
+    heights
+        .iter()
+        .map(|&h| {
+            if same_height && h.is_finite() && h > 1e-6 {
+                target / h
+            } else {
+                1.
+            }
+        })
+        .collect()
+}
+
+/// ADR-0068 «Вьюпорты»: cells for `n` models in `rect` (x, y, width,
+/// height): one row up to three models, then two rows (2 → halves,
+/// 4 → quarters, 6 → 3 × 2, 10 → 5 × 2); a short last row is centred.
+pub fn viewport_grid(n: usize, rect: [f32; 4], gap: f32) -> Vec<[f32; 4]> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let rows = if n <= 3 { 1 } else { 2 };
+    let columns = n.div_ceil(rows);
+    let width = ((rect[2] - gap * (columns - 1) as f32) / columns as f32).max(1.);
+    let height = ((rect[3] - gap * (rows - 1) as f32) / rows as f32).max(1.);
+    (0..n)
+        .map(|i| {
+            let (row, column) = (i / columns, i % columns);
+            let in_row = (n - row * columns).min(columns);
+            let shift = (columns - in_row) as f32 * (width + gap) / 2.;
+            [
+                rect[0] + shift + column as f32 * (width + gap),
+                rect[1] + row as f32 * (height + gap),
+                width,
+                height,
+            ]
         })
         .collect()
 }
@@ -424,6 +484,8 @@ pub struct View {
     pub slots: Vec<Option<SlotView>>,
     pub shown: Option<usize>,
     pub queued: usize,
+    pub submode: SubMode,
+    pub sync_cameras: bool,
     pub arrangement: Arrangement,
     pub same_height: bool,
 }
@@ -448,6 +510,8 @@ impl Compare {
                 .collect(),
             shown: self.shown,
             queued: self.queued(),
+            submode: self.submode,
+            sync_cameras: self.sync_cameras,
             arrangement: self.arrangement,
             same_height: self.same_height,
         }
@@ -546,6 +610,51 @@ mod tests {
         let one = arrange(&boxes[..1], Arrangement::Circle, false);
         let q = placed_bounds(&boxes[0], &one[0]);
         assert!(((q.min[0] + q.max[0]) / 2.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn viewport_grid_splits_like_the_owner_described() {
+        let rect = [0., 0., 1000., 600.];
+        let shape = |n: usize| {
+            let cells = viewport_grid(n, rect, 0.);
+            let rows: std::collections::BTreeSet<i32> = cells.iter().map(|c| c[1] as i32).collect();
+            (rows.len(), cells.iter().filter(|c| c[1] == 0.).count())
+        };
+        assert_eq!(shape(1), (1, 1));
+        assert_eq!(shape(2), (1, 2), "two: side by side");
+        assert_eq!(shape(4), (2, 2), "four: quarters");
+        assert_eq!(shape(6), (2, 3));
+        assert_eq!(shape(10), (2, 5));
+        // Every cell inside the rectangle, none overlapping; a short last
+        // row is centred.
+        for n in 1..=10 {
+            let cells = viewport_grid(n, [10., 20., 1000., 600.], 4.);
+            assert_eq!(cells.len(), n);
+            for (i, a) in cells.iter().enumerate() {
+                assert!(a[0] >= 10. - 1e-3 && a[0] + a[2] <= 1010. + 1e-3);
+                assert!(a[1] >= 20. - 1e-3 && a[1] + a[3] <= 620. + 1e-3);
+                for b in &cells[i + 1..] {
+                    let apart = a[0] + a[2] <= b[0] + 1e-3
+                        || b[0] + b[2] <= a[0] + 1e-3
+                        || a[1] + a[3] <= b[1] + 1e-3
+                        || b[1] + b[3] <= a[1] + 1e-3;
+                    assert!(apart, "{n}: {a:?} {b:?}");
+                }
+            }
+        }
+        let five = viewport_grid(5, rect, 0.);
+        assert!((five[3][0] - 1000. / 6.).abs() < 1e-3, "{five:?}");
+    }
+
+    #[test]
+    fn apart_puts_every_model_on_the_origin() {
+        let boxes = [cube([5., 2., 5.], 1., 1.), cube([-3., -1., 0.], 2., 3.)];
+        for (b, p) in boxes.iter().zip(arrange_apart(&boxes, true)) {
+            let q = placed_bounds(b, &p);
+            assert!(q.min[1].abs() < 1e-5);
+            assert!(((q.min[0] + q.max[0]) / 2.).abs() < 1e-5);
+            assert!((q.max[1] - q.min[1] - 2.).abs() < 1e-5, "one height");
+        }
     }
 
     #[test]

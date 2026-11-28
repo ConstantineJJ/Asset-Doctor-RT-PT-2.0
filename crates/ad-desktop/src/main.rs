@@ -268,6 +268,14 @@ struct App {
     compare_arrangement: Option<compare::Arrangement>,
     compare_same_height: Option<bool>,
     compare_fit: bool,
+    /// ADR-0068 «Вьюпорты»: a camera per slot, requests from the interface,
+    /// the slot a camera drag started in and the cells of the last frame
+    /// (window pixels).
+    compare_cameras: Vec<Camera>,
+    compare_submode: Option<compare::SubMode>,
+    compare_sync: Option<bool>,
+    compare_drag_slot: Option<usize>,
+    compare_cells: Vec<(usize, [f32; 4])>,
     /// Smoke: files added to Compare after the Basic import, and its stage.
     smoke_compare: Vec<PathBuf>,
     compare_smoke: Option<u8>,
@@ -661,7 +669,14 @@ impl App {
             }
         }
         let bounds: Vec<ad_document::Bounds> = models.iter().map(|m| m.2).collect();
-        let places = compare::arrange(&bounds, self.compare.arrangement, self.compare.same_height);
+        let places = match self.compare.submode {
+            compare::SubMode::Viewports => {
+                compare::arrange_apart(&bounds, self.compare.same_height)
+            }
+            compare::SubMode::Lineup => {
+                compare::arrange(&bounds, self.compare.arrangement, self.compare.same_height)
+            }
+        };
         models
             .into_iter()
             .zip(places)
@@ -675,6 +690,73 @@ impl App {
                 )
             })
             .collect()
+    }
+    fn in_viewports(&self) -> bool {
+        self.parked.is_some() && self.compare.submode == compare::SubMode::Viewports
+    }
+    /// The model whose viewport is under a window position (pixels).
+    fn viewport_slot_at(&self, x: f64, y: f64) -> Option<usize> {
+        let (x, y) = (x as f32, y as f32);
+        self.compare_cells
+            .iter()
+            .find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
+            .map(|(slot, _)| *slot)
+    }
+    /// A camera gesture in «Вьюпорты»: every camera when they are
+    /// synchronous, otherwise the one of the viewport the gesture started in.
+    fn move_viewport_cameras(&mut self, gesture: impl Fn(&mut Camera, f32)) {
+        for (slot, cell) in &self.compare_cells {
+            if self.compare.sync_cameras || self.compare_drag_slot == Some(*slot) {
+                gesture(&mut self.compare_cameras[*slot], cell[3]);
+            }
+        }
+    }
+    /// «Вьюпорты»: a viewport per model for this frame (window pixels).
+    fn compare_viewports(
+        &mut self,
+        scene: Option<ad_render_vulkan::ui::ViewportRect>,
+    ) -> Vec<ad_render_vulkan::renderer::CompareViewport> {
+        self.compare_cells.clear();
+        let Some(scene) = scene.filter(|_| self.in_viewports()) else {
+            return Vec::new();
+        };
+        let layout = self.compare_layout();
+        let cells = compare::viewport_grid(
+            layout.len(),
+            [
+                scene.x as f32,
+                scene.y as f32,
+                scene.width as f32,
+                scene.height as f32,
+            ],
+            compare::VIEWPORT_GAP * self.ui.context.pixels_per_point(),
+        );
+        let mut viewports = Vec::new();
+        for ((slot, document, bounds, _, _), cell) in layout.into_iter().zip(cells) {
+            self.compare_cells.push((slot, cell));
+            let rect = ad_render_vulkan::ui::ViewportRect {
+                x: cell[0].max(0.).round() as u32,
+                y: cell[1].max(0.).round() as u32,
+                width: cell[2].max(1.).round() as u32,
+                height: cell[3].max(1.).round() as u32,
+            };
+            let camera = &self.compare_cameras[slot];
+            let view_projection = camera.matrix(rect.width, rect.height);
+            viewports.push(ad_render_vulkan::renderer::CompareViewport {
+                rect,
+                document,
+                view_projection,
+                inverse_view_projection: glam::Mat4::from_cols_array_2d(&view_projection)
+                    .inverse()
+                    .to_cols_array_2d(),
+                eye: camera.eye(rect.width, rect.height),
+                grid: self.ui.floor.and_then(|theme| {
+                    ad_render_vulkan::grid::grid_for_bounds(bounds.min, bounds.max)
+                        .map(|grid| ad_render_vulkan::grid::GridSettings { theme, ..grid })
+                }),
+            });
+        }
+        viewports
     }
     /// All Compare models where they stand.
     fn compare_bounds(&self) -> Option<ad_document::Bounds> {
@@ -725,10 +807,21 @@ impl App {
             // Work-Tree marks belong to Basic.
             renderer.set_draw_overrides(Vec::new());
         }
-        if std::mem::take(&mut self.compare_fit)
-            && let Some(bounds) = self.compare_bounds()
-        {
-            self.camera.fit(bounds);
+        if std::mem::take(&mut self.compare_fit) {
+            if let Some(bounds) = self.compare_bounds() {
+                self.camera.fit(bounds);
+            }
+            for (slot, _, bounds, _, _) in self.compare_layout() {
+                self.compare_cameras[slot].fit(bounds);
+            }
+            if self.compare.sync_cameras
+                && let Some(first) = self.first_slot()
+            {
+                let lead = self.compare_cameras[first].clone();
+                for camera in &mut self.compare_cameras {
+                    camera.copy_orientation(&lead);
+                }
+            }
         }
         Ok(())
     }
@@ -835,6 +928,22 @@ impl App {
             self.compare_fit = true;
             eprintln!("compare_arrangement {arrangement:?}");
         }
+        if let Some(submode) = self.compare_submode.take() {
+            self.compare.submode = submode;
+            self.compare_fit = true;
+            eprintln!("compare_submode {submode:?}");
+        }
+        if let Some(sync) = self.compare_sync.take() {
+            self.compare.sync_cameras = sync;
+            // The cameras take the turn of the first model's camera.
+            if sync && let Some(first) = self.first_slot() {
+                let lead = self.compare_cameras[first].clone();
+                for camera in &mut self.compare_cameras {
+                    camera.copy_orientation(&lead);
+                }
+            }
+            eprintln!("compare_sync_cameras {sync}");
+        }
         if let Some(same) = self.compare_same_height.take() {
             self.compare.same_height = same;
             self.compare_fit = true;
@@ -911,7 +1020,29 @@ impl App {
                 }
                 self.compare_smoke = Some(step + 1);
             }
+            // «Вьюпорты» with synchronous cameras: a viewport per model.
             Some(4) if frames.is_multiple_of(4) => {
+                self.compare_submode = Some(compare::SubMode::Viewports);
+                self.compare_sync = Some(true);
+                self.compare_smoke = Some(6);
+            }
+            Some(6) if frames.is_multiple_of(4) => {
+                let viewports = self
+                    .renderer
+                    .as_ref()
+                    .map_or(0, Renderer::compare_viewports);
+                eprintln!(
+                    "compare_smoke viewports={viewports} cells={} sync={}",
+                    self.compare_cells.len(),
+                    self.compare.sync_cameras
+                );
+                if viewports != self.compare.count() {
+                    return Err("Compare smoke: not one viewport per model".into());
+                }
+                self.compare_submode = Some(compare::SubMode::Lineup);
+                self.compare_smoke = Some(7);
+            }
+            Some(7) if frames.is_multiple_of(4) => {
                 // Edits and saving are refused in Compare.
                 if self.request_edit(EditKind::Undo) {
                     return Err("Compare smoke: an edit started in Compare".into());
@@ -3675,6 +3806,9 @@ impl App {
             draws.dedup();
             (m.to_cols_array_2d(), draws)
         });
+        // ADR-0068 «Вьюпорты»: one viewport per model (none otherwise).
+        let compare_viewports = self.compare_viewports(frame.scene);
+        let viewports_on = !compare_viewports.is_empty();
         // ADR-0068: in Compare the floor and the shadow cover every model.
         let compare_bounds = if self.parked.is_some() {
             self.compare_bounds()
@@ -3727,10 +3861,12 @@ impl App {
         });
         renderer.set_grid(floor_grid);
         // ADR-0044: lamp shadow fitted to the model and its shadow on the floor.
+        renderer.set_compare_viewports(compare_viewports);
+        // Owner 2026-11-28: no shadows in «Вьюпорты» for now.
         renderer.set_shadow(
             self.current
                 .as_ref()
-                .filter(|_| self.ui.shadows)
+                .filter(|_| self.ui.shadows && !viewports_on)
                 .and_then(|asset| {
                     // Point lamp: a perspective shadow from the lamp itself.
                     let (centre, radius) = lamp_frame?;
@@ -3983,6 +4119,12 @@ impl App {
         }
         if actions.compare_same_height.is_some() {
             self.compare_same_height = actions.compare_same_height;
+        }
+        if actions.compare_submode.is_some() {
+            self.compare_submode = actions.compare_submode;
+        }
+        if actions.compare_sync.is_some() {
+            self.compare_sync = actions.compare_sync;
         }
         if actions.save {
             self.pending_overwrite = true;
@@ -4445,6 +4587,8 @@ impl ApplicationHandler for App {
                     } else if inside && let Some(drag) = self.ui.bindings.drag(button, chord.mods) {
                         self.mouse = Some(button);
                         self.mouse_drag = Some(drag);
+                        self.compare_drag_slot =
+                            self.cursor.and_then(|(x, y)| self.viewport_slot_at(x, y));
                     } else if inside && button == MouseButton::Left && !on_gizmo {
                         // The left button is the cursor: a click selects, a
                         // drag on an object moves it (the whole selection
@@ -4549,6 +4693,12 @@ impl ApplicationHandler for App {
                     let dx = (position.x - x) as f32;
                     let dy = (position.y - y) as f32;
                     match self.mouse_drag {
+                        Some(input::Action::Orbit) if self.in_viewports() => {
+                            self.move_viewport_cameras(|camera, _| camera.orbit(dx, dy));
+                        }
+                        Some(input::Action::Pan) if self.in_viewports() => {
+                            self.move_viewport_cameras(|camera, height| camera.pan(dx, dy, height));
+                        }
                         Some(input::Action::Orbit) => self.camera.orbit(dx, dy),
                         Some(input::Action::Pan) => {
                             self.camera.pan(dx, dy, self.ui.camera_height())
@@ -4605,12 +4755,18 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 80.0,
                 };
                 let inside = self.cursor.is_some_and(|(x, y)| self.ui.camera_at(x, y));
-                if !consumed && inside {
-                    self.camera.zoom(if self.ui.bindings.invert_zoom {
-                        -steps
-                    } else {
-                        steps
-                    });
+                let steps = if self.ui.bindings.invert_zoom {
+                    -steps
+                } else {
+                    steps
+                };
+                if !consumed && inside && self.in_viewports() {
+                    self.compare_drag_slot =
+                        self.cursor.and_then(|(x, y)| self.viewport_slot_at(x, y));
+                    self.move_viewport_cameras(|camera, _| camera.zoom(steps));
+                    self.compare_drag_slot = None;
+                } else if !consumed && inside {
+                    self.camera.zoom(steps);
                 }
                 Ok(())
             }
@@ -5159,6 +5315,11 @@ fn run() -> GpuResult<()> {
         compare_arrangement: None,
         compare_same_height: None,
         compare_fit: false,
+        compare_cameras: (0..compare::SLOTS).map(|_| Camera::default()).collect(),
+        compare_submode: None,
+        compare_sync: None,
+        compare_drag_slot: None,
+        compare_cells: Vec::new(),
         smoke_compare,
         compare_smoke: None,
         failed_replacement_preserved: false,

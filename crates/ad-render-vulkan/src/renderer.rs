@@ -75,6 +75,17 @@ pub const TINT_ALPHA: f32 = 0.45;
 /// ADR-0041 drag preview: view-projection including the preview transform,
 /// the eye and the lamp direction in the previewed model's frame.
 pub type ModelPreview = ([[f32; 4]; 4], [f32; 3], [f32; 3]);
+/// ADR-0068 Viewports: one Compare model in its own part of the window,
+/// seen by its own camera, with its own floor.
+#[derive(Clone, Copy, Debug)]
+pub struct CompareViewport {
+    pub rect: ViewportRect,
+    pub document: DocumentId,
+    pub view_projection: [[f32; 4]; 4],
+    pub inverse_view_projection: [[f32; 4]; 4],
+    pub eye: [f32; 3],
+    pub grid: Option<crate::grid::GridSettings>,
+}
 /// Shadow pass push constants: light matrix, then the scene's place.
 #[repr(C)]
 struct ShadowPush {
@@ -143,6 +154,8 @@ pub struct Renderer {
     primary_hidden: bool,
     primary_place: ScenePlace,
     extras: Vec<(DocumentId, GpuScene, ScenePlace)>,
+    /// ADR-0068 Viewports (empty: one view of every scene).
+    viewports: Vec<CompareViewport>,
     /// ADR-0066: frames whose vertices the skinning pass wrote.
     pub skin_frames: u64,
     scene_fault: Option<SceneFault>,
@@ -227,6 +240,7 @@ impl Renderer {
             primary_hidden: false,
             primary_place: ScenePlace::default(),
             extras: Vec::new(),
+            viewports: Vec::new(),
             skin_frames: 0,
             scene_fault: None,
             sample_textures: true,
@@ -427,6 +441,27 @@ impl Renderer {
                 entry.2 = *place;
             }
         }
+    }
+    /// ADR-0068 Viewports: each model in its own rectangle with its own
+    /// camera (at most ten; empty for the normal single view).
+    pub fn set_compare_viewports(&mut self, viewports: Vec<CompareViewport>) {
+        self.viewports = viewports
+            .into_iter()
+            .filter(|v| {
+                v.rect.width > 0
+                    && v.rect.height > 0
+                    && v.view_projection.iter().flatten().all(|x| x.is_finite())
+                    && v.inverse_view_projection
+                        .iter()
+                        .flatten()
+                        .all(|x| x.is_finite())
+                    && v.eye.iter().all(|x| x.is_finite())
+            })
+            .take(crate::frame::MAX_VIEWPORTS)
+            .collect();
+    }
+    pub fn compare_viewports(&self) -> usize {
+        self.viewports.len()
     }
     /// Device-local memory of the GPU (largest device-local heap).
     pub fn device_local_bytes(&self) -> u64 {
@@ -803,6 +838,16 @@ impl Renderer {
                         |p| p.0,
                     ),
                     light_position: self.lamp_position.unwrap_or([0.; 4]),
+                    viewport_view_projection: std::array::from_fn(|i| {
+                        self.viewports
+                            .get(i)
+                            .map_or([[0.; 4]; 4], |v| v.view_projection)
+                    }),
+                    viewport_eye: std::array::from_fn(|i| {
+                        self.viewports
+                            .get(i)
+                            .map_or([0.; 4], |v| [v.eye[0], v.eye[1], v.eye[2], 1.])
+                    }),
                     light_color: if self.lighting.enabled {
                         let [r, g, b] = self.lighting.color.map(crate::sky::srgb_to_linear);
                         [r, g, b, 1.]
@@ -1028,171 +1073,391 @@ impl Renderer {
                     .clear_values(&clear),
                 vk::SubpassContents::INLINE,
             );
-            if let (false, Some(rect)) = (drawn.is_empty(), scene_rect) {
+            // ADR-0068: the views of this frame — the whole scene rectangle,
+            // or one Compare viewport per model (index, rect, floor matrix,
+            // sky, only this document, floor).
+            let surface = SurfaceSize {
+                width: chain.extent.width,
+                height: chain.extent.height,
+            };
+            #[allow(clippy::type_complexity)]
+            let views: Vec<(
+                f32,
+                ViewportRect,
+                [[f32; 4]; 4],
+                Option<crate::sky::SkySettings>,
+                Option<DocumentId>,
+                Option<crate::grid::GridSettings>,
+            )> = if self.viewports.is_empty() {
+                scene_rect
+                    .map(|rect| (0., rect, self.view_projection, self.sky, None, self.grid))
+                    .into_iter()
+                    .collect()
+            } else {
+                self.viewports
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| {
+                        let rect = v.rect.clipped(&surface)?;
+                        // The panorama stays off in the small viewports.
+                        let sky = self.sky.map(|s| crate::sky::SkySettings {
+                            inverse_view_projection: v.inverse_view_projection,
+                            panorama: None,
+                            ..s
+                        });
+                        Some((
+                            (i + 1) as f32,
+                            rect,
+                            v.view_projection,
+                            sky,
+                            Some(v.document),
+                            v.grid,
+                        ))
+                    })
+                    .collect()
+            };
+            if !drawn.is_empty() && !views.is_empty() {
                 let pipeline = chain
                     .pipeline
                     .as_ref()
                     .expect("Renderable swapchain owns mesh pipeline");
-                device.cmd_bind_pipeline(
-                    self.command,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    pipeline.handle,
-                );
-                device.cmd_set_viewport(
-                    self.command,
-                    0,
-                    &[vk::Viewport {
-                        x: rect.x as f32,
-                        y: rect.y as f32,
-                        width: rect.width as f32,
-                        height: rect.height as f32,
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    }],
-                );
-                device.cmd_set_scissor(
-                    self.command,
-                    0,
-                    &[vk::Rect2D {
-                        offset: vk::Offset2D {
-                            x: rect.x as i32,
-                            y: rect.y as i32,
-                        },
-                        extent: vk::Extent2D {
-                            width: rect.width,
-                            height: rect.height,
-                        },
-                    }],
-                );
-                // ADR-0040: sky behind everything, then the mesh pipeline again.
-                let panorama = self.sky.and_then(|sky| sky.panorama.map(|yaw| (sky, yaw)));
-                if let (Some((settings, yaw)), Some(skybox), Some(sky)) =
-                    (panorama, self.skybox.as_ref(), chain.sky_panorama.as_ref())
-                {
-                    let push = crate::sky::SkyPush::panorama(
-                        settings,
-                        yaw,
-                        !chain.encode_srgb,
-                        skybox.hdr,
-                        self.lighting.exposure_ev,
-                    );
-                    device.cmd_bind_pipeline(
-                        self.command,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        sky.handle,
-                    );
-                    device.cmd_bind_descriptor_sets(
-                        self.command,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        sky.layout,
-                        0,
-                        &[skybox.set],
-                        &[],
-                    );
-                    let bytes = std::slice::from_raw_parts(
-                        (&push as *const crate::sky::SkyPush).cast::<u8>(),
-                        std::mem::size_of::<crate::sky::SkyPush>(),
-                    );
-                    device.cmd_push_constants(
-                        self.command,
-                        sky.layout,
-                        vk::ShaderStageFlags::FRAGMENT,
-                        0,
-                        bytes,
-                    );
-                    device.cmd_draw(self.command, 3, 1, 0, 0);
-                    self.panorama_frames += 1;
+                for &(view_index, rect, view_matrix, view_sky, only, view_grid) in &views {
+                    let in_view = |s: usize| only.is_none_or(|d| drawn[s].0.document_id == d);
                     device.cmd_bind_pipeline(
                         self.command,
                         vk::PipelineBindPoint::GRAPHICS,
                         pipeline.handle,
                     );
-                } else if let (Some(push), Some(sky)) = (
-                    self.sky
-                        .and_then(|sky| crate::sky::SkyPush::new(sky, !chain.encode_srgb)),
-                    chain.sky.as_ref(),
-                ) {
-                    device.cmd_bind_pipeline(
+                    device.cmd_set_viewport(
                         self.command,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        sky.handle,
-                    );
-                    let bytes = std::slice::from_raw_parts(
-                        (&push as *const crate::sky::SkyPush).cast::<u8>(),
-                        std::mem::size_of::<crate::sky::SkyPush>(),
-                    );
-                    device.cmd_push_constants(
-                        self.command,
-                        sky.layout,
-                        vk::ShaderStageFlags::FRAGMENT,
                         0,
-                        bytes,
+                        &[vk::Viewport {
+                            x: rect.x as f32,
+                            y: rect.y as f32,
+                            width: rect.width as f32,
+                            height: rect.height as f32,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        }],
                     );
-                    device.cmd_draw(self.command, 3, 1, 0, 0);
-                    self.sky_frames += 1;
-                    device.cmd_bind_pipeline(
+                    device.cmd_set_scissor(
                         self.command,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        pipeline.handle,
+                        0,
+                        &[vk::Rect2D {
+                            offset: vk::Offset2D {
+                                x: rect.x as i32,
+                                y: rect.y as i32,
+                            },
+                            extent: vk::Extent2D {
+                                width: rect.width,
+                                height: rect.height,
+                            },
+                        }],
                     );
-                }
-                // A data channel samples every material map, like PBR does.
-                let shading = if self.channel == crate::lighting::Channel::Lit {
-                    self.lighting
-                } else {
-                    crate::lighting::ViewLighting {
-                        mode: ShadingMode::DirectPbr,
-                        ..self.lighting
+                    // ADR-0040: sky behind everything, then the mesh pipeline again.
+                    let panorama = view_sky.and_then(|sky| sky.panorama.map(|yaw| (sky, yaw)));
+                    if let (Some((settings, yaw)), Some(skybox), Some(sky)) =
+                        (panorama, self.skybox.as_ref(), chain.sky_panorama.as_ref())
+                    {
+                        let push = crate::sky::SkyPush::panorama(
+                            settings,
+                            yaw,
+                            !chain.encode_srgb,
+                            skybox.hdr,
+                            self.lighting.exposure_ev,
+                        );
+                        device.cmd_bind_pipeline(
+                            self.command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            sky.handle,
+                        );
+                        device.cmd_bind_descriptor_sets(
+                            self.command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            sky.layout,
+                            0,
+                            &[skybox.set],
+                            &[],
+                        );
+                        let bytes = std::slice::from_raw_parts(
+                            (&push as *const crate::sky::SkyPush).cast::<u8>(),
+                            std::mem::size_of::<crate::sky::SkyPush>(),
+                        );
+                        device.cmd_push_constants(
+                            self.command,
+                            sky.layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytes,
+                        );
+                        device.cmd_draw(self.command, 3, 1, 0, 0);
+                        self.panorama_frames += 1;
+                        device.cmd_bind_pipeline(
+                            self.command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipeline.handle,
+                        );
+                    } else if let (Some(push), Some(sky)) = (
+                        view_sky.and_then(|sky| crate::sky::SkyPush::new(sky, !chain.encode_srgb)),
+                        chain.sky.as_ref(),
+                    ) {
+                        device.cmd_bind_pipeline(
+                            self.command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            sky.handle,
+                        );
+                        let bytes = std::slice::from_raw_parts(
+                            (&push as *const crate::sky::SkyPush).cast::<u8>(),
+                            std::mem::size_of::<crate::sky::SkyPush>(),
+                        );
+                        device.cmd_push_constants(
+                            self.command,
+                            sky.layout,
+                            vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            bytes,
+                        );
+                        device.cmd_draw(self.command, 3, 1, 0, 0);
+                        self.sky_frames += 1;
+                        device.cmd_bind_pipeline(
+                            self.command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipeline.handle,
+                        );
                     }
-                };
-                let wire = self.wireframe && pipeline.wire != vk::Pipeline::null();
-                // glTF BLEND draws come last, after the floor, back to front
-                // (by the distance of their centres to the eye); they test
-                // depth but do not write it.
-                // ADR-0068: (scene, draw) pairs; blended draws of all scenes
-                // are sorted together, at their placed centres.
-                let eye = self.model_preview.map_or(self.eye, |p| p.1);
-                let mut blended: Vec<(usize, usize)> = drawn
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(s, (scene, _, _))| {
-                        (0..scene.draws.len())
-                            .filter(|&i| scene.draws[i].blend)
-                            .map(move |i| (s, i))
-                    })
-                    .collect();
-                blended.sort_by(|&(sa, a), &(sb, b)| {
-                    let d = |s: usize, i: usize| {
-                        let (scene, place, _) = &drawn[s];
-                        let c = place.apply(scene.draws[i].centre);
-                        (0..3)
-                            .map(|k| (c[k] - eye[k]) * (c[k] - eye[k]))
-                            .sum::<f32>()
+                    // A data channel samples every material map, like PBR does.
+                    let shading = if self.channel == crate::lighting::Channel::Lit {
+                        self.lighting
+                    } else {
+                        crate::lighting::ViewLighting {
+                            mode: ShadingMode::DirectPbr,
+                            ..self.lighting
+                        }
                     };
-                    d(sb, b).total_cmp(&d(sa, a))
-                });
-                // Passes: 0 opaque fill, 1 wireframe, 2 floor grid, 3 blended.
-                let mut passes = vec![0usize];
-                if wire {
-                    passes.push(1);
-                }
-                passes.push(2);
-                if !blended.is_empty() && pipeline.blend != vk::Pipeline::null() {
-                    passes.push(3);
-                }
-                for pass in passes {
-                    if pass == 2 {
-                        // ADR-0040: floor grid after the model, depth-tested only.
-                        if let (Some(grid), Some(pipeline)) = (self.grid, chain.grid.as_ref()) {
-                            let push = crate::grid::GridPush::new(self.view_projection, grid);
+                    let wire = self.wireframe && pipeline.wire != vk::Pipeline::null();
+                    // glTF BLEND draws come last, after the floor, back to front
+                    // (by the distance of their centres to the eye); they test
+                    // depth but do not write it.
+                    // ADR-0068: (scene, draw) pairs; blended draws of all scenes
+                    // are sorted together, at their placed centres.
+                    let eye = self.model_preview.map_or(self.eye, |p| p.1);
+                    let mut blended: Vec<(usize, usize)> = drawn
+                        .iter()
+                        .enumerate()
+                        .filter(|&(s, _)| in_view(s))
+                        .flat_map(|(s, (scene, _, _))| {
+                            (0..scene.draws.len())
+                                .filter(|&i| scene.draws[i].blend)
+                                .map(move |i| (s, i))
+                        })
+                        .collect();
+                    blended.sort_by(|&(sa, a), &(sb, b)| {
+                        let d = |s: usize, i: usize| {
+                            let (scene, place, _) = &drawn[s];
+                            let c = place.apply(scene.draws[i].centre);
+                            (0..3)
+                                .map(|k| (c[k] - eye[k]) * (c[k] - eye[k]))
+                                .sum::<f32>()
+                        };
+                        d(sb, b).total_cmp(&d(sa, a))
+                    });
+                    // Passes: 0 opaque fill, 1 wireframe, 2 floor grid, 3 blended.
+                    let mut passes = vec![0usize];
+                    if wire {
+                        passes.push(1);
+                    }
+                    passes.push(2);
+                    if !blended.is_empty() && pipeline.blend != vk::Pipeline::null() {
+                        passes.push(3);
+                    }
+                    for pass in passes {
+                        if pass == 2 {
+                            // ADR-0040: floor grid after the model, depth-tested only.
+                            if let (Some(grid), Some(pipeline)) = (view_grid, chain.grid.as_ref()) {
+                                let push = crate::grid::GridPush::new(view_matrix, grid);
+                                device.cmd_bind_pipeline(
+                                    self.command,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pipeline.handle,
+                                );
+                                let bytes = std::slice::from_raw_parts(
+                                    (&push as *const crate::grid::GridPush).cast::<u8>(),
+                                    std::mem::size_of::<crate::grid::GridPush>(),
+                                );
+                                device.cmd_push_constants(
+                                    self.command,
+                                    pipeline.layout,
+                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                                    0,
+                                    bytes,
+                                );
+                                device.cmd_bind_descriptor_sets(
+                                    self.command,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pipeline.layout,
+                                    0,
+                                    &[self.frame.as_ref().expect("Frame binding initialized").set],
+                                    &[],
+                                );
+                                device.cmd_draw(self.command, 6, 1, 0, 0);
+                                self.grid_frames += 1;
+                            }
+                            continue;
+                        }
+                        if pass == 1 {
                             device.cmd_bind_pipeline(
                                 self.command,
                                 vk::PipelineBindPoint::GRAPHICS,
-                                pipeline.handle,
+                                pipeline.wire,
+                            );
+                            self.wire_frames += 1;
+                        }
+                        if pass == 3 {
+                            device.cmd_bind_pipeline(
+                                self.command,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                pipeline.blend,
+                            );
+                            self.blend_frames += 1;
+                        }
+                        let order: Vec<(usize, usize)> = match pass {
+                            3 => blended.clone(),
+                            _ => drawn
+                                .iter()
+                                .enumerate()
+                                .filter(|&(s, _)| in_view(s))
+                                .flat_map(|(s, (scene, _, _))| {
+                                    (0..scene.draws.len())
+                                        .filter(move |&i| pass != 0 || !scene.draws[i].blend)
+                                        .map(move |i| (s, i))
+                                })
+                                .collect(),
+                        };
+                        let mut bound = None;
+                        for (s, index) in order {
+                            let (scene, place, primary) = &drawn[s];
+                            if bound != Some(s) {
+                                bound = Some(s);
+                                device.cmd_bind_vertex_buffers(
+                                    self.command,
+                                    0,
+                                    &[
+                                        scene.vertices.handle,
+                                        scene.uvs.handle,
+                                        scene.colors.handle,
+                                        scene.normals.handle,
+                                        scene.metallic_roughness_uvs.handle,
+                                        scene.normal_uvs.handle,
+                                        scene.tangents.handle,
+                                        scene.occlusion_uvs.handle,
+                                        scene.emissive_uvs.handle,
+                                    ],
+                                    &[0, 0, 0, 0, 0, 0, 0, 0, 0],
+                                );
+                                device.cmd_bind_index_buffer(
+                                    self.command,
+                                    scene.indices.handle,
+                                    0,
+                                    vk::IndexType::UINT32,
+                                );
+                            }
+                            let draw = &scene.draws[index];
+                            // Work-Tree marks and the object preview belong to
+                            // the main scene only.
+                            let mark = if *primary {
+                                self.draw_override(index, scene.draws.len())
+                            } else {
+                                DrawOverride::default()
+                            };
+                            let (place_push, mut turn_push) = place.push();
+                            turn_push[2] = view_index;
+                            if mark.hidden {
+                                continue;
+                            }
+                            // Tint packed as r + 256 g + 65536 b (exact in f32).
+                            let (tint, tint_alpha) = mark.tint.map_or((0., 0.), |[r, g, b]| {
+                                (
+                                    f32::from(r) + 256. * f32::from(g) + 65536. * f32::from(b),
+                                    TINT_ALPHA,
+                                )
+                            });
+                            let push = Push {
+                                base_color: draw.base_color,
+                                material: [
+                                    draw.metallic_roughness[0],
+                                    draw.metallic_roughness[1],
+                                    draw.alpha_cutoff.unwrap_or(-1.),
+                                    draw.normal_scale,
+                                ],
+                                view: [
+                                    shading.flags(
+                                        self.sample_textures,
+                                        self.sample_mr_maps,
+                                        self.sample_normal_maps && draw.has_normal_map,
+                                        self.sample_occlusion_maps && draw.has_occlusion_map,
+                                        self.sample_emission && draw.has_emission,
+                                        chain.encode_srgb,
+                                    ),
+                                    draw.occlusion_strength,
+                                    tint,
+                                    tint_alpha,
+                                ],
+                                emissive: [
+                                    draw.emissive_factor[0],
+                                    draw.emissive_factor[1],
+                                    draw.emissive_factor[2],
+                                    // ADR-0048: this draw follows the drag preview.
+                                    if *primary
+                                        && self
+                                            .node_preview
+                                            .as_ref()
+                                            .is_some_and(|p| p.1.contains(&index))
+                                    {
+                                        1.
+                                    } else {
+                                        0.
+                                    },
+                                ],
+                                place: place_push,
+                                turn: turn_push,
+                            };
+                            // mesh.frag bit 128: wireframe line colour.
+                            let push = if pass == 1 {
+                                Push {
+                                    view: [push.view[0] + 128., push.view[1], 0., 0.],
+                                    ..push
+                                }
+                            } else {
+                                push
+                            };
+                            // mesh.frag bit 256: blended, alpha from the material.
+                            let push = if pass == 3 {
+                                Push {
+                                    view: [
+                                        push.view[0] + 256.,
+                                        push.view[1],
+                                        push.view[2],
+                                        push.view[3],
+                                    ],
+                                    ..push
+                                }
+                            } else {
+                                push
+                            };
+                            device.cmd_bind_descriptor_sets(
+                                self.command,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                pipeline.layout,
+                                0,
+                                &[
+                                    self.frame.as_ref().expect("Frame binding initialized").set,
+                                    scene.textures.sets[draw.texture_slot],
+                                ],
+                                &[],
                             );
                             let bytes = std::slice::from_raw_parts(
-                                (&push as *const crate::grid::GridPush).cast::<u8>(),
-                                std::mem::size_of::<crate::grid::GridPush>(),
+                                (&push as *const Push).cast::<u8>(),
+                                std::mem::size_of::<Push>(),
                             );
                             device.cmd_push_constants(
                                 self.command,
@@ -1201,187 +1466,15 @@ impl Renderer {
                                 0,
                                 bytes,
                             );
-                            device.cmd_bind_descriptor_sets(
+                            device.cmd_draw_indexed(
                                 self.command,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                pipeline.layout,
+                                draw.index_count,
+                                1,
+                                draw.index_start,
                                 0,
-                                &[self.frame.as_ref().expect("Frame binding initialized").set],
-                                &[],
-                            );
-                            device.cmd_draw(self.command, 6, 1, 0, 0);
-                            self.grid_frames += 1;
-                        }
-                        continue;
-                    }
-                    if pass == 1 {
-                        device.cmd_bind_pipeline(
-                            self.command,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            pipeline.wire,
-                        );
-                        self.wire_frames += 1;
-                    }
-                    if pass == 3 {
-                        device.cmd_bind_pipeline(
-                            self.command,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            pipeline.blend,
-                        );
-                        self.blend_frames += 1;
-                    }
-                    let order: Vec<(usize, usize)> = match pass {
-                        3 => blended.clone(),
-                        _ => drawn
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(s, (scene, _, _))| {
-                                (0..scene.draws.len())
-                                    .filter(move |&i| pass != 0 || !scene.draws[i].blend)
-                                    .map(move |i| (s, i))
-                            })
-                            .collect(),
-                    };
-                    let mut bound = None;
-                    for (s, index) in order {
-                        let (scene, place, primary) = &drawn[s];
-                        if bound != Some(s) {
-                            bound = Some(s);
-                            device.cmd_bind_vertex_buffers(
-                                self.command,
                                 0,
-                                &[
-                                    scene.vertices.handle,
-                                    scene.uvs.handle,
-                                    scene.colors.handle,
-                                    scene.normals.handle,
-                                    scene.metallic_roughness_uvs.handle,
-                                    scene.normal_uvs.handle,
-                                    scene.tangents.handle,
-                                    scene.occlusion_uvs.handle,
-                                    scene.emissive_uvs.handle,
-                                ],
-                                &[0, 0, 0, 0, 0, 0, 0, 0, 0],
-                            );
-                            device.cmd_bind_index_buffer(
-                                self.command,
-                                scene.indices.handle,
-                                0,
-                                vk::IndexType::UINT32,
                             );
                         }
-                        let draw = &scene.draws[index];
-                        // Work-Tree marks and the object preview belong to
-                        // the main scene only.
-                        let mark = if *primary {
-                            self.draw_override(index, scene.draws.len())
-                        } else {
-                            DrawOverride::default()
-                        };
-                        let (place_push, turn_push) = place.push();
-                        if mark.hidden {
-                            continue;
-                        }
-                        // Tint packed as r + 256 g + 65536 b (exact in f32).
-                        let (tint, tint_alpha) = mark.tint.map_or((0., 0.), |[r, g, b]| {
-                            (
-                                f32::from(r) + 256. * f32::from(g) + 65536. * f32::from(b),
-                                TINT_ALPHA,
-                            )
-                        });
-                        let push = Push {
-                            base_color: draw.base_color,
-                            material: [
-                                draw.metallic_roughness[0],
-                                draw.metallic_roughness[1],
-                                draw.alpha_cutoff.unwrap_or(-1.),
-                                draw.normal_scale,
-                            ],
-                            view: [
-                                shading.flags(
-                                    self.sample_textures,
-                                    self.sample_mr_maps,
-                                    self.sample_normal_maps && draw.has_normal_map,
-                                    self.sample_occlusion_maps && draw.has_occlusion_map,
-                                    self.sample_emission && draw.has_emission,
-                                    chain.encode_srgb,
-                                ),
-                                draw.occlusion_strength,
-                                tint,
-                                tint_alpha,
-                            ],
-                            emissive: [
-                                draw.emissive_factor[0],
-                                draw.emissive_factor[1],
-                                draw.emissive_factor[2],
-                                // ADR-0048: this draw follows the drag preview.
-                                if *primary
-                                    && self
-                                        .node_preview
-                                        .as_ref()
-                                        .is_some_and(|p| p.1.contains(&index))
-                                {
-                                    1.
-                                } else {
-                                    0.
-                                },
-                            ],
-                            place: place_push,
-                            turn: turn_push,
-                        };
-                        // mesh.frag bit 128: wireframe line colour.
-                        let push = if pass == 1 {
-                            Push {
-                                view: [push.view[0] + 128., push.view[1], 0., 0.],
-                                ..push
-                            }
-                        } else {
-                            push
-                        };
-                        // mesh.frag bit 256: blended, alpha from the material.
-                        let push = if pass == 3 {
-                            Push {
-                                view: [
-                                    push.view[0] + 256.,
-                                    push.view[1],
-                                    push.view[2],
-                                    push.view[3],
-                                ],
-                                ..push
-                            }
-                        } else {
-                            push
-                        };
-                        device.cmd_bind_descriptor_sets(
-                            self.command,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            pipeline.layout,
-                            0,
-                            &[
-                                self.frame.as_ref().expect("Frame binding initialized").set,
-                                scene.textures.sets[draw.texture_slot],
-                            ],
-                            &[],
-                        );
-                        let bytes = std::slice::from_raw_parts(
-                            (&push as *const Push).cast::<u8>(),
-                            std::mem::size_of::<Push>(),
-                        );
-                        device.cmd_push_constants(
-                            self.command,
-                            pipeline.layout,
-                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                            0,
-                            bytes,
-                        );
-                        device.cmd_draw_indexed(
-                            self.command,
-                            draw.index_count,
-                            1,
-                            draw.index_start,
-                            0,
-                            0,
-                        );
                     }
                 }
                 // Object outline over the scene (before the UI).

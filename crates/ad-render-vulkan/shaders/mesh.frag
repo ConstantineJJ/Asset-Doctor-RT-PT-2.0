@@ -19,7 +19,8 @@ layout(set=1,binding=7) uniform sampler occlusion_sampler;
 layout(set=1,binding=8) uniform texture2D emissive_image;
 layout(set=1,binding=9) uniform sampler emissive_sampler;
 layout(location=0) out vec4 color;
-layout(set=0,binding=0,std140) uniform Frame { mat4 view_projection; vec4 eye_exposure; vec4 lighting; vec4 sky_zenith; vec4 sky_horizon; vec4 sky_ground; vec4 light_direction; vec4 light_color; mat4 light_view_projection; vec4 shadow; vec4 ibl; vec4 sh[9]; mat4 node_preview; vec4 light_position; } frame;
+// ADR-0068 Viewports: one camera per Compare viewport (push turn.z = index + 1).
+layout(set=0,binding=0,std140) uniform Frame { mat4 view_projection; vec4 eye_exposure; vec4 lighting; vec4 sky_zenith; vec4 sky_horizon; vec4 sky_ground; vec4 light_direction; vec4 light_color; mat4 light_view_projection; vec4 shadow; vec4 ibl; vec4 sh[9]; mat4 node_preview; vec4 light_position; mat4 viewport_view_projection[10]; vec4 viewport_eye[10]; } frame;
 // ADR-0047 environment panorama (linear RGBA16F, prefiltered levels).
 layout(set=0,binding=3) uniform texture2D environment_image;
 layout(set=0,binding=4) uniform sampler environment_sampler;
@@ -220,7 +221,9 @@ void main() {
             // glTF data texture is linear: B=metal, G=roughness; ignore R/A.
             mr*=texture(sampler2D(metallic_roughness_image,metallic_roughness_sampler),mr_uv).bg;
         }
-        vec3 v=unit_or(frame.eye_exposure.xyz-world_position,vec3(0.0,0.0,1.0));
+        int viewport=int(pc.turn.z+0.5);
+        vec3 eye=viewport>0?frame.viewport_eye[viewport-1].xyz:frame.eye_exposure.xyz;
+        vec3 v=unit_or(eye-world_position,vec3(0.0,0.0,1.0));
         vec3 surface=(has_smooth || surface_mode==1u)?shade_n:vec3(0.0);
         if (dot(surface,surface)<0.5) {
             // No authored normal: use a view-facing geometric frame for this
