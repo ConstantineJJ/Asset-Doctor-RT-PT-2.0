@@ -42,7 +42,7 @@ float lit_fraction(vec3 world) {
     }
     return mix(1.0,sum/9.0,frame.shadow.x);
 }
-layout(push_constant) uniform Push { vec4 base_color; vec4 material; vec4 view; vec4 emissive; } pc;
+layout(push_constant) uniform Push { vec4 base_color; vec4 material; vec4 view; vec4 emissive; vec4 place; vec4 turn; } pc;
 const float PI=3.14159265359;
 // Scale first so tiny/large derivative normals do not underflow/overflow in dot.
 vec3 unit_or(vec3 v,vec3 fallback) {

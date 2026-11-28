@@ -191,7 +191,8 @@ impl ShadowMap {
             let ranges = [vk::PushConstantRange {
                 stage_flags: vk::ShaderStageFlags::VERTEX,
                 offset: 0,
-                size: 64,
+                // Light matrix, then the scene's place and turn (ADR-0068).
+                size: 96,
             }];
             map.layout = device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges),

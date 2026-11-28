@@ -1,0 +1,594 @@
+//! ADR-0068 Multi Compare: up to ten read-only models in fixed coloured
+//! slots. Models here are never edited, saved or given a history; the Basic
+//! model may sit in a slot too, but it stays owned by Basic.
+use crate::imports::PreparedAsset;
+use crate::worker::{Request, Worker};
+use ad_document::{AssetResult, Bounds, geometry_bytes};
+use ad_render_vulkan::renderer::ScenePlace;
+use std::{collections::VecDeque, path::PathBuf};
+
+pub const SLOTS: usize = 10;
+/// Owner 2026-11-28: every slot keeps its own muted colour.
+pub const SLOT_COLORS: [[u8; 3]; SLOTS] = [
+    [92, 128, 170],  // steel blue
+    [150, 108, 165], // mauve
+    [96, 150, 112],  // sage
+    [176, 128, 86],  // tan
+    [84, 146, 156],  // teal
+    [170, 98, 112],  // dusty rose
+    [138, 138, 88],  // olive
+    [112, 112, 176], // periwinkle
+    [168, 146, 104], // sand
+    [86, 140, 132],  // slate green
+];
+/// Starting CPU budget of all Compare models together (ADR-0068 §2), to be
+/// tuned after measuring the owner's models.
+pub const CPU_BUDGET: u64 = 16 << 30;
+/// Compare documents get ids far above Basic import tickets, so a Compare
+/// model never shares a document id (picking, Work-Tree, GPU scene tag)
+/// with a Basic one.
+const ID_BASE: u64 = 1 << 40;
+
+/// Where a slot's model lives.
+pub enum Holder {
+    /// The Basic model (owned by Basic, shown read-only here).
+    Basic,
+    /// A Compare model; None while it is the shown model.
+    Loaded(Option<Box<PreparedAsset>>),
+}
+
+pub struct Entry {
+    pub name: String,
+    /// Accounted CPU and GPU bytes (0 for the Basic model: Basic owns it).
+    pub bytes: u64,
+    pub gpu_bytes: u64,
+    pub holder: Holder,
+}
+
+/// «В линейку» arrangements (owner 2026-11-28).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arrangement {
+    #[default]
+    Line,
+    Square,
+    Circle,
+}
+
+pub struct Compare {
+    pub slots: Vec<Option<Entry>>,
+    pub shown: Option<usize>,
+    pub arrangement: Arrangement,
+    /// Auto-height: every model scaled (view only) to the same height.
+    pub same_height: bool,
+    /// GPU budget of the Compare scenes (set from the device on entry).
+    pub gpu_budget: u64,
+    pending: VecDeque<PathBuf>,
+    loading: Option<PathBuf>,
+    imports: Worker<PathBuf, PreparedAsset>,
+}
+
+/// What one poll of the import queue produced.
+pub enum Polled {
+    Added(usize),
+    Refused(String),
+}
+
+fn prepare(request: &Request<PathBuf>) -> AssetResult<PreparedAsset> {
+    crate::imports::prepare_with_id(request, ad_document::DocumentId(ID_BASE + request.ticket))
+}
+
+/// CPU bytes a model keeps while it sits in a slot: the source file, the
+/// decoded geometry and its snapshot, and the decoded textures with mips.
+pub fn accounted_bytes(asset: &PreparedAsset) -> u64 {
+    let snapshot = asset.snapshot();
+    let geometry =
+        geometry_bytes(snapshot.positions.len(), snapshot.indices.len()).unwrap_or(usize::MAX);
+    let textures = asset.document().texture_stats();
+    [
+        asset.document().source().len(),
+        geometry,
+        geometry,
+        textures.rgba_bytes,
+        textures.mip_bytes,
+    ]
+    .iter()
+    .fold(0u64, |sum, &b| sum.saturating_add(b as u64))
+}
+
+impl Compare {
+    pub fn new() -> Self {
+        Self {
+            slots: (0..SLOTS).map(|_| None).collect(),
+            shown: None,
+            arrangement: Arrangement::Line,
+            same_height: false,
+            gpu_budget: u64::MAX,
+            pending: VecDeque::new(),
+            loading: None,
+            imports: Worker::new(prepare, "Importer could not safely decode this model"),
+        }
+    }
+    pub fn count(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some() || !self.pending.is_empty()
+    }
+    pub fn queued(&self) -> usize {
+        self.pending.len() + usize::from(self.loading.is_some())
+    }
+    pub fn total_bytes(&self) -> u64 {
+        self.slots.iter().flatten().map(|e| e.bytes).sum()
+    }
+    pub fn total_gpu_bytes(&self) -> u64 {
+        self.slots.iter().flatten().map(|e| e.gpu_bytes).sum()
+    }
+    pub fn basic_slot(&self) -> Option<usize> {
+        self.slots.iter().position(|e| {
+            e.as_ref()
+                .is_some_and(|e| matches!(e.holder, Holder::Basic))
+        })
+    }
+    /// Puts the Basic model in the first free slot (if it is not in one).
+    pub fn place_basic(&mut self, name: &str) -> Option<usize> {
+        if let Some(slot) = self.basic_slot() {
+            if let Some(entry) = self.slots[slot].as_mut() {
+                entry.name = name.to_owned();
+            }
+            return Some(slot);
+        }
+        let slot = self.slots.iter().position(Option::is_none)?;
+        self.slots[slot] = Some(Entry {
+            name: name.to_owned(),
+            bytes: 0,
+            gpu_bytes: 0,
+            holder: Holder::Basic,
+        });
+        Some(slot)
+    }
+    /// Queues files for the free slots; returns the names refused because
+    /// all ten slots (with the files already queued) are taken.
+    pub fn enqueue(&mut self, paths: Vec<PathBuf>) -> Vec<String> {
+        let mut refused = Vec::new();
+        for path in paths {
+            if self.count() + self.queued() >= SLOTS {
+                refused.push(file_name(&path));
+            } else {
+                self.pending.push_back(path);
+            }
+        }
+        refused
+    }
+    /// Cancels the import in flight and the queue.
+    pub fn cancel(&mut self) {
+        self.imports.cancel();
+        self.pending.clear();
+        self.loading = None;
+    }
+    /// Starts the next queued import and collects a finished one.
+    pub fn poll(&mut self) -> Option<Polled> {
+        if self.loading.is_none()
+            && let Some(path) = self.pending.pop_front()
+        {
+            eprintln!("compare_import_started name={}", file_name(&path));
+            self.imports.request(path.clone());
+            self.loading = Some(path);
+        }
+        let completion = self.imports.poll()?;
+        if completion.ticket != self.imports.ticket() {
+            return None;
+        }
+        let path = self.loading.take()?;
+        let name = file_name(&path);
+        Some(match completion.result {
+            Err(error) => Polled::Refused(format!("{name}: {error}")),
+            Ok(asset) => self.admit(name, asset),
+        })
+    }
+    /// ADR-0068 §2: a model is kept only if all Compare models together stay
+    /// within the CPU budget and a slot is free.
+    fn admit(&mut self, name: String, asset: PreparedAsset) -> Polled {
+        let bytes = accounted_bytes(&asset);
+        if self.total_bytes().saturating_add(bytes) > CPU_BUDGET {
+            return Polled::Refused(format!(
+                "{name}: не хватит памяти сравнения ({} МБ из {} МБ уже занято); уберите модель",
+                bytes >> 20,
+                self.total_bytes() >> 20
+            ));
+        }
+        let gpu_bytes = gpu_accounted_bytes(&asset);
+        if self.total_gpu_bytes().saturating_add(gpu_bytes) > self.gpu_budget {
+            return Polled::Refused(format!(
+                "{name}: не хватит видеопамяти сравнения ({} МБ, занято {} из {} МБ); уберите модель",
+                gpu_bytes >> 20,
+                self.total_gpu_bytes() >> 20,
+                self.gpu_budget >> 20
+            ));
+        }
+        let Some(slot) = self.slots.iter().position(Option::is_none) else {
+            return Polled::Refused(format!("{name}: все 10 мест заняты"));
+        };
+        eprintln!(
+            "compare_model_added slot={slot} document={} bytes={bytes} total={}",
+            asset.document().id().0,
+            self.total_bytes() + bytes
+        );
+        self.slots[slot] = Some(Entry {
+            name,
+            bytes,
+            gpu_bytes,
+            holder: Holder::Loaded(Some(Box::new(asset))),
+        });
+        Polled::Added(slot)
+    }
+    /// Removes a Compare model (never the Basic one). The shown model must
+    /// be given back first.
+    pub fn remove(&mut self, slot: usize) -> bool {
+        let removable = self
+            .slots
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|e| matches!(e.holder, Holder::Loaded(Some(_))));
+        if removable {
+            self.slots[slot] = None;
+            if self.shown == Some(slot) {
+                self.shown = None;
+            }
+        }
+        removable
+    }
+    /// Takes a Compare model out of its slot to show it.
+    pub fn take(&mut self, slot: usize) -> Option<PreparedAsset> {
+        match self.slots.get_mut(slot)?.as_mut()?.holder {
+            Holder::Loaded(ref mut asset) => asset.take().map(|a| *a),
+            Holder::Basic => None,
+        }
+    }
+    /// Gives a shown Compare model back to its slot.
+    pub fn give_back(&mut self, slot: usize, asset: PreparedAsset) {
+        if let Some(Some(Entry {
+            holder: Holder::Loaded(held),
+            ..
+        })) = self.slots.get_mut(slot)
+            && held.is_none()
+        {
+            *held = Some(Box::new(asset));
+        }
+    }
+}
+
+/// GPU bytes of a Compare scene: its geometry buffers and textures with mips.
+pub fn gpu_accounted_bytes(asset: &PreparedAsset) -> u64 {
+    let snapshot = asset.snapshot();
+    let geometry =
+        geometry_bytes(snapshot.positions.len(), snapshot.indices.len()).unwrap_or(usize::MAX);
+    let textures = asset.document().texture_stats();
+    (geometry as u64).saturating_add(textures.mip_bytes.max(textures.rgba_bytes) as u64)
+}
+
+/// ADR-0068 «В линейку»: where each model stands (view only). Every model
+/// is put with its bottom centre on the floor point of its place; with
+/// `same_height` all get the mean height. Input order is kept.
+pub fn arrange(bounds: &[Bounds], arrangement: Arrangement, same_height: bool) -> Vec<ScenePlace> {
+    let heights: Vec<f32> = bounds.iter().map(|b| b.max[1] - b.min[1]).collect();
+    let usable: Vec<f32> = heights
+        .iter()
+        .copied()
+        .filter(|h| h.is_finite() && *h > 1e-6)
+        .collect();
+    let target = if usable.is_empty() {
+        1.
+    } else {
+        usable.iter().sum::<f32>() / usable.len() as f32
+    };
+    let scales: Vec<f32> = heights
+        .iter()
+        .map(|&h| {
+            if same_height && h.is_finite() && h > 1e-6 {
+                target / h
+            } else {
+                1.
+            }
+        })
+        .collect();
+    // Footprint after scaling (X width, Z depth) and a gap between models.
+    let sizes: Vec<(f32, f32)> = bounds
+        .iter()
+        .zip(&scales)
+        .map(|(b, s)| {
+            let w = ((b.max[0] - b.min[0]) * s).max(0.);
+            let d = ((b.max[2] - b.min[2]) * s).max(0.);
+            (
+                if w.is_finite() { w } else { 0. },
+                if d.is_finite() { d } else { 0. },
+            )
+        })
+        .collect();
+    let largest = sizes
+        .iter()
+        .map(|(w, d)| w.max(*d))
+        .fold(0f32, f32::max)
+        .max(1e-3);
+    let gap = largest * 0.25;
+    let n = bounds.len();
+    let spots: Vec<[f32; 2]> = match arrangement {
+        Arrangement::Line => {
+            let total: f32 =
+                sizes.iter().map(|(w, _)| w).sum::<f32>() + gap * n.saturating_sub(1) as f32;
+            let mut x = -total / 2.;
+            sizes
+                .iter()
+                .map(|(w, _)| {
+                    let centre = x + w / 2.;
+                    x += w + gap;
+                    [centre, 0.]
+                })
+                .collect()
+        }
+        Arrangement::Square => {
+            let columns = (n as f32).sqrt().ceil().max(1.) as usize;
+            let rows = n.div_ceil(columns);
+            let cell = largest + gap;
+            (0..n)
+                .map(|i| {
+                    let (row, column) = (i / columns, i % columns);
+                    [
+                        (column as f32 - (columns - 1) as f32 / 2.) * cell,
+                        (row as f32 - (rows - 1) as f32 / 2.) * cell,
+                    ]
+                })
+                .collect()
+        }
+        Arrangement::Circle => {
+            if n <= 1 {
+                vec![[0., 0.]; n]
+            } else {
+                let cell = largest + gap;
+                // Neighbours on the circle stay a cell apart.
+                let radius = cell / (2. * (std::f32::consts::PI / n as f32).sin());
+                (0..n)
+                    .map(|i| {
+                        let a = i as f32 * std::f32::consts::TAU / n as f32;
+                        [radius * a.sin(), radius * a.cos()]
+                    })
+                    .collect()
+            }
+        }
+    };
+    bounds
+        .iter()
+        .zip(&scales)
+        .zip(spots)
+        .map(|((b, &s), [x, z])| {
+            let bottom = [
+                (b.min[0] + b.max[0]) / 2.,
+                b.min[1],
+                (b.min[2] + b.max[2]) / 2.,
+            ];
+            let offset = [x - bottom[0] * s, -bottom[1] * s, z - bottom[2] * s];
+            if offset.iter().all(|v| v.is_finite()) {
+                ScenePlace {
+                    offset,
+                    scale: s,
+                    yaw: 0.,
+                }
+            } else {
+                ScenePlace::default()
+            }
+        })
+        .collect()
+}
+
+/// Bounds of a model where it is drawn (its eight corners placed).
+pub fn placed_bounds(bounds: &Bounds, place: &ScenePlace) -> Bounds {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for i in 0..8 {
+        let corner = [0, 1, 2].map(|k| {
+            if i >> k & 1 == 0 {
+                bounds.min[k]
+            } else {
+                bounds.max[k]
+            }
+        });
+        let p = place.apply(corner);
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    Bounds { min, max }
+}
+
+/// The smallest box around all given boxes (None if there are none).
+pub fn union(boxes: impl IntoIterator<Item = Bounds>) -> Option<Bounds> {
+    boxes.into_iter().reduce(|a, b| Bounds {
+        min: [0, 1, 2].map(|k| a.min[k].min(b.min[k])),
+        max: [0, 1, 2].map(|k| a.max[k].max(b.max[k])),
+    })
+}
+
+pub fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(128)
+        .collect()
+}
+
+/// What the interface shows of Compare (built each frame).
+#[derive(Clone, Default)]
+pub struct View {
+    pub slots: Vec<Option<SlotView>>,
+    pub shown: Option<usize>,
+    pub queued: usize,
+    pub arrangement: Arrangement,
+    pub same_height: bool,
+}
+#[derive(Clone)]
+pub struct SlotView {
+    pub name: String,
+    pub basic: bool,
+}
+
+impl Compare {
+    pub fn view(&self) -> View {
+        View {
+            slots: self
+                .slots
+                .iter()
+                .map(|e| {
+                    e.as_ref().map(|e| SlotView {
+                        name: e.name.clone(),
+                        basic: matches!(e.holder, Holder::Basic),
+                    })
+                })
+                .collect(),
+            shown: self.shown,
+            queued: self.queued(),
+            arrangement: self.arrangement,
+            same_height: self.same_height,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/fixtures/{name}"))
+    }
+    fn wait(compare: &mut Compare) -> Polled {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(polled) = compare.poll() {
+                return polled;
+            }
+            assert!(started.elapsed().as_secs() < 30, "import timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn cube(min: [f32; 3], size: f32, height: f32) -> Bounds {
+        Bounds {
+            min,
+            max: [min[0] + size, min[1] + height, min[2] + size],
+        }
+    }
+
+    #[test]
+    fn line_stands_models_on_the_floor_side_by_side_without_overlap() {
+        let boxes = [
+            cube([5., 2., 5.], 1., 1.),
+            cube([-3., -1., 0.], 2., 4.),
+            cube([0., 0., 0.], 1., 2.),
+        ];
+        let places = arrange(&boxes, Arrangement::Line, false);
+        let placed: Vec<Bounds> = boxes
+            .iter()
+            .zip(&places)
+            .map(|(b, p)| placed_bounds(b, p))
+            .collect();
+        for b in &placed {
+            assert!(b.min[1].abs() < 1e-5, "on the floor: {b:?}");
+            assert!(
+                ((b.min[2] + b.max[2]) / 2.).abs() < 1e-5,
+                "on the line: {b:?}"
+            );
+        }
+        for pair in placed.windows(2) {
+            assert!(pair[0].max[0] < pair[1].min[0], "kept apart in order");
+        }
+        // The line is centred on the origin.
+        let all = union(placed.iter().copied()).unwrap();
+        assert!((all.min[0] + all.max[0]).abs() < 1e-4);
+        // Sizes are untouched without auto-height.
+        assert!(places.iter().all(|p| p.scale == 1.));
+    }
+
+    #[test]
+    fn same_height_gives_every_model_the_mean_height() {
+        let boxes = [cube([0.; 3], 1., 1.), cube([0.; 3], 1., 3.)];
+        let places = arrange(&boxes, Arrangement::Square, true);
+        for (b, p) in boxes.iter().zip(&places) {
+            let placed = placed_bounds(b, p);
+            assert!((placed.max[1] - placed.min[1] - 2.).abs() < 1e-5);
+        }
+        // A flat model keeps its size.
+        let flat = arrange(&[cube([0.; 3], 1., 0.)], Arrangement::Line, true);
+        assert_eq!(flat[0].scale, 1.);
+    }
+
+    #[test]
+    fn square_and_circle_keep_neighbours_apart() {
+        let boxes: Vec<Bounds> = (0..7).map(|_| cube([0.; 3], 1., 1.)).collect();
+        for arrangement in [Arrangement::Square, Arrangement::Circle] {
+            let places = arrange(&boxes, arrangement, false);
+            let centres: Vec<[f32; 3]> = boxes
+                .iter()
+                .zip(&places)
+                .map(|(b, p)| {
+                    let q = placed_bounds(b, p);
+                    [0, 1, 2].map(|k| (q.min[k] + q.max[k]) / 2.)
+                })
+                .collect();
+            for (i, a) in centres.iter().enumerate() {
+                for b in &centres[i + 1..] {
+                    let d = ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                    assert!(d >= 1.2, "{arrangement:?} too close: {d}");
+                }
+            }
+        }
+        // One model stands at the origin in a circle.
+        let one = arrange(&boxes[..1], Arrangement::Circle, false);
+        let q = placed_bounds(&boxes[0], &one[0]);
+        assert!(((q.min[0] + q.max[0]) / 2.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn colours_are_unique() {
+        for (i, a) in SLOT_COLORS.iter().enumerate() {
+            assert!(SLOT_COLORS[i + 1..].iter().all(|b| a != b));
+        }
+    }
+
+    #[test]
+    fn queue_fills_free_slots_and_refuses_the_eleventh() {
+        let mut compare = Compare::new();
+        assert_eq!(compare.place_basic("Basic.glb"), Some(0));
+        // The Basic model keeps its slot and is not counted twice.
+        assert_eq!(compare.place_basic("Renamed.glb"), Some(0));
+        let refused = compare.enqueue((0..10).map(|_| fixture("Twin_Cubes.glb")).collect());
+        assert_eq!(refused.len(), 1, "nine free slots for ten files");
+        let Polled::Added(slot) = wait(&mut compare) else {
+            panic!("fixture refused");
+        };
+        assert_eq!(slot, 1);
+        compare.cancel();
+        assert!(!compare.is_loading());
+        // Ids never collide with Basic import tickets.
+        let asset = compare.take(1).unwrap();
+        assert!(asset.document().id().0 > ID_BASE);
+        assert!(accounted_bytes(&asset) > 0);
+        assert_eq!(compare.total_bytes(), accounted_bytes(&asset));
+        compare.give_back(1, asset);
+        // The Basic slot cannot be removed or taken; a Compare one can.
+        assert!(compare.take(0).is_none());
+        assert!(!compare.remove(0));
+        assert!(compare.remove(1));
+        assert_eq!(compare.total_bytes(), 0);
+        assert_eq!(compare.count(), 1);
+    }
+
+    #[test]
+    fn a_broken_file_is_refused_and_nothing_is_added() {
+        let mut compare = Compare::new();
+        compare.enqueue(vec![fixture("Bad_Truncated.glb")]);
+        assert!(matches!(wait(&mut compare), Polled::Refused(_)));
+        assert_eq!(compare.count(), 0);
+        assert!(!compare.is_loading());
+    }
+}

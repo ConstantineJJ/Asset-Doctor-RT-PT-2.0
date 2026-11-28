@@ -55,8 +55,22 @@ pub type Completion = crate::worker::Completion<PreparedAsset>;
 pub(crate) fn prepare(request: &Request<PathBuf>) -> AssetResult<PreparedAsset> {
     prepare_with_analysis_limits(request, ad_analysis::Limits::default())
 }
+/// ADR-0068: Compare imports choose their own document id range.
+pub(crate) fn prepare_with_id(
+    request: &Request<PathBuf>,
+    id: DocumentId,
+) -> AssetResult<PreparedAsset> {
+    prepare_with(request, id, ad_analysis::Limits::default())
+}
 fn prepare_with_analysis_limits(
     request: &Request<PathBuf>,
+    analysis_limits: ad_analysis::Limits,
+) -> AssetResult<PreparedAsset> {
+    prepare_with(request, DocumentId(request.ticket), analysis_limits)
+}
+fn prepare_with(
+    request: &Request<PathBuf>,
+    id: DocumentId,
     analysis_limits: ad_analysis::Limits,
 ) -> AssetResult<PreparedAsset> {
     let limits = ImportLimits::default();
@@ -103,13 +117,7 @@ fn prepare_with_analysis_limits(
         .filter(|ch| !ch.is_control())
         .take(128)
         .collect();
-    let document = ad_formats::import_glb(
-        source.into(),
-        name,
-        DocumentId(request.ticket),
-        limits,
-        &request.cancel,
-    )?;
+    let document = ad_formats::import_glb(source.into(), name, id, limits, &request.cancel)?;
     let snapshot = Arc::new(document.snapshot(limits, &request.cancel)?);
     let started = std::time::Instant::now();
     let diagnostics = ad_analysis::analyze(&document, analysis_limits, &request.cancel);

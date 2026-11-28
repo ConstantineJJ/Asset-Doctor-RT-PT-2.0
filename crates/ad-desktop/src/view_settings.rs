@@ -107,6 +107,7 @@ impl ViewerUi {
                     Tab::Health => "health",
                     Tab::Info => "info",
                     Tab::Rigging => "rigging",
+                    Tab::Params => "params",
                 },
                 "health_page": if self.health_page == HealthPage::Repair { "repair" } else { "analysis" },
                 "tree": self.show_tree,
@@ -375,6 +376,7 @@ impl ViewerUi {
             match layout.get("tab").and_then(Value::as_str) {
                 Some("info") => self.tab = Tab::Info,
                 Some("rigging") => self.tab = Tab::Rigging,
+                Some("params") => self.tab = Tab::Params,
                 Some("health") => self.tab = Tab::Health,
                 None if layout.get("tab").is_none() => {}
                 _ => bad.push("layout.tab".into()),

@@ -5,7 +5,7 @@
 Native Windows application for diagnosing, repairing and preparing 3D assets,
 written from scratch in Rust with a Vulkan renderer. Engineering prototype.
 
-Current build: **AD RT-PT v2.14.0**. Versions are MAJOR.MINOR.PATCH by
+Current build: **AD RT-PT v2.15.0**. Versions are MAJOR.MINOR.PATCH by
 significance: major reworks, notable features or large sets of fixes, and
 hotfixes.
 
@@ -55,6 +55,21 @@ hotfixes.
     Bottom (orthographic) and 3/4.
   - Status bar: the bug icon opens the program log. The window title and
     «Справка» show the version.
+- **Multi Compare (ADR-0068, in progress).** A second mode next to Basic for
+  up to 10 models, view only (no repairs, rig, saving or Undo there).
+  - Dropping two or more GLB files into the window, or opening more models
+    while one is open (**Ctrl+O** takes several files), starts Compare;
+    the Basic model keeps its edits and history and is shown read-only in
+    its slot.
+  - Ten coloured slots in two rows under the top bar: a click shows that
+    model, the right button opens its menu (show, remove).
+  - Switch modes with the Basic / Multi Compare buttons in the top bar,
+    the «Compare» button at the bottom of the viewport, or **Enter**.
+  - «В линейку» (lineup): all models in one scene on a shared floor, in a
+    line, a square or a circle; «Одна высота» scales every model (view
+    only) to the same height. Light, shadows and the SkyBox apply to all.
+    A click on a slot turns the camera to that model; **F** frames them all.
+  - The «Вьюпорты» and «Свободный» sub-modes come next.
 - **Mouse (ADR-0043, defaults).**
   - Left button selects and drags objects; right button opens the context
     menu.

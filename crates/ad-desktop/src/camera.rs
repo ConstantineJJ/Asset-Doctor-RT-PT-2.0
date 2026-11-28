@@ -60,6 +60,7 @@ impl View {
     }
 }
 
+#[derive(Clone)]
 pub struct Camera {
     center: Vec3,
     radius: f32,

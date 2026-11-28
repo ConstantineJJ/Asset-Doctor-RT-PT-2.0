@@ -75,6 +75,52 @@ pub const TINT_ALPHA: f32 = 0.45;
 /// ADR-0041 drag preview: view-projection including the preview transform,
 /// the eye and the lamp direction in the previewed model's frame.
 pub type ModelPreview = ([[f32; 4]; 4], [f32; 3], [f32; 3]);
+/// Shadow pass push constants: light matrix, then the scene's place.
+#[repr(C)]
+struct ShadowPush {
+    light_view_projection: [[f32; 4]; 4],
+    place: [f32; 4],
+    turn: [f32; 4],
+}
+/// ADR-0068: where a scene is drawn (view only): turned by `yaw` about +Y,
+/// scaled uniformly, then moved by `offset`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScenePlace {
+    pub offset: [f32; 3],
+    pub scale: f32,
+    pub yaw: f32,
+}
+impl Default for ScenePlace {
+    fn default() -> Self {
+        Self {
+            offset: [0.; 3],
+            scale: 1.,
+            yaw: 0.,
+        }
+    }
+}
+impl ScenePlace {
+    fn is_valid(&self) -> bool {
+        self.offset.iter().all(|v| v.is_finite())
+            && self.scale.is_finite()
+            && self.scale > 0.
+            && self.yaw.is_finite()
+    }
+    /// Push values: (offset, scale) and (cos, sin) of the turn.
+    fn push(&self) -> ([f32; 4], [f32; 4]) {
+        let [x, y, z] = self.offset;
+        (
+            [x, y, z, self.scale],
+            [self.yaw.cos(), self.yaw.sin(), 0., 0.],
+        )
+    }
+    /// A point of the scene where it is drawn.
+    pub fn apply(&self, p: [f32; 3]) -> [f32; 3] {
+        let (c, s) = (self.yaw.cos(), self.yaw.sin());
+        let turned = [c * p[0] + s * p[2], p[1], -s * p[0] + c * p[2]];
+        [0, 1, 2].map(|k| turned[k] * self.scale + self.offset[k])
+    }
+}
 /// One in-flight frame for the lifecycle experiment. No asset/document ownership.
 pub struct Renderer {
     swapchain: Option<Swapchain>,
@@ -92,6 +138,11 @@ pub struct Renderer {
     presented: vk::Fence,
     presentation_pending: bool,
     scene: Option<GpuScene>,
+    /// ADR-0068 Multi Compare: the main scene may be hidden or placed, and
+    /// more scenes are drawn with their own places.
+    primary_hidden: bool,
+    primary_place: ScenePlace,
+    extras: Vec<(DocumentId, GpuScene, ScenePlace)>,
     /// ADR-0066: frames whose vertices the skinning pass wrote.
     pub skin_frames: u64,
     scene_fault: Option<SceneFault>,
@@ -173,6 +224,9 @@ impl Renderer {
             presented: vk::Fence::null(),
             presentation_pending: false,
             scene: None,
+            primary_hidden: false,
+            primary_place: ScenePlace::default(),
+            extras: Vec::new(),
             skin_frames: 0,
             scene_fault: None,
             sample_textures: true,
@@ -293,6 +347,103 @@ impl Renderer {
             triangles: snapshot.indices.len() / 3,
             stage_ms: started.elapsed().as_millis(),
         })
+    }
+    /// ADR-0068: no model shown (Compare with nothing loaded yet). Waits for
+    /// the GPU first, so the dropped scene is no longer in use.
+    pub fn clear_scene(&mut self) -> GpuResult<()> {
+        if self.scene.is_some() {
+            self.wait_idle()?;
+            self.scene = None;
+            eprintln!("gpu_scene_cleared");
+        }
+        Ok(())
+    }
+    /// ADR-0068: uploads one more scene (a Compare model), drawn at the
+    /// origin until placed. The same document is never uploaded twice.
+    pub fn add_extra_scene(&mut self, snapshot: &GeometrySnapshot) -> GpuResult<()> {
+        if self
+            .extras
+            .iter()
+            .any(|(id, _, _)| *id == snapshot.document_id)
+        {
+            return Ok(());
+        }
+        let scene = GpuScene::new(self.gpu.clone(), snapshot)?;
+        eprintln!(
+            "gpu_extra_scene_added document={} geometry_bytes={} scenes={}",
+            snapshot.document_id.0,
+            scene.geometry_bytes(),
+            self.extras.len() + 1
+        );
+        self.extras
+            .push((snapshot.document_id, scene, ScenePlace::default()));
+        Ok(())
+    }
+    /// Drops one extra scene after the GPU stopped using it.
+    pub fn remove_extra_scene(&mut self, document: DocumentId) -> GpuResult<()> {
+        if let Some(index) = self.extras.iter().position(|(id, _, _)| *id == document) {
+            self.wait_idle()?;
+            self.extras.remove(index);
+            eprintln!(
+                "gpu_extra_scene_removed document={} scenes={}",
+                document.0,
+                self.extras.len()
+            );
+        }
+        Ok(())
+    }
+    /// Drops every extra scene (leaving Compare).
+    pub fn clear_extra_scenes(&mut self) -> GpuResult<()> {
+        if !self.extras.is_empty() {
+            self.wait_idle()?;
+            self.extras.clear();
+            eprintln!("gpu_extra_scenes_cleared");
+        }
+        Ok(())
+    }
+    pub fn has_extra_scene(&self, document: DocumentId) -> bool {
+        self.extras.iter().any(|(id, _, _)| *id == document)
+    }
+    pub fn extra_scenes(&self) -> usize {
+        self.extras.len()
+    }
+    /// Geometry bytes of the extra scenes (smoke evidence).
+    pub fn extra_geometry_bytes(&self) -> usize {
+        self.extras.iter().map(|(_, s, _)| s.geometry_bytes()).sum()
+    }
+    /// Places of the main scene (None hides it) and of the extra scenes.
+    /// Invalid places are ignored.
+    pub fn set_scene_places(
+        &mut self,
+        primary: Option<ScenePlace>,
+        extras: &[(DocumentId, ScenePlace)],
+    ) {
+        self.primary_hidden = primary.is_none();
+        self.primary_place = primary.filter(ScenePlace::is_valid).unwrap_or_default();
+        for (document, place) in extras {
+            if let Some(entry) = self.extras.iter_mut().find(|(id, _, _)| id == document)
+                && place.is_valid()
+            {
+                entry.2 = *place;
+            }
+        }
+    }
+    /// Device-local memory of the GPU (largest device-local heap).
+    pub fn device_local_bytes(&self) -> u64 {
+        // SAFETY: plain property query on the live physical device.
+        let memory = unsafe {
+            self.gpu
+                .surface
+                .context
+                .instance
+                .get_physical_device_memory_properties(self.gpu.physical)
+        };
+        memory.memory_heaps[..memory.memory_heap_count as usize]
+            .iter()
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size)
+            .max()
+            .unwrap_or(0)
     }
     /// Smoke/test seam: the next `stage_scene` fails at the given step after
     /// the candidate was really uploaded. One-shot; never set by product UI.
@@ -683,10 +834,20 @@ impl Renderer {
                 self.skin_frames += 1;
             }
             // ADR-0044: the lamp's depth map before the main pass.
-            if let (Some(shadow), Some(map), Some(scene)) = (
+            // ADR-0068: every drawn scene, each with its place.
+            let mut drawn: Vec<(&GpuScene, ScenePlace, bool)> = Vec::new();
+            if !self.primary_hidden
+                && let Some(scene) = self.scene.as_ref()
+            {
+                drawn.push((scene, self.primary_place, true));
+            }
+            for (_, scene, place) in &self.extras {
+                drawn.push((scene, *place, false));
+            }
+            if let (Some(shadow), Some(map), false) = (
                 self.active_shadow(),
                 self.shadow_map.as_ref(),
-                self.scene.as_ref(),
+                drawn.is_empty(),
             ) {
                 map.begin(self.command);
                 device.cmd_bind_pipeline(
@@ -694,35 +855,44 @@ impl Renderer {
                     vk::PipelineBindPoint::GRAPHICS,
                     map.pipeline,
                 );
-                let matrix = shadow.light_view_projection;
-                let bytes =
-                    std::slice::from_raw_parts((&matrix as *const [[f32; 4]; 4]).cast::<u8>(), 64);
-                device.cmd_push_constants(
-                    self.command,
-                    map.layout,
-                    vk::ShaderStageFlags::VERTEX,
-                    0,
-                    bytes,
-                );
-                device.cmd_bind_vertex_buffers(self.command, 0, &[scene.vertices.handle], &[0]);
-                device.cmd_bind_index_buffer(
-                    self.command,
-                    scene.indices.handle,
-                    0,
-                    vk::IndexType::UINT32,
-                );
-                for (index, draw) in scene.draws.iter().enumerate() {
-                    if self.draw_override(index, scene.draws.len()).hidden {
-                        continue;
-                    }
-                    device.cmd_draw_indexed(
-                        self.command,
-                        draw.index_count,
-                        1,
-                        draw.index_start,
-                        0,
-                        0,
+                for (scene, place, primary) in &drawn {
+                    let (place_push, turn_push) = place.push();
+                    let push = ShadowPush {
+                        light_view_projection: shadow.light_view_projection,
+                        place: place_push,
+                        turn: turn_push,
+                    };
+                    let bytes = std::slice::from_raw_parts(
+                        (&push as *const ShadowPush).cast::<u8>(),
+                        std::mem::size_of::<ShadowPush>(),
                     );
+                    device.cmd_push_constants(
+                        self.command,
+                        map.layout,
+                        vk::ShaderStageFlags::VERTEX,
+                        0,
+                        bytes,
+                    );
+                    device.cmd_bind_vertex_buffers(self.command, 0, &[scene.vertices.handle], &[0]);
+                    device.cmd_bind_index_buffer(
+                        self.command,
+                        scene.indices.handle,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    for (index, draw) in scene.draws.iter().enumerate() {
+                        if *primary && self.draw_override(index, scene.draws.len()).hidden {
+                            continue;
+                        }
+                        device.cmd_draw_indexed(
+                            self.command,
+                            draw.index_count,
+                            1,
+                            draw.index_start,
+                            0,
+                            0,
+                        );
+                    }
                 }
                 device.cmd_end_render_pass(self.command);
                 self.shadow_frames += 1;
@@ -743,8 +913,10 @@ impl Renderer {
                 })
             };
             // Object outline: the selected/hovered draws into the mask image.
-            let outline_on =
-                !self.outline.is_empty() && self.scene.is_some() && scene_rect.is_some();
+            let outline_on = !self.outline.is_empty()
+                && self.scene.is_some()
+                && !self.primary_hidden
+                && scene_rect.is_some();
             if let (true, Some(target), Some(scene), Some(rect)) = (
                 outline_on,
                 chain.outline.as_ref(),
@@ -856,7 +1028,7 @@ impl Renderer {
                     .clear_values(&clear),
                 vk::SubpassContents::INLINE,
             );
-            if let (Some(scene), Some(rect)) = (self.scene.as_ref(), scene_rect) {
+            if let (false, Some(rect)) = (drawn.is_empty(), scene_rect) {
                 let pipeline = chain
                     .pipeline
                     .as_ref()
@@ -964,28 +1136,6 @@ impl Renderer {
                         pipeline.handle,
                     );
                 }
-                device.cmd_bind_vertex_buffers(
-                    self.command,
-                    0,
-                    &[
-                        scene.vertices.handle,
-                        scene.uvs.handle,
-                        scene.colors.handle,
-                        scene.normals.handle,
-                        scene.metallic_roughness_uvs.handle,
-                        scene.normal_uvs.handle,
-                        scene.tangents.handle,
-                        scene.occlusion_uvs.handle,
-                        scene.emissive_uvs.handle,
-                    ],
-                    &[0, 0, 0, 0, 0, 0, 0, 0, 0],
-                );
-                device.cmd_bind_index_buffer(
-                    self.command,
-                    scene.indices.handle,
-                    0,
-                    vk::IndexType::UINT32,
-                );
                 // A data channel samples every material map, like PBR does.
                 let shading = if self.channel == crate::lighting::Channel::Lit {
                     self.lighting
@@ -999,18 +1149,27 @@ impl Renderer {
                 // glTF BLEND draws come last, after the floor, back to front
                 // (by the distance of their centres to the eye); they test
                 // depth but do not write it.
+                // ADR-0068: (scene, draw) pairs; blended draws of all scenes
+                // are sorted together, at their placed centres.
                 let eye = self.model_preview.map_or(self.eye, |p| p.1);
-                let mut blended: Vec<usize> = (0..scene.draws.len())
-                    .filter(|&i| scene.draws[i].blend)
+                let mut blended: Vec<(usize, usize)> = drawn
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(s, (scene, _, _))| {
+                        (0..scene.draws.len())
+                            .filter(|&i| scene.draws[i].blend)
+                            .map(move |i| (s, i))
+                    })
                     .collect();
-                blended.sort_by(|&a, &b| {
-                    let d = |i: usize| {
-                        let c = scene.draws[i].centre;
+                blended.sort_by(|&(sa, a), &(sb, b)| {
+                    let d = |s: usize, i: usize| {
+                        let (scene, place, _) = &drawn[s];
+                        let c = place.apply(scene.draws[i].centre);
                         (0..3)
                             .map(|k| (c[k] - eye[k]) * (c[k] - eye[k]))
                             .sum::<f32>()
                     };
-                    d(b).total_cmp(&d(a))
+                    d(sb, b).total_cmp(&d(sa, a))
                 });
                 // Passes: 0 opaque fill, 1 wireframe, 2 floor grid, 3 blended.
                 let mut passes = vec![0usize];
@@ -1071,16 +1230,55 @@ impl Renderer {
                         );
                         self.blend_frames += 1;
                     }
-                    let order: Vec<usize> = match pass {
-                        0 => (0..scene.draws.len())
-                            .filter(|&i| !scene.draws[i].blend)
-                            .collect(),
+                    let order: Vec<(usize, usize)> = match pass {
                         3 => blended.clone(),
-                        _ => (0..scene.draws.len()).collect(),
+                        _ => drawn
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(s, (scene, _, _))| {
+                                (0..scene.draws.len())
+                                    .filter(move |&i| pass != 0 || !scene.draws[i].blend)
+                                    .map(move |i| (s, i))
+                            })
+                            .collect(),
                     };
-                    for index in order {
+                    let mut bound = None;
+                    for (s, index) in order {
+                        let (scene, place, primary) = &drawn[s];
+                        if bound != Some(s) {
+                            bound = Some(s);
+                            device.cmd_bind_vertex_buffers(
+                                self.command,
+                                0,
+                                &[
+                                    scene.vertices.handle,
+                                    scene.uvs.handle,
+                                    scene.colors.handle,
+                                    scene.normals.handle,
+                                    scene.metallic_roughness_uvs.handle,
+                                    scene.normal_uvs.handle,
+                                    scene.tangents.handle,
+                                    scene.occlusion_uvs.handle,
+                                    scene.emissive_uvs.handle,
+                                ],
+                                &[0, 0, 0, 0, 0, 0, 0, 0, 0],
+                            );
+                            device.cmd_bind_index_buffer(
+                                self.command,
+                                scene.indices.handle,
+                                0,
+                                vk::IndexType::UINT32,
+                            );
+                        }
                         let draw = &scene.draws[index];
-                        let mark = self.draw_override(index, scene.draws.len());
+                        // Work-Tree marks and the object preview belong to
+                        // the main scene only.
+                        let mark = if *primary {
+                            self.draw_override(index, scene.draws.len())
+                        } else {
+                            DrawOverride::default()
+                        };
+                        let (place_push, turn_push) = place.push();
                         if mark.hidden {
                             continue;
                         }
@@ -1117,16 +1315,19 @@ impl Renderer {
                                 draw.emissive_factor[1],
                                 draw.emissive_factor[2],
                                 // ADR-0048: this draw follows the drag preview.
-                                if self
-                                    .node_preview
-                                    .as_ref()
-                                    .is_some_and(|p| p.1.contains(&index))
+                                if *primary
+                                    && self
+                                        .node_preview
+                                        .as_ref()
+                                        .is_some_and(|p| p.1.contains(&index))
                                 {
                                     1.
                                 } else {
                                     0.
                                 },
                             ],
+                            place: place_push,
+                            turn: turn_push,
                         };
                         // mesh.frag bit 128: wireframe line colour.
                         let push = if pass == 1 {
@@ -1307,7 +1508,7 @@ impl Renderer {
                 Ok(changed) => {
                     self.presentation_pending = true;
                     self.frames += 1;
-                    if self.scene.is_some() {
+                    if (self.scene.is_some() && !self.primary_hidden) || !self.extras.is_empty() {
                         self.mesh_frames += 1;
                         if self.lighting.mode == ShadingMode::DirectPbr {
                             self.pbr_frames += 1;
@@ -1369,6 +1570,7 @@ impl Drop for Renderer {
         self.overlay = None;
         self.swapchain = None;
         self.scene = None;
+        self.extras.clear();
         self.frame = None;
         // SAFETY: All queued work and presentation payloads were retired above;
         // on device loss Vulkan allows destruction. Partial-init handles may be null.
@@ -1390,7 +1592,7 @@ impl Drop for Renderer {
 
 #[cfg(test)]
 mod tests {
-    use super::SceneFault;
+    use super::{SceneFault, ScenePlace, ShadowPush};
 
     #[test]
     fn scene_fault_names_are_explicit_and_unknown_names_refuse() {
@@ -1399,5 +1601,36 @@ mod tests {
         for bad in ["", "Upload", "none", "device-lost"] {
             assert!(bad.parse::<SceneFault>().is_err());
         }
+    }
+
+    #[test]
+    fn scene_place_turns_scales_then_moves_like_the_shaders() {
+        // ADR-0068: the shadow push matches shadow.vert (mat4, vec4, vec4).
+        assert_eq!(std::mem::size_of::<ShadowPush>(), 96);
+        let identity = ScenePlace::default();
+        assert_eq!(identity.apply([1., 2., 3.]), [1., 2., 3.]);
+        assert_eq!(identity.push(), ([0., 0., 0., 1.], [1., 0., 0., 0.]));
+        let place = ScenePlace {
+            offset: [10., 0., 0.],
+            scale: 2.,
+            yaw: std::f32::consts::FRAC_PI_2,
+        };
+        // A quarter turn about +Y takes +X to -Z (mesh.vert turned()).
+        let p = place.apply([1., 1., 0.]);
+        assert!((p[0] - 10.).abs() < 1e-5 && (p[1] - 2.).abs() < 1e-5 && (p[2] + 2.).abs() < 1e-5);
+        assert!(
+            !ScenePlace {
+                scale: 0.,
+                ..identity
+            }
+            .is_valid()
+        );
+        assert!(
+            !ScenePlace {
+                yaw: f32::NAN,
+                ..identity
+            }
+            .is_valid()
+        );
     }
 }

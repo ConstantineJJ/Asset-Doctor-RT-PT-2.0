@@ -36,9 +36,11 @@ pub enum Action {
     Cancel,
     Orbit,
     Pan,
+    /// ADR-0068: Basic / Multi Compare.
+    ToggleCompare,
 }
 impl Action {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Open,
         Self::Save,
         Self::SaveCopy,
@@ -66,6 +68,7 @@ impl Action {
         Self::Cancel,
         Self::Orbit,
         Self::Pan,
+        Self::ToggleCompare,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -96,6 +99,7 @@ impl Action {
             Self::Cancel => "Отмена загрузки/правки",
             Self::Orbit => "Камера: вращать (держать)",
             Self::Pan => "Камера: сдвигать (держать)",
+            Self::ToggleCompare => "Режим: Basic / Multi Compare",
         }
     }
     /// Stable name in the bindings file.
@@ -128,6 +132,7 @@ impl Action {
             Self::Cancel => "cancel",
             Self::Orbit => "orbit",
             Self::Pan => "pan",
+            Self::ToggleCompare => "toggle_compare",
         }
     }
     /// Held mouse actions; everything else fires once on press.
@@ -423,6 +428,8 @@ pub fn default_slots(action: Action) -> Slots {
         // Owner 2026-11-28: W shows and hides the wireframe.
         Action::ToggleWireframe => [Some(Chord::plain(K::KeyW)), None],
         Action::Help => [Some(Chord::plain(K::KeyH)), None],
+        // Owner 2026-11-28: Enter switches Basic and Multi Compare.
+        Action::ToggleCompare => [Some(Chord::plain(K::Enter)), None],
         Action::Cancel => [Some(Chord::plain(K::Escape)), None],
         // 2026-11-21: the left button selects and the right one opens the
         // context menu; the side buttons turn and move the camera, with
