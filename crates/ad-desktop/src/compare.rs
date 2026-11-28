@@ -3,7 +3,8 @@
 //! model may sit in a slot too, but it stays owned by Basic.
 use crate::imports::PreparedAsset;
 use crate::worker::{Request, Worker};
-use ad_document::{AssetResult, geometry_bytes};
+use ad_document::{AssetResult, Bounds, geometry_bytes};
+use ad_render_vulkan::renderer::ScenePlace;
 use std::{collections::VecDeque, path::PathBuf};
 
 pub const SLOTS: usize = 10;
@@ -38,14 +39,29 @@ pub enum Holder {
 
 pub struct Entry {
     pub name: String,
-    /// Accounted CPU bytes (0 for the Basic model: Basic owns it).
+    /// Accounted CPU and GPU bytes (0 for the Basic model: Basic owns it).
     pub bytes: u64,
+    pub gpu_bytes: u64,
     pub holder: Holder,
+}
+
+/// «В линейку» arrangements (owner 2026-11-28).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Arrangement {
+    #[default]
+    Line,
+    Square,
+    Circle,
 }
 
 pub struct Compare {
     pub slots: Vec<Option<Entry>>,
     pub shown: Option<usize>,
+    pub arrangement: Arrangement,
+    /// Auto-height: every model scaled (view only) to the same height.
+    pub same_height: bool,
+    /// GPU budget of the Compare scenes (set from the device on entry).
+    pub gpu_budget: u64,
     pending: VecDeque<PathBuf>,
     loading: Option<PathBuf>,
     imports: Worker<PathBuf, PreparedAsset>,
@@ -84,6 +100,9 @@ impl Compare {
         Self {
             slots: (0..SLOTS).map(|_| None).collect(),
             shown: None,
+            arrangement: Arrangement::Line,
+            same_height: false,
+            gpu_budget: u64::MAX,
             pending: VecDeque::new(),
             loading: None,
             imports: Worker::new(prepare, "Importer could not safely decode this model"),
@@ -100,6 +119,9 @@ impl Compare {
     }
     pub fn total_bytes(&self) -> u64 {
         self.slots.iter().flatten().map(|e| e.bytes).sum()
+    }
+    pub fn total_gpu_bytes(&self) -> u64 {
+        self.slots.iter().flatten().map(|e| e.gpu_bytes).sum()
     }
     pub fn basic_slot(&self) -> Option<usize> {
         self.slots.iter().position(|e| {
@@ -119,6 +141,7 @@ impl Compare {
         self.slots[slot] = Some(Entry {
             name: name.to_owned(),
             bytes: 0,
+            gpu_bytes: 0,
             holder: Holder::Basic,
         });
         Some(slot)
@@ -173,6 +196,15 @@ impl Compare {
                 self.total_bytes() >> 20
             ));
         }
+        let gpu_bytes = gpu_accounted_bytes(&asset);
+        if self.total_gpu_bytes().saturating_add(gpu_bytes) > self.gpu_budget {
+            return Polled::Refused(format!(
+                "{name}: не хватит видеопамяти сравнения ({} МБ, занято {} из {} МБ); уберите модель",
+                gpu_bytes >> 20,
+                self.total_gpu_bytes() >> 20,
+                self.gpu_budget >> 20
+            ));
+        }
         let Some(slot) = self.slots.iter().position(Option::is_none) else {
             return Polled::Refused(format!("{name}: все 10 мест заняты"));
         };
@@ -184,6 +216,7 @@ impl Compare {
         self.slots[slot] = Some(Entry {
             name,
             bytes,
+            gpu_bytes,
             holder: Holder::Loaded(Some(Box::new(asset))),
         });
         Polled::Added(slot)
@@ -224,6 +257,157 @@ impl Compare {
     }
 }
 
+/// GPU bytes of a Compare scene: its geometry buffers and textures with mips.
+pub fn gpu_accounted_bytes(asset: &PreparedAsset) -> u64 {
+    let snapshot = asset.snapshot();
+    let geometry =
+        geometry_bytes(snapshot.positions.len(), snapshot.indices.len()).unwrap_or(usize::MAX);
+    let textures = asset.document().texture_stats();
+    (geometry as u64).saturating_add(textures.mip_bytes.max(textures.rgba_bytes) as u64)
+}
+
+/// ADR-0068 «В линейку»: where each model stands (view only). Every model
+/// is put with its bottom centre on the floor point of its place; with
+/// `same_height` all get the mean height. Input order is kept.
+pub fn arrange(bounds: &[Bounds], arrangement: Arrangement, same_height: bool) -> Vec<ScenePlace> {
+    let heights: Vec<f32> = bounds.iter().map(|b| b.max[1] - b.min[1]).collect();
+    let usable: Vec<f32> = heights
+        .iter()
+        .copied()
+        .filter(|h| h.is_finite() && *h > 1e-6)
+        .collect();
+    let target = if usable.is_empty() {
+        1.
+    } else {
+        usable.iter().sum::<f32>() / usable.len() as f32
+    };
+    let scales: Vec<f32> = heights
+        .iter()
+        .map(|&h| {
+            if same_height && h.is_finite() && h > 1e-6 {
+                target / h
+            } else {
+                1.
+            }
+        })
+        .collect();
+    // Footprint after scaling (X width, Z depth) and a gap between models.
+    let sizes: Vec<(f32, f32)> = bounds
+        .iter()
+        .zip(&scales)
+        .map(|(b, s)| {
+            let w = ((b.max[0] - b.min[0]) * s).max(0.);
+            let d = ((b.max[2] - b.min[2]) * s).max(0.);
+            (
+                if w.is_finite() { w } else { 0. },
+                if d.is_finite() { d } else { 0. },
+            )
+        })
+        .collect();
+    let largest = sizes
+        .iter()
+        .map(|(w, d)| w.max(*d))
+        .fold(0f32, f32::max)
+        .max(1e-3);
+    let gap = largest * 0.25;
+    let n = bounds.len();
+    let spots: Vec<[f32; 2]> = match arrangement {
+        Arrangement::Line => {
+            let total: f32 =
+                sizes.iter().map(|(w, _)| w).sum::<f32>() + gap * n.saturating_sub(1) as f32;
+            let mut x = -total / 2.;
+            sizes
+                .iter()
+                .map(|(w, _)| {
+                    let centre = x + w / 2.;
+                    x += w + gap;
+                    [centre, 0.]
+                })
+                .collect()
+        }
+        Arrangement::Square => {
+            let columns = (n as f32).sqrt().ceil().max(1.) as usize;
+            let rows = n.div_ceil(columns);
+            let cell = largest + gap;
+            (0..n)
+                .map(|i| {
+                    let (row, column) = (i / columns, i % columns);
+                    [
+                        (column as f32 - (columns - 1) as f32 / 2.) * cell,
+                        (row as f32 - (rows - 1) as f32 / 2.) * cell,
+                    ]
+                })
+                .collect()
+        }
+        Arrangement::Circle => {
+            if n <= 1 {
+                vec![[0., 0.]; n]
+            } else {
+                let cell = largest + gap;
+                // Neighbours on the circle stay a cell apart.
+                let radius = cell / (2. * (std::f32::consts::PI / n as f32).sin());
+                (0..n)
+                    .map(|i| {
+                        let a = i as f32 * std::f32::consts::TAU / n as f32;
+                        [radius * a.sin(), radius * a.cos()]
+                    })
+                    .collect()
+            }
+        }
+    };
+    bounds
+        .iter()
+        .zip(&scales)
+        .zip(spots)
+        .map(|((b, &s), [x, z])| {
+            let bottom = [
+                (b.min[0] + b.max[0]) / 2.,
+                b.min[1],
+                (b.min[2] + b.max[2]) / 2.,
+            ];
+            let offset = [x - bottom[0] * s, -bottom[1] * s, z - bottom[2] * s];
+            if offset.iter().all(|v| v.is_finite()) {
+                ScenePlace {
+                    offset,
+                    scale: s,
+                    yaw: 0.,
+                }
+            } else {
+                ScenePlace::default()
+            }
+        })
+        .collect()
+}
+
+/// Bounds of a model where it is drawn (its eight corners placed).
+pub fn placed_bounds(bounds: &Bounds, place: &ScenePlace) -> Bounds {
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for i in 0..8 {
+        let corner = [0, 1, 2].map(|k| {
+            if i >> k & 1 == 0 {
+                bounds.min[k]
+            } else {
+                bounds.max[k]
+            }
+        });
+        let p = place.apply(corner);
+        for k in 0..3 {
+            min[k] = min[k].min(p[k]);
+            max[k] = max[k].max(p[k]);
+        }
+    }
+    Bounds { min, max }
+}
+
+/// The smallest box around all given boxes (None if there are none).
+pub fn union(boxes: impl IntoIterator<Item = Bounds>) -> Option<Bounds> {
+    boxes.into_iter().reduce(|a, b| Bounds {
+        min: [0, 1, 2].map(|k| a.min[k].min(b.min[k])),
+        max: [0, 1, 2].map(|k| a.max[k].max(b.max[k])),
+    })
+}
+
 pub fn file_name(path: &std::path::Path) -> String {
     path.file_name()
         .unwrap_or_default()
@@ -240,6 +424,8 @@ pub struct View {
     pub slots: Vec<Option<SlotView>>,
     pub shown: Option<usize>,
     pub queued: usize,
+    pub arrangement: Arrangement,
+    pub same_height: bool,
 }
 #[derive(Clone)]
 pub struct SlotView {
@@ -262,6 +448,8 @@ impl Compare {
                 .collect(),
             shown: self.shown,
             queued: self.queued(),
+            arrangement: self.arrangement,
+            same_height: self.same_height,
         }
     }
 }
@@ -282,6 +470,82 @@ mod tests {
             assert!(started.elapsed().as_secs() < 30, "import timed out");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    fn cube(min: [f32; 3], size: f32, height: f32) -> Bounds {
+        Bounds {
+            min,
+            max: [min[0] + size, min[1] + height, min[2] + size],
+        }
+    }
+
+    #[test]
+    fn line_stands_models_on_the_floor_side_by_side_without_overlap() {
+        let boxes = [
+            cube([5., 2., 5.], 1., 1.),
+            cube([-3., -1., 0.], 2., 4.),
+            cube([0., 0., 0.], 1., 2.),
+        ];
+        let places = arrange(&boxes, Arrangement::Line, false);
+        let placed: Vec<Bounds> = boxes
+            .iter()
+            .zip(&places)
+            .map(|(b, p)| placed_bounds(b, p))
+            .collect();
+        for b in &placed {
+            assert!(b.min[1].abs() < 1e-5, "on the floor: {b:?}");
+            assert!(
+                ((b.min[2] + b.max[2]) / 2.).abs() < 1e-5,
+                "on the line: {b:?}"
+            );
+        }
+        for pair in placed.windows(2) {
+            assert!(pair[0].max[0] < pair[1].min[0], "kept apart in order");
+        }
+        // The line is centred on the origin.
+        let all = union(placed.iter().copied()).unwrap();
+        assert!((all.min[0] + all.max[0]).abs() < 1e-4);
+        // Sizes are untouched without auto-height.
+        assert!(places.iter().all(|p| p.scale == 1.));
+    }
+
+    #[test]
+    fn same_height_gives_every_model_the_mean_height() {
+        let boxes = [cube([0.; 3], 1., 1.), cube([0.; 3], 1., 3.)];
+        let places = arrange(&boxes, Arrangement::Square, true);
+        for (b, p) in boxes.iter().zip(&places) {
+            let placed = placed_bounds(b, p);
+            assert!((placed.max[1] - placed.min[1] - 2.).abs() < 1e-5);
+        }
+        // A flat model keeps its size.
+        let flat = arrange(&[cube([0.; 3], 1., 0.)], Arrangement::Line, true);
+        assert_eq!(flat[0].scale, 1.);
+    }
+
+    #[test]
+    fn square_and_circle_keep_neighbours_apart() {
+        let boxes: Vec<Bounds> = (0..7).map(|_| cube([0.; 3], 1., 1.)).collect();
+        for arrangement in [Arrangement::Square, Arrangement::Circle] {
+            let places = arrange(&boxes, arrangement, false);
+            let centres: Vec<[f32; 3]> = boxes
+                .iter()
+                .zip(&places)
+                .map(|(b, p)| {
+                    let q = placed_bounds(b, p);
+                    [0, 1, 2].map(|k| (q.min[k] + q.max[k]) / 2.)
+                })
+                .collect();
+            for (i, a) in centres.iter().enumerate() {
+                for b in &centres[i + 1..] {
+                    let d = ((a[0] - b[0]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+                    assert!(d >= 1.2, "{arrangement:?} too close: {d}");
+                }
+            }
+        }
+        // One model stands at the origin in a circle.
+        let one = arrange(&boxes[..1], Arrangement::Circle, false);
+        let q = placed_bounds(&boxes[0], &one[0]);
+        assert!(((q.min[0] + q.max[0]) / 2.).abs() < 1e-5);
     }
 
     #[test]

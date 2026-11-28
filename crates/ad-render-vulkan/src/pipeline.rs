@@ -10,6 +10,10 @@ pub(crate) struct Push {
     pub material: [f32; 4],
     pub view: [f32; 4],
     pub emissive: [f32; 4],
+    /// ADR-0068 scene placement: translation and uniform scale, then
+    /// cos / sin of the turn about +Y (identity: 0,0,0,1 and 1,0).
+    pub place: [f32; 4],
+    pub turn: [f32; 4],
 }
 pub(crate) struct MeshPipeline {
     pub handle: vk::Pipeline,
@@ -319,10 +323,13 @@ mod tests {
     use super::Push;
     #[test]
     fn push_layout_matches_glsl_and_guaranteed_vulkan_budget() {
-        assert_eq!(std::mem::size_of::<Push>(), 64);
+        // ADR-0068: place and turn added; still within the guaranteed 128.
+        assert_eq!(std::mem::size_of::<Push>(), 96);
         assert_eq!(std::mem::offset_of!(Push, base_color), 0);
         assert_eq!(std::mem::offset_of!(Push, material), 16);
         assert_eq!(std::mem::offset_of!(Push, view), 32);
         assert_eq!(std::mem::offset_of!(Push, emissive), 48);
+        assert_eq!(std::mem::offset_of!(Push, place), 64);
+        assert_eq!(std::mem::offset_of!(Push, turn), 80);
     }
 }

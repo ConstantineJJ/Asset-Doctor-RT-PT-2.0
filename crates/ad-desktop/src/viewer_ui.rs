@@ -101,6 +101,8 @@ pub struct Actions {
     pub compare_mode: Option<bool>,
     pub compare_show: Option<usize>,
     pub compare_remove: Option<usize>,
+    pub compare_arrangement: Option<crate::compare::Arrangement>,
+    pub compare_same_height: Option<bool>,
     pub fit: bool,
     pub cancel: bool,
     /// Start a read-only repair preview for this source primitive.
@@ -312,6 +314,10 @@ pub struct ViewerUi {
     slot_rects: Vec<egui::Rect>,
     #[cfg(test)]
     compare_button_rect: egui::Rect,
+    #[cfg(test)]
+    arrangement_rects: Vec<(crate::compare::Arrangement, egui::Rect)>,
+    #[cfg(test)]
+    same_height_rect: egui::Rect,
     pub context: egui::Context,
     input: Option<egui_winit::State>,
     pub show_tree: bool,
@@ -566,6 +572,10 @@ impl Default for ViewerUi {
             slot_rects: Vec::new(),
             #[cfg(test)]
             compare_button_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            arrangement_rects: Vec::new(),
+            #[cfg(test)]
+            same_height_rect: egui::Rect::NOTHING,
             context,
             input: None,
             show_tree: false,
@@ -2297,6 +2307,8 @@ mod tests {
             slots: (0..crate::compare::SLOTS).map(|_| None).collect(),
             shown: Some(0),
             queued: 1,
+            arrangement: crate::compare::Arrangement::Line,
+            same_height: false,
         };
         view.slots[0] = Some(crate::compare::SlotView {
             name: "Basic.glb".into(),
@@ -2327,6 +2339,21 @@ mod tests {
         let empty = ui.slot_rects[5];
         let actions = click(&mut ui, None, empty, size);
         assert_eq!(actions.compare_show, None);
+        // «В линейку»: arrangements and one height.
+        let circle = ui
+            .arrangement_rects
+            .iter()
+            .find(|(a, _)| *a == crate::compare::Arrangement::Circle)
+            .unwrap()
+            .1;
+        let actions = click(&mut ui, None, circle, size);
+        assert_eq!(
+            actions.compare_arrangement,
+            Some(crate::compare::Arrangement::Circle)
+        );
+        let height = ui.same_height_rect;
+        let actions = click(&mut ui, None, height, size);
+        assert_eq!(actions.compare_same_height, Some(true));
         // The Basic mode button asks to go back.
         let basic = ui.mode_rects.iter().find(|(c, _)| !c).unwrap().1;
         let actions = click(&mut ui, None, basic, size);

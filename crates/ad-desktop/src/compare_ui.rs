@@ -1,7 +1,7 @@
 //! ADR-0068 Multi Compare interface: the mode buttons, ten coloured slots
 //! under the top bar, the bottom block and the Basic «Compare» button.
 use super::{Actions, ViewerUi};
-use crate::compare::{SLOT_COLORS, SLOTS, View};
+use crate::compare::{Arrangement, SLOT_COLORS, SLOTS, View};
 use crate::icons::Icon;
 use egui::{Color32, RichText};
 
@@ -150,30 +150,71 @@ impl ViewerUi {
         view: &View,
         actions: &mut Actions,
     ) {
+        #[cfg(test)]
+        self.arrangement_rects.clear();
         egui::Panel::bottom("compare_block")
             .exact_size(46.)
             .resizable(false)
             .show(root, |ui| {
                 ui.horizontal_centered(|ui| {
-                    for (icon, label, hint) in [
+                    // Sub-modes: «В линейку» works; the others come next.
+                    for (icon, label, hint, ready) in [
                         (
                             Icon::Camera,
                             "Вьюпорты",
-                            "Каждая модель в своём вьюпорте — следующие шаги",
+                            "Каждая модель в своём вьюпорте — следующий шаг",
+                            false,
                         ),
                         (
                             Icon::Radar,
                             "В линейку",
-                            "Все модели в линию, квадрат или круг — следующие шаги",
+                            "Все модели в одной сцене: линия, квадрат или круг",
+                            true,
                         ),
                         (
                             Icon::Waypoint,
                             "Свободный",
                             "Свободная расстановка по полу — следующие шаги",
+                            false,
                         ),
                     ] {
-                        ui.add_enabled(false, self.icons.button(icon, 22., label))
-                            .on_disabled_hover_text(hint);
+                        let response = ui.add_enabled(
+                            ready,
+                            self.icons
+                                .button(icon, 22., label)
+                                .selected(ready)
+                                .corner_radius(10.),
+                        );
+                        if ready {
+                            response.on_hover_text(hint);
+                        } else {
+                            response.on_disabled_hover_text(hint);
+                        }
+                    }
+                    ui.separator();
+                    for (arrangement, label, hint) in [
+                        (Arrangement::Line, "Линия", "Модели в одну линию"),
+                        (Arrangement::Square, "Квадрат", "Модели сеткой, почти квадратом"),
+                        (Arrangement::Circle, "Круг", "Модели по кругу"),
+                    ] {
+                        let response = ui
+                            .add(egui::Button::selectable(view.arrangement == arrangement, label))
+                            .on_hover_text(hint);
+                        #[cfg(test)]
+                        self.arrangement_rects.push((arrangement, response.rect));
+                        if response.clicked() {
+                            actions.compare_arrangement = Some(arrangement);
+                        }
+                    }
+                    let height = ui
+                        .add(egui::Button::selectable(view.same_height, "Одна высота"))
+                        .on_hover_text("Автовыравнивание: все модели одной высоты (только вид, файлы не меняются)");
+                    #[cfg(test)]
+                    {
+                        self.same_height_rect = height.rect;
+                    }
+                    if height.clicked() {
+                        actions.compare_same_height = Some(!view.same_height);
                     }
                     ui.separator();
                     let count = view.slots.iter().flatten().count();

@@ -65,8 +65,11 @@ hotfixes.
     model, the right button opens its menu (show, remove).
   - Switch modes with the Basic / Multi Compare buttons in the top bar,
     the «Compare» button at the bottom of the viewport, or **Enter**.
-  - For now one model is shown at a time; the sub-modes (viewports,
-    lineup, free placement) come next.
+  - «В линейку» (lineup): all models in one scene on a shared floor, in a
+    line, a square or a circle; «Одна высота» scales every model (view
+    only) to the same height. Light, shadows and the SkyBox apply to all.
+    A click on a slot turns the camera to that model; **F** frames them all.
+  - The «Вьюпорты» and «Свободный» sub-modes come next.
 - **Mouse (ADR-0043, defaults).**
   - Left button selects and drags objects; right button opens the context
     menu.
