@@ -1,3 +1,4 @@
+use crate::hint::Hint;
 use crate::{imports::PreparedAsset, ui_model::SceneTree};
 use ad_render_vulkan::{
     SurfaceSize,
@@ -567,6 +568,8 @@ impl Default for ViewerUi {
         visuals.selection.bg_fill = Color32::from_rgb(100, 42, 49);
         visuals.selection.stroke = egui::Stroke::new(1., Color32::from_rgb(255, 205, 208));
         context.set_visuals(visuals);
+        // Owner 2026-11-29: bolder hints after half a second.
+        crate::hint::install(&context);
         let icons = crate::icons::Icons::load(&context);
         Self {
             icons,
@@ -834,7 +837,7 @@ impl ViewerUi {
                         .range(range.clone())
                         .max_decimals(4),
                 )
-                .on_hover_text("Куда сдвинута нижняя точка центра модели от исходного положения, в единицах файла. Тяните или введите число и нажмите Enter; отпускание — одна правка. Колёсико — шаг 1 % размера модели.");
+                .hint("Куда сдвинута нижняя точка центра модели от исходного положения, в единицах файла. Тяните или введите число и нажмите Enter; отпускание — одна правка. Колёсико — шаг 1 % размера модели.");
                 track(ui, r, &mut fields.offset[axis], extent * 0.01, range);
             }
         });
@@ -849,7 +852,7 @@ impl ViewerUi {
                         .range(-180.0..=180.0)
                         .max_decimals(2),
                 )
-                .on_hover_text(
+                .hint(
                     "Поворот вокруг вертикальной оси (по горизонтали) от нижней точки центра. Колёсико — шаг 1°.",
                 );
             track(ui, r, &mut fields.yaw, 1., -180.0..=180.0);
@@ -862,7 +865,7 @@ impl ViewerUi {
                         .range(-89.9..=89.9)
                         .max_decimals(2),
                 )
-                .on_hover_text(
+                .hint(
                     "Наклон вокруг горизонтальной оси X (по вертикали) от нижней точки центра. Колёсико — шаг 1°.",
                 );
             track(ui, r, &mut fields.pitch, 1., -89.9..=89.9);
@@ -877,7 +880,7 @@ impl ViewerUi {
                         .range(Placement::MIN_SCALE..=Placement::MAX_SCALE)
                         .max_decimals(4),
                 )
-                .on_hover_text(
+                .hint(
                     "Равномерный масштаб относительно исходного размера, от нижней точки центра. Колёсико — шаг 0.01.",
                 );
             track(
@@ -889,14 +892,14 @@ impl ViewerUi {
             );
             if ui
                 .button("На пол")
-                .on_hover_text("Поставить нижнюю точку модели на Y = 0")
+                .hint("Поставить нижнюю точку модели на Y = 0")
                 .clicked()
             {
                 actions.place = Some(crate::model_gizmo::on_floor(self.placement, bounds));
             }
             if ui
                 .button("В центр")
-                .on_hover_text("Нижнюю точку центра модели — над началом координат (X = Z = 0)")
+                .hint("Нижнюю точку центра модели — над началом координат (X = Z = 0)")
                 .clicked()
             {
                 actions.place = Some(crate::model_gizmo::centred(self.placement, bounds));
@@ -1000,7 +1003,7 @@ impl ViewerUi {
                             }
                             if ui
                                 .small_button("Сброс")
-                                .on_hover_text("Вернуть значения по умолчанию для этого действия")
+                                .hint("Вернуть значения по умолчанию для этого действия")
                                 .clicked()
                             {
                                 self.bindings.reset(action);
@@ -1250,7 +1253,7 @@ impl ViewerUi {
                         self.model_turn = None;
                         self.model_free_drag = None;
                     }
-                    response.on_hover_text(match handle {
+                    response.hint(match handle {
                         Handle::Plane(0) => "Тяните квадрат — сдвиг в плоскости XY (вровень со стеной, смотрящей вдоль Z). Отпускание — одна правка (Ctrl+Z отменит).",
                         Handle::Plane(1) => "Тяните квадрат — сдвиг в плоскости YZ (вровень со стеной, смотрящей вдоль X). Отпускание — одна правка (Ctrl+Z отменит).",
                         Handle::Plane(_) => "Тяните квадрат — сдвиг по полу (X и Z, высота не меняется). Отпускание — одна правка (Ctrl+Z отменит).",
@@ -1325,7 +1328,7 @@ impl ViewerUi {
                         Handle::Rotate(_) => "Тяните по кругу вокруг центра — повернуть модель вокруг оси Y. Чем дальше мышь, тем точнее. Отпускание — одна правка (Ctrl+Z отменит).",
                         Handle::Scale | Handle::Plane(_) => "Тяните вверх — крупнее, вниз — мельче (от нижней точки центра). ПКМ — меню.",
                     };
-                    let response = response.on_hover_text(hint);
+                    let response = response.hint(hint);
                     if handle == Handle::Scale {
                         response.context_menu(|ui| {
                             if ui
@@ -1503,7 +1506,7 @@ impl ViewerUi {
                                 }
                             }
                         }
-                        response.on_hover_text(hint);
+                        response.hint(hint);
                     });
             }
         }
@@ -1558,7 +1561,7 @@ impl ViewerUi {
                         actions.lamp_drag = Some([d.x, d.y]);
                     }
                 }
-                let response = response.on_hover_text(
+                let response = response.hint(
                     "Лампа. Тяните — повернуть свет вокруг модели; голубые стрелки — только по горизонтали, оранжевые — только по высоте; правая кнопка — меню.",
                 );
                 response.context_menu(|ui| {
@@ -1753,20 +1756,20 @@ impl ViewerUi {
             }
             egui::Panel::bottom("status").exact_size(if self.error.is_some(){64.}else{32.}).resizable(false).show(root,|ui| {
                 if let Some(error)=&self.error {
-                    ui.add(egui::Label::new(RichText::new(error).color(Color32::from_rgb(255,173,173))).truncate()).on_hover_text(error);
+                    ui.add(egui::Label::new(RichText::new(error).color(Color32::from_rgb(255,173,173))).truncate()).hint(error);
                 }
                 ui.horizontal(|ui| {
                     if loading {
                         ui.spinner();
                         if width>=430. {ui.label("Загрузка GLB…");}
-                        actions.cancel|=ui.button(if width>=430. {"Отменить · Esc"} else {"Отменить"}).on_hover_text("Отменить загрузку · Esc").clicked();
+                        actions.cancel|=ui.button(if width>=430. {"Отменить · Esc"} else {"Отменить"}).hint("Отменить загрузку · Esc").clicked();
                     }
                     else if let Some(busy)=&self.edit.busy {
                         ui.spinner();
                         if width>=430. {ui.label(busy);}
-                        actions.cancel_edit|=ui.button("Отменить подготовку").on_hover_text("Модель не изменится · Esc").clicked();
+                        actions.cancel_edit|=ui.button("Отменить подготовку").hint("Модель не изменится · Esc").clicked();
                     }
-                    else if self.status_warning {ui.add(egui::Label::new(RichText::new(&self.status).color(Color32::from_rgb(255,190,120))).truncate()).on_hover_text(&self.status);}
+                    else if self.status_warning {ui.add(egui::Label::new(RichText::new(&self.status).color(Color32::from_rgb(255,190,120))).truncate()).hint(&self.status);}
                     else {ui.label(&self.status);}
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
                         self.bug_button(ui);
@@ -1893,8 +1896,8 @@ impl ViewerUi {
                     ui.weak(format!("Новая сцена на GPU: {:.1} МиБ геометрии; текстуры загружаются заново. Новые G006 после удаления треугольников — не обязательно новые дыры.",info.geometry_bytes as f64/1048576.));
                     ui.separator();
                     ui.horizontal(|ui| {
-                        let apply=ui.add_enabled(ready,egui::Button::new("Применить")).on_hover_text("Опубликовать правку целиком: индексы, история, анализ и сцена. Отменяется через «Отменить правку».");
-                        let discard=ui.button("Отмена").on_hover_text("Закрыть предпросмотр; модель не изменится.");
+                        let apply=ui.add_enabled(ready,egui::Button::new("Применить")).hint("Опубликовать правку целиком: индексы, история, анализ и сцена. Отменяется через «Отменить правку».");
+                        let discard=ui.button("Отмена").hint("Закрыть предпросмотр; модель не изменится.");
                         #[cfg(test)]
                         {self.apply_rect=apply.rect;self.discard_rect=discard.rect;}
                         actions.apply|=apply.clicked();
@@ -1910,7 +1913,7 @@ impl ViewerUi {
                         Some(q) if q.running => {
                             ui.label(format!("Выполнено: {} · пропущено: {}",q.done.len(),q.skipped.len()));
                             if let Some(current)=&q.current {ui.label(format!("Сейчас: {current}"));}
-                            actions.queue_stop|=ui.button("Остановить").on_hover_text("Текущий шаг отменяется; уже применённые ремонты остаются и отменяются через «Отменить правку».").clicked();
+                            actions.queue_stop|=ui.button("Остановить").hint("Текущий шаг отменяется; уже применённые ремонты остаются и отменяются через «Отменить правку».").clicked();
                         }
                         _ => {
                             if let Some(q)=&self.edit.queue {
@@ -1936,7 +1939,7 @@ impl ViewerUi {
                         }
                     }
                     ui.separator();
-                    actions.history_open|=ui.button("История ремонта…").on_hover_text("Прошлые ремонты и сохранения из всех запусков программы. Это не проверка текущей модели.").clicked();
+                    actions.history_open|=ui.button("История ремонта…").hint("Прошлые ремонты и сохранения из всех запусков программы. Это не проверка текущей модели.").clicked();
                 });
                 self.show_queue&=open;
             }
@@ -3046,7 +3049,7 @@ FORMAT=32-bit_rle_rgbe
         let size = (1400., 900.);
         warm(&mut ui, None, size);
         let strip = ui.strip_rect;
-        assert!(strip.is_positive() && strip.top() >= 48.);
+        assert!(strip.is_positive() && strip.top() >= super::panels::TOP_BAR);
         // The strip is part of the background layer.
         let empty = egui::pos2(strip.right() - 8., strip.center().y);
         let layer = ui.context.layer_id_at(empty);

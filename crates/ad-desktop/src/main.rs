@@ -18,6 +18,7 @@ mod diagnostic_ui;
 mod edits;
 mod gizmo_paint;
 mod helpers;
+mod hint;
 mod history;
 mod icons;
 mod imports;

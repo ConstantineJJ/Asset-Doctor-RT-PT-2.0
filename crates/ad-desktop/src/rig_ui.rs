@@ -1,3 +1,4 @@
+use crate::hint::Hint;
 use crate::{
     accent::{self, Accent, pastel},
     imports::PreparedAsset,
@@ -102,7 +103,7 @@ fn animation_section(
                 let create = new_clip_edit(ui.ctx(), document);
                 if ui
                     .add_enabled(create.is_some(), egui::Button::new("＋ Новый клип"))
-                    .on_hover_text("Создать клип с ключом поворота в исходной позе")
+                    .hint("Создать клип с ключом поворота в исходной позе")
                     .clicked()
                 {
                     actions.clip_edit = create;
@@ -113,7 +114,7 @@ fn animation_section(
                     clip.is_some() && !controls.playing,
                     egui::Button::new("Дублировать клип"),
                 )
-                .on_hover_text("Новый клип — копия выбранного")
+                .hint("Новый клип — копия выбранного")
                 .clicked()
                 && let Some(clip) = clip
             {
@@ -235,7 +236,7 @@ fn root_motion_card(
                 ui.label("м/с");
             })
             .response
-            .on_hover_text("Расстояние от начала до конца по горизонтали и средняя скорость за клип");
+            .hint("Расстояние от начала до конца по горизонтали и средняя скорость за клип");
             ui.end_row();
             accent::field_label(ui, "Путь");
             ui.horizontal(|ui| {
@@ -243,7 +244,7 @@ fn root_motion_card(
                 ui.label("м");
             })
             .response
-            .on_hover_text("Длина траектории с подъёмами и покачиваниями (30 точек в секунду)");
+            .hint("Длина траектории с подъёмами и покачиваниями (30 точек в секунду)");
             ui.end_row();
             accent::field_label(ui, "Поворот");
             ui.horizontal(|ui| {
@@ -272,7 +273,7 @@ fn root_motion_card(
             ui.end_row();
             accent::field_label(ui, "Во вьюпорте");
             ui.checkbox(&mut state.show, "Показать путь")
-                .on_hover_text("Синяя линия — путь сустава за клип, зелёная точка — начало, красная — конец, белое кольцо — сейчас");
+                .hint("Синяя линия — путь сустава за клип, зелёная точка — начало, красная — конец, белое кольцо — сейчас");
             ui.end_row();
         });
         },
@@ -576,7 +577,7 @@ pub(super) fn joint_menu(
     accent::scope(ui, Accent::Edit, |ui| {
         if ui
             .button("Переименовать…")
-            .on_hover_text("Поле имени в карточке «Сустав» над деревом")
+            .hint("Поле имени в карточке «Сустав» над деревом")
             .clicked()
         {
             select_joint(ui.ctx(), document.id().0, node, animatable, actions);
@@ -587,7 +588,7 @@ pub(super) fn joint_menu(
         let child = default_child(document, node, ChildDirection::Bone, None);
         if ui
             .add_enabled(child.is_some(), egui::Button::new("＋ Дочерний сустав"))
-            .on_hover_text("Новый сустав-продолжение кости, без весов; Undo отменит")
+            .hint("Новый сустав-продолжение кости, без весов; Undo отменит")
             .clicked()
             && let Some((translation, _)) = child
         {
@@ -635,7 +636,7 @@ pub(super) fn joint_menu(
             );
             if ui
                 .button(text)
-                .on_hover_text("Текущая поза сустава в этом канале")
+                .hint("Текущая поза сустава в этом канале")
                 .clicked()
             {
                 select_joint(ui.ctx(), document.id().0, node, true, actions);
@@ -753,7 +754,7 @@ fn rig_changed(document: &AssetDocument) -> bool {
 fn reset_button(ui: &mut egui::Ui, actions: &mut Actions) -> bool {
     let pressed = accent::scope(ui, Accent::Main, |ui| {
         ui.button("Сбросить риг к файлу")
-            .on_hover_text("Имена, положения, суставы, привязки и веса — как в файле. Клипы сохраняют ключи: каналы удалённых суставов возвращаются, каналы добавленных уходят. Undo отменит.")
+            .hint("Имена, положения, суставы, привязки и веса — как в файле. Клипы сохраняют ключи: каналы удалённых суставов возвращаются, каналы добавленных уходят. Undo отменит.")
             .clicked()
     });
     if pressed {
@@ -790,7 +791,7 @@ fn fit_card(
                 } else {
                     "Найти положения суставов"
                 })
-                .on_hover_text("Сустав ставится в центр сгиба: в среднюю точку вершин, которые тянут и он, и его родитель. Модель не меняется, пока вы не примените.")
+                .hint("Сустав ставится в центр сгиба: в среднюю точку вершин, которые тянут и он, и его родитель. Модель не меняется, пока вы не примените.")
                 .clicked();
             if fit.searched && !current {
                 ui.weak("Модель изменилась — найдите заново.");
@@ -840,7 +841,7 @@ fn fit_card(
                     !chosen.is_empty(),
                     egui::Button::new(format!("Применить ({})", chosen.len())),
                 )
-                .on_hover_text("Выбранные суставы встанут в предложенные точки одной правкой; меш в позе покоя остаётся на месте. Undo отменит.")
+                .hint("Выбранные суставы встанут в предложенные точки одной правкой; меш в позе покоя остаётся на месте. Undo отменит.")
                 .clicked()
             {
                 actions.joint_edit = Some(JointEdit::Fit { targets: chosen });
@@ -867,7 +868,7 @@ fn fit_card(
                         ui.label(egui::RichText::new(label).color(color));
                     })
                     .response
-                    .on_hover_text(format!(
+                    .hint(format!(
                         "Вершин в кольце сгиба: {} · длина кости: {:.3} м",
                         item.fit.samples, item.fit.bone
                     ));
@@ -914,7 +915,7 @@ fn delete_button(
     };
     let pressed = accent::scope(ui, Accent::Main, |ui| {
         ui.button(label)
-            .on_hover_text("Сустав и всё под ним уходят из скелета; их веса переходят ближайшему суставу выше, их каналы — из клипов. Undo отменит.")
+            .hint("Сустав и всё под ним уходят из скелета; их веса переходят ближайшему суставу выше, их каналы — из клипов. Undo отменит.")
             .clicked()
     });
     if pressed {
@@ -1050,7 +1051,7 @@ fn joint_card(ui: &mut egui::Ui, document: &AssetDocument, actions: &mut Actions
                             ui.selectable_value(&mut draft.hold, true, "Остаются на месте");
                         })
                         .response
-                        .on_hover_text("При смене длины кости или положения: дочерние суставы двигаются вместе с этим («Следуют») или остаются там, где были, и двигается только этот сустав («Остаются на месте»). Меш в позе покоя не двигается в обоих случаях.");
+                        .hint("При смене длины кости или положения: дочерние суставы двигаются вместе с этим («Следуют») или остаются там, где были, и двигается только этот сустав («Остаются на месте»). Меш в позе покоя не двигается в обоих случаях.");
                     if accent::wheel_steps(ui, &group) != 0 {
                         draft.hold = !draft.hold;
                     }
@@ -1068,13 +1069,13 @@ fn joint_card(ui: &mut egui::Ui, document: &AssetDocument, actions: &mut Actions
                                     .max_decimals(4)
                                     .suffix(" м"),
                             )
-                            .on_hover_text("От родителя до этого сустава; колёсико — шаг 0.01");
+                            .hint("От родителя до этого сустава; колёсико — шаг 0.01");
                         accent::wheel_value(ui, &response, &mut draft.bone, 0.01, 0.0001..=10_000.);
                     });
                     let can = length > 1e-6 && (draft.bone - length).abs() > 1e-6;
                     if ui
                         .add_enabled(can, egui::Button::new("Применить"))
-                        .on_hover_text("Сустав сдвигается вдоль кости, меш в позе покоя остаётся на месте (перепривязка). Undo отменит.")
+                        .hint("Сустав сдвигается вдоль кости, меш в позе покоя остаётся на месте (перепривязка). Undo отменит.")
                         .clicked()
                     {
                         let k = draft.bone / length;
@@ -1102,7 +1103,7 @@ fn joint_card(ui: &mut egui::Ui, document: &AssetDocument, actions: &mut Actions
                             draft.position != rest.translation,
                             egui::Button::new("Применить"),
                         )
-                        .on_hover_text("Положение сустава в позе покоя, в осях родителя; меш остаётся на месте. Undo отменит.")
+                        .hint("Положение сустава в позе покоя, в осях родителя; меш остаётся на месте. Undo отменит.")
                         .clicked()
                     {
                         actions.joint_edit = Some(JointEdit::Rest {
@@ -1147,7 +1148,7 @@ fn joint_card(ui: &mut egui::Ui, document: &AssetDocument, actions: &mut Actions
                     }
                 })
                 .response
-                .on_hover_text(
+                .hint(
                     "Вдоль кости — продолжение кости родителя; X, Y, Z — локальные оси родителя",
                 );
             let at = directions
@@ -1175,7 +1176,7 @@ fn joint_card(ui: &mut egui::Ui, document: &AssetDocument, actions: &mut Actions
                         child.is_some() && !name.is_empty(),
                         egui::Button::new("＋ Добавить сустав"),
                     )
-                    .on_hover_text("Новый сустав без весов, в скине родителя; Undo отменит")
+                    .hint("Новый сустав без весов, в скине родителя; Undo отменит")
                     .clicked()
                     && let Some((translation, _)) = child
                 {
@@ -1347,7 +1348,7 @@ fn joint_tree(
         let draw = |ui: &mut egui::Ui, actions: &mut Actions| {
             let response = ui
                 .add(egui::Button::selectable(is_selected, label.clone()).truncate())
-                .on_hover_text(format!("Узел glTF №{}", node.0));
+                .hint(format!("Узел glTF №{}", node.0));
             if is_selected && tree.reveal {
                 response.scroll_to_me(Some(egui::Align::Center));
             }
@@ -1627,7 +1628,7 @@ fn key_editor(
                 );
             })
             .response
-            .on_hover_text("Колёсико — соседний сустав");
+            .hint("Колёсико — соседний сустав");
         if let Some(at) = keyable.iter().position(|&n| n == node) {
             node = keyable[accent::wheel_choice(ui, &combo, at, keyable.len())];
         }
@@ -1667,7 +1668,7 @@ fn key_editor(
                 .copied();
             if ui
                 .add_enabled(previous.is_some(), egui::Button::new("◀"))
-                .on_hover_text("Предыдущий ключ")
+                .hint("Предыдущий ключ")
                 .clicked()
                 && let Some(i) = previous
             {
@@ -1675,7 +1676,7 @@ fn key_editor(
             }
             if ui
                 .add_enabled(next.is_some(), egui::Button::new("▶"))
-                .on_hover_text("Следующий ключ")
+                .hint("Следующий ключ")
                 .clicked()
                 && let Some(next) = next
             {
@@ -1690,7 +1691,7 @@ fn key_editor(
                             .max_decimals(4)
                             .suffix(" с"),
                     )
-                    .on_hover_text("Время ключа; колёсико — на кадр (1/30 с). Можно ввести время за пределами клипа.");
+                    .hint("Время ключа; колёсико — на кадр (1/30 с). Можно ввести время за пределами клипа.");
                 accent::wheel_value(ui, &response, &mut controls.time, 1. / 30., 0. ..=f32::MAX);
             });
             ui.weak(format!("ключей: {}", times.len()));
@@ -1719,7 +1720,7 @@ fn key_editor(
                 ui.selectable_value(local_axes, false, "Мировые");
             })
             .response
-            .on_hover_text("Кольца поворачивают выбранный сустав, стрелки двигают его; отпускание — ключ в текущем времени клипа (Undo отменит). Нужны выбранный клип и пауза.");
+            .hint("Кольца поворачивают выбранный сустав, стрелки двигают его; отпускание — ключ в текущем времени клипа (Undo отменит). Нужны выбранный клип и пауза.");
         if accent::wheel_steps(ui, &group) != 0 {
             *local_axes = !*local_axes;
         }
@@ -1734,7 +1735,7 @@ fn key_editor(
                         .fixed_decimals(1)
                         .suffix("×"),
                 )
-                .on_hover_text("Размер колец и стрелок gizmo сустава, 0.5–2×; колёсико — шаг 0.1");
+                .hint("Размер колец и стрелок gizmo сустава, 0.5–2×; колёсико — шаг 0.1");
             accent::wheel_value(ui, &response, gizmo_size, 0.1, 0.5..=2.);
         });
         ui.end_row();
@@ -1787,7 +1788,7 @@ fn key_value_rows(
                             .max_decimals(4)
                             .suffix(unit),
                     )
-                    .on_hover_text(if unit.is_empty() {
+                    .hint(if unit.is_empty() {
                         "Колёсико — шаг 0.01"
                     } else {
                         "Колёсико — шаг 1°"

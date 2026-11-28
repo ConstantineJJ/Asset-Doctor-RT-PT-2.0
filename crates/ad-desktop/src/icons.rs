@@ -16,6 +16,12 @@ pub enum Icon {
     Sun,
     /// «Лампа» menu.
     Lighting,
+    /// Program mark at the top-left (owner 2026-11-29: energy-shield.png).
+    Shield,
+    /// «Сохранить» (owner 2026-11-29: database.png).
+    Save,
+    /// «Очередь ремонтов…» (owner 2026-11-29: modifier-tools.png).
+    Queue,
     /// «Окружение» menu (lighting and environment together).
     Environment,
     /// «Сцена» menu.
@@ -58,7 +64,7 @@ pub enum Icon {
     VersionControl,
 }
 
-const ALL: [(Icon, &str, &[u8]); 32] = [
+const ALL: [(Icon, &str, &[u8]); 35] = [
     (
         Icon::Basic,
         "basic",
@@ -88,6 +94,21 @@ const ALL: [(Icon, &str, &[u8]); 32] = [
         Icon::Lighting,
         "lighting",
         include_bytes!("../../../assets/icons/lighting.png"),
+    ),
+    (
+        Icon::Shield,
+        "energy-shield",
+        include_bytes!("../../../assets/icons/energy-shield.png"),
+    ),
+    (
+        Icon::Save,
+        "database",
+        include_bytes!("../../../assets/icons/database.png"),
+    ),
+    (
+        Icon::Queue,
+        "modifier-tools",
+        include_bytes!("../../../assets/icons/modifier-tools.png"),
     ),
     (
         Icon::Environment,

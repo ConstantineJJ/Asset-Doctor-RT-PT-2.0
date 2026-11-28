@@ -1,5 +1,6 @@
 //! ADR-0049 update window and the «Обновления» part of «Настройки».
 use super::{Actions, ViewerUi};
+use crate::hint::Hint;
 use crate::updates::Phase;
 use egui::RichText;
 
@@ -16,7 +17,7 @@ impl ViewerUi {
         ));
         if ui
             .button("Проверить обновления…")
-            .on_hover_text(
+            .hint(
                 "Спросить GitHub, есть ли новая версия. Устанавливается только после вашего «Да».",
             )
             .clicked()
@@ -25,7 +26,7 @@ impl ViewerUi {
             self.menu = None;
         }
         ui.checkbox(&mut self.update.check_on_start, "Проверять при запуске")
-            .on_hover_text("Один тихий запрос к релизам программы на GitHub при каждом запуске.");
+            .hint("Один тихий запрос к релизам программы на GitHub при каждом запуске.");
     }
 
     pub(super) fn update_window(&mut self, context: &egui::Context, actions: &mut Actions) {
@@ -84,7 +85,7 @@ impl ViewerUi {
                             let install = if self.update.can_install {
                                 install
                             } else {
-                                install.on_disabled_hover_text("Сначала сохраните модель или отмените правки: при обновлении программа закроется.")
+                                install.disabled_hint("Сначала сохраните модель или отмените правки: при обновлении программа закроется.")
                             };
                             if install.clicked() {
                                 actions.update_install = true;

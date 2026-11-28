@@ -211,12 +211,12 @@
       "png_sha256": "784bbd0ef1b52ee2c35e57c948215cdb751998c464e4388025d2abf75007f1f0"
     },
     "lighting.png": {
-      "source_sha256": "f32dc80cf40049e8230d710563d93daf15d33aa97fa8440d7b03c391491a666a",
+      "source_sha256": "180f0f0c2f56723c77fd65f9ac84c6f389af7c69a199046a7611ec88060e4222",
       "source_size": [
         256,
         256
       ],
-      "png_sha256": "79821b029f6901d6b45142e31ddd7148dd8bc75042a079b135749b11ce9d7109"
+      "png_sha256": "af1466eb8a9312eff0ca56e0f51f61b72cfeb02991f9c7cda0114c281640d939"
     },
     "views.png": {
       "source_sha256": "0016b038da017580e1845477720270d8332a11938f87efb85c7a02a0136a621b",
@@ -257,6 +257,30 @@
         256
       ],
       "png_sha256": "a180c0beaa7e88c9330a19d0091ec97e6be65c37ad52f2333201ff1e58d7d105"
+    },
+    "energy-shield.png": {
+      "source_sha256": "7ddbfbc18cdfc268d6ad01df69eceed1f78a7642cad27c0215273afa568abb87",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "31ba46de50ed2d5b0ee14a33af6ac32dbbf7038382e9094e9e08bd565a0d7d29"
+    },
+    "database.png": {
+      "source_sha256": "8bd87b059cfdc7ac4ecf6328a63b4565351c2f4e625db0166e7b69795e5f16f8",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "44817d56817969c0706d62e2400c925c0fe4ca864cf37b79c744773780fc8672"
+    },
+    "modifier-tools.png": {
+      "source_sha256": "b8ff4f1f6db4ae6c6ae63f3b47de52dbcac5ce8a312c22918aaf074592d570ef",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "fb7b6e145f04d7e3f6ac590ca36ec370233a5ed891dd4976fd30f2f76713379e"
     }
   }
 }

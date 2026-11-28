@@ -2,6 +2,7 @@
 //! under the top bar, the bottom block and the Basic «Compare» button.
 use super::{Actions, ViewerUi};
 use crate::compare::{Arrangement, SLOT_COLORS, SLOTS, SubMode, View};
+use crate::hint::Hint;
 use crate::icons::Icon;
 use egui::{Color32, RichText};
 
@@ -21,13 +22,13 @@ impl ViewerUi {
             ),
         ] {
             let selected = compare == to_compare;
-            let button = match self.icons.image(icon, 24.) {
+            let button = match self.icons.image(icon, 40.) {
                 Some(image) => egui::Button::image(image),
                 None => egui::Button::new(if to_compare { "Compare" } else { "Basic" }),
             };
             let response = ui
-                .add(button.selected(selected).min_size(egui::vec2(30., 30.)))
-                .on_hover_text(hint);
+                .add(button.selected(selected).min_size(egui::vec2(48., 48.)))
+                .hint(hint);
             #[cfg(test)]
             self.mode_rects.push((to_compare, response.rect));
             if response.clicked() && !selected {
@@ -121,7 +122,7 @@ impl ViewerUi {
         let Some(entry) = entry else {
             return;
         };
-        let response = response.on_hover_text(if entry.basic {
+        let response = response.hint(if entry.basic {
             format!("{text}\nМодель из Basic (только просмотр здесь). ПКМ — меню.")
         } else {
             format!("{text}\nНажмите, чтобы показать. ПКМ — меню.")
@@ -188,10 +189,10 @@ impl ViewerUi {
                                 .corner_radius(10.),
                         );
                         let Some(submode) = submode else {
-                            response.on_disabled_hover_text(hint);
+                            response.disabled_hint(hint);
                             continue;
                         };
-                        let response = response.on_hover_text(hint);
+                        let response = response.hint(hint);
                         #[cfg(test)]
                         self.submode_rects.push((submode, response.rect));
                         if response.clicked() && submode != view.submode {
@@ -202,7 +203,7 @@ impl ViewerUi {
                     if view.submode == SubMode::Viewports {
                         let sync = ui
                             .add(egui::Button::selectable(view.sync_cameras, "Синхронная камера"))
-                            .on_hover_text("Вращение, сдвиг и приближение в одном вьюпорте повторяются во всех");
+                            .hint("Вращение, сдвиг и приближение в одном вьюпорте повторяются во всех");
                         #[cfg(test)]
                         {
                             self.sync_rect = sync.rect;
@@ -218,7 +219,7 @@ impl ViewerUi {
                         ] {
                             let response = ui
                                 .add(egui::Button::selectable(view.arrangement == arrangement, label))
-                                .on_hover_text(hint);
+                                .hint(hint);
                             #[cfg(test)]
                             self.arrangement_rects.push((arrangement, response.rect));
                             if response.clicked() {
@@ -228,7 +229,7 @@ impl ViewerUi {
                     }
                     let height = ui
                         .add(egui::Button::selectable(view.same_height, "Одна высота"))
-                        .on_hover_text("Автовыравнивание: все модели одной высоты (только вид, файлы не меняются)");
+                        .hint("Автовыравнивание: все модели одной высоты (только вид, файлы не меняются)");
                     #[cfg(test)]
                     {
                         self.same_height_rect = height.rect;
@@ -246,7 +247,7 @@ impl ViewerUi {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let back = ui
                             .add(self.icons.button(Icon::Basic, 22., "Basic"))
-                            .on_hover_text("Вернуться в обычный редактор · Enter");
+                            .hint("Вернуться в обычный редактор · Enter");
                         actions.compare_toggle |= back.clicked();
                     });
                 });
@@ -323,7 +324,7 @@ impl ViewerUi {
                             .corner_radius(14.)
                             .min_size(egui::vec2(0., 34.)),
                     )
-                    .on_hover_text("Multi Compare: сравнение до 10 моделей · Enter. Перетащите в окно ещё модели — они добавятся сюда.");
+                    .hint("Multi Compare: сравнение до 10 моделей · Enter. Перетащите в окно ещё модели — они добавятся сюда.");
                 #[cfg(test)]
                 {
                     self.compare_button_rect = response.rect;
