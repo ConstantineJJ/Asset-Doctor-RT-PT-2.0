@@ -55,6 +55,8 @@ pub enum SubMode {
     /// Every model in one scene on a shared floor.
     #[default]
     Lineup,
+    /// One scene; each model turned, moved on the floor and sized by hand.
+    Free,
 }
 
 /// «В линейку» arrangements (owner 2026-11-28).
@@ -77,6 +79,8 @@ pub struct Compare {
     pub same_height: bool,
     /// GPU budget of the Compare scenes (set from the device on entry).
     pub gpu_budget: u64,
+    /// «Свободный»: where each slot's model stands (view only).
+    pub free: Vec<Option<ScenePlace>>,
     pending: VecDeque<PathBuf>,
     loading: Option<PathBuf>,
     imports: Worker<PathBuf, PreparedAsset>,
@@ -120,6 +124,7 @@ impl Compare {
             arrangement: Arrangement::Line,
             same_height: false,
             gpu_budget: u64::MAX,
+            free: vec![None; SLOTS],
             pending: VecDeque::new(),
             loading: None,
             imports: Worker::new(prepare, "Importer could not safely decode this model"),
@@ -248,6 +253,7 @@ impl Compare {
             .is_some_and(|e| matches!(e.holder, Holder::Loaded(Some(_))));
         if removable {
             self.slots[slot] = None;
+            self.free[slot] = None;
             if self.shown == Some(slot) {
                 self.shown = None;
             }
@@ -437,6 +443,52 @@ pub fn viewport_grid(n: usize, rect: [f32; 4], gap: f32) -> Vec<[f32; 4]> {
             ]
         })
         .collect()
+}
+
+/// Smallest and largest size a model can be given in «Свободный».
+pub const FREE_SCALE: std::ops::RangeInclusive<f32> = 1e-3..=1e3;
+
+/// ADR-0068 «Свободный»: a model's place after a gizmo drag — scaled by
+/// `factor` and turned by `turn` radians about +Y around `pivot` (its bottom
+/// centre where it stands), then moved by `offset` along the floor. The
+/// height above the floor never changes.
+pub fn compose(
+    place: ScenePlace,
+    pivot: [f32; 3],
+    factor: f32,
+    turn: f32,
+    offset: [f32; 3],
+) -> ScenePlace {
+    let scale = (place.scale * factor).clamp(*FREE_SCALE.start(), *FREE_SCALE.end());
+    let factor = scale / place.scale;
+    let (s, c) = turn.sin_cos();
+    let v = [0, 1, 2].map(|k| place.offset[k] - pivot[k]);
+    let turned = [c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2]];
+    let moved = [offset[0], 0., offset[2]];
+    let result = ScenePlace {
+        offset: [0, 1, 2].map(|k| factor * turned[k] + pivot[k] + moved[k]),
+        scale,
+        yaw: (place.yaw + turn) % std::f32::consts::TAU,
+    };
+    if result.offset.iter().all(|v| v.is_finite()) && result.yaw.is_finite() {
+        result
+    } else {
+        place
+    }
+}
+
+/// «Свободный» gizmo: only the Y arrow (size), the floor square (move) and
+/// the Y ring (turn about the model's own axis).
+pub fn free_handles(mut gizmo: crate::viewer_ui::ModelGizmo) -> crate::viewer_ui::ModelGizmo {
+    for axis in [0, 2] {
+        gizmo.ends[axis] = None;
+        gizmo.knobs[axis] = None;
+        gizmo.rings[axis] = [None; crate::model_gizmo::RING_POINTS];
+    }
+    for plane in [0, 1] {
+        gizmo.planes[plane] = [None; 4];
+    }
+    gizmo
 }
 
 /// Bounds of a model where it is drawn (its eight corners placed).
@@ -655,6 +707,37 @@ mod tests {
             assert!(((q.min[0] + q.max[0]) / 2.).abs() < 1e-5);
             assert!((q.max[1] - q.min[1] - 2.).abs() < 1e-5, "one height");
         }
+    }
+
+    #[test]
+    fn free_drag_turns_moves_on_the_floor_and_sizes_about_the_base() {
+        let model = cube([-1., 0., -1.], 2., 2.);
+        let place = ScenePlace {
+            offset: [5., 0., 0.],
+            scale: 1.,
+            yaw: 0.,
+        };
+        let before = placed_bounds(&model, &place);
+        let pivot = [
+            (before.min[0] + before.max[0]) / 2.,
+            before.min[1],
+            (before.min[2] + before.max[2]) / 2.,
+        ];
+        // Twice the size, a quarter turn, moved along the floor; the
+        // requested height change is ignored.
+        let after = compose(place, pivot, 2., std::f32::consts::FRAC_PI_2, [1., 3., -2.]);
+        let q = placed_bounds(&model, &after);
+        assert!(q.min[1].abs() < 1e-4, "still on the floor: {q:?}");
+        assert!((q.max[1] - q.min[1] - 4.).abs() < 1e-4, "twice as tall");
+        let centre = [(q.min[0] + q.max[0]) / 2., (q.min[2] + q.max[2]) / 2.];
+        assert!(
+            (centre[0] - 6.).abs() < 1e-4 && (centre[1] + 2.).abs() < 1e-4,
+            "{centre:?}"
+        );
+        assert!((after.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        // Sizes stay within the limits.
+        let tiny = compose(place, pivot, 1e-9, 0., [0.; 3]);
+        assert_eq!(tiny.scale, *FREE_SCALE.start());
     }
 
     #[test]

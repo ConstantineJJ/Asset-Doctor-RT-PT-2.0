@@ -105,6 +105,7 @@ pub struct Actions {
     pub compare_same_height: Option<bool>,
     pub compare_submode: Option<crate::compare::SubMode>,
     pub compare_sync: Option<bool>,
+    pub compare_free_reset: bool,
     pub fit: bool,
     pub cancel: bool,
     /// Start a read-only repair preview for this source primitive.
@@ -1818,7 +1819,9 @@ impl ViewerUi {
                 } else {
                     self.joint_drag=None;
                 }
-                if basic && asset.is_some() && !read_only && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
+                // ADR-0068: the simplified gizmo of «Свободный» too.
+                let free=compare.as_ref().is_some_and(|v| v.submode==crate::compare::SubMode::Free);
+                if ((basic && !read_only) || free) && asset.is_some() && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
                     self.model_gizmo_ui(&context,root,gizmo,&mut actions);
                 } else {
                     self.model_turn=None;
@@ -2401,6 +2404,15 @@ mod tests {
         let sync = ui.sync_rect;
         let actions = click(&mut ui, None, sync, size);
         assert_eq!(actions.compare_sync, Some(true));
+        // «Свободный» is chosen the same way.
+        let free = ui
+            .submode_rects
+            .iter()
+            .find(|(m, _)| *m == crate::compare::SubMode::Free)
+            .unwrap()
+            .1;
+        let actions = click(&mut ui, None, free, size);
+        assert_eq!(actions.compare_submode, Some(crate::compare::SubMode::Free));
         // The Basic mode button asks to go back.
         let basic = ui.mode_rects.iter().find(|(c, _)| !c).unwrap().1;
         let actions = click(&mut ui, None, basic, size);

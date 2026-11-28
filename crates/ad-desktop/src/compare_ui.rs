@@ -177,8 +177,8 @@ impl ViewerUi {
                         (
                             Icon::Waypoint,
                             "Свободный",
-                            "Свободная расстановка по полу — следующие шаги",
-                            None,
+                            "Каждую модель можно повернуть, передвинуть по полу и изменить по высоте",
+                            Some(SubMode::Free),
                         ),
                     ] {
                         let response = ui.add_enabled(
@@ -200,7 +200,14 @@ impl ViewerUi {
                         }
                     }
                     ui.separator();
-                    if view.submode == SubMode::Viewports {
+                    if view.submode == SubMode::Free {
+                        ui.label("Выберите модель в слоте:")
+                            .hint("Кольцо — поворот вокруг своей оси, квадрат — по полу, стрелка вверх или центр — размер по высоте. Только вид: файлы не меняются.");
+                        let reset = ui
+                            .button("В линию")
+                            .hint("Вернуть все модели в одну линию");
+                        actions.compare_free_reset |= reset.clicked();
+                    } else if view.submode == SubMode::Viewports {
                         let sync = ui
                             .add(egui::Button::selectable(view.sync_cameras, "Синхронная камера"))
                             .hint("Вращение, сдвиг и приближение в одном вьюпорте повторяются во всех");
@@ -228,7 +235,7 @@ impl ViewerUi {
                         }
                     }
                     let height = ui
-                        .add(egui::Button::selectable(view.same_height, "Одна высота"))
+                        .add_visible(view.submode != SubMode::Free, egui::Button::selectable(view.same_height, "Одна высота"))
                         .hint("Автовыравнивание: все модели одной высоты (только вид, файлы не меняются)");
                     #[cfg(test)]
                     {

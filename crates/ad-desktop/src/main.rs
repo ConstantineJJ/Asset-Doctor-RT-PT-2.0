@@ -277,6 +277,11 @@ struct App {
     compare_sync: Option<bool>,
     compare_drag_slot: Option<usize>,
     compare_cells: Vec<(usize, [f32; 4])>,
+    /// «Свободный»: the gizmo drag of the chosen model (view only) and the
+    /// ring being turned; a reset back to a line.
+    free_preview: Option<model_gizmo::Delta>,
+    free_turning: Option<usize>,
+    compare_free_reset: bool,
     /// Smoke: files added to Compare after the Basic import, and its stage.
     smoke_compare: Vec<PathBuf>,
     compare_smoke: Option<u8>,
@@ -657,6 +662,19 @@ impl App {
         ad_render_vulkan::renderer::ScenePlace,
         bool,
     )> {
+        self.compare_layout_with(true)
+    }
+    /// The layout; `preview`: the chosen model follows its gizmo drag.
+    fn compare_layout_with(
+        &self,
+        preview: bool,
+    ) -> Vec<(
+        usize,
+        ad_document::DocumentId,
+        ad_document::Bounds,
+        ad_render_vulkan::renderer::ScenePlace,
+        bool,
+    )> {
         let mut models = Vec::new();
         for (slot, entry) in self.compare.slots.iter().enumerate() {
             let Some(entry) = entry else { continue };
@@ -677,6 +695,24 @@ impl App {
             compare::SubMode::Lineup => {
                 compare::arrange(&bounds, self.compare.arrangement, self.compare.same_height)
             }
+            // Owner 2026-11-28: placed by hand; a model without a place yet
+            // starts where a line would put it.
+            compare::SubMode::Free => {
+                let seeds = compare::arrange(&bounds, compare::Arrangement::Line, false);
+                models
+                    .iter()
+                    .zip(seeds)
+                    .map(|(model, seed)| {
+                        let base = self.compare.free[model.0].unwrap_or(seed);
+                        match self.free_preview.filter(|_| preview) {
+                            Some(d) if self.compare.shown == Some(model.0) => {
+                                compare::compose(base, d.pivot, d.factor, d.turned, d.offset)
+                            }
+                            _ => base,
+                        }
+                    })
+                    .collect()
+            }
         };
         models
             .into_iter()
@@ -691,6 +727,86 @@ impl App {
                 )
             })
             .collect()
+    }
+    fn in_free(&self) -> bool {
+        self.parked.is_some() && self.compare.submode == compare::SubMode::Free
+    }
+    /// «Свободный»: the chosen model's bounds where it stands (no drag) and
+    /// its place.
+    fn free_base(&self) -> Option<(ad_document::Bounds, ad_render_vulkan::renderer::ScenePlace)> {
+        let shown = self.compare.shown?;
+        self.compare_layout_with(false)
+            .into_iter()
+            .find(|m| m.0 == shown)
+            .map(|m| (m.2, m.3))
+    }
+    /// «Свободный» gizmo: the Y ring turns the model about its own axis, the
+    /// floor square moves it, the Y arrow and the centre size it (view only).
+    fn free_gizmo_actions(&mut self, actions: &viewer_ui::Actions, width: u32, height: u32) {
+        let Some((bounds, _)) = self.free_base() else {
+            self.free_preview = None;
+            return;
+        };
+        if let Some((handle, [nx, ny])) = actions.model_drag {
+            let delta = self
+                .free_preview
+                .get_or_insert_with(|| model_gizmo::Delta::new(model_gizmo::pivot(bounds)));
+            let drag = [nx * width as f32, ny * height as f32];
+            match handle {
+                model_gizmo::Handle::Plane(2) => {
+                    if let Some(g) =
+                        model_gizmo::screen(&self.camera, bounds, None, None, width, height)
+                    {
+                        let axis_px = |axis: usize| {
+                            g.ends[axis].map(|end| {
+                                [
+                                    (end[0] - g.pivot[0]) * width as f32,
+                                    (end[1] - g.pivot[1]) * height as f32,
+                                ]
+                            })
+                        };
+                        if let (Some(u_px), Some(v_px)) = (axis_px(0), axis_px(2)) {
+                            let len = model_gizmo::handle_length(bounds);
+                            model_gizmo::drag_plane(delta, 2, len, drag, u_px, v_px);
+                        }
+                    }
+                }
+                model_gizmo::Handle::Axis(1) | model_gizmo::Handle::Scale => {
+                    model_gizmo::drag_scale(delta, ad_document::Placement::IDENTITY, drag[1]);
+                }
+                _ => {}
+            }
+        }
+        if let Some((1, step)) = actions.model_ring_drag {
+            self.free_turning = Some(1);
+            let delta = self
+                .free_preview
+                .get_or_insert_with(|| model_gizmo::Delta::new(model_gizmo::pivot(bounds)));
+            let origin = delta
+                .matrix()
+                .transform_point3(glam::Vec3::from_array(delta.pivot));
+            let eye = glam::Vec3::from_array(self.camera.eye(width, height)) - origin;
+            model_gizmo::drag_ring(delta, 1, step, glam::Vec3::Y.dot(eye.normalize_or_zero()));
+        }
+        if actions.model_drag_end {
+            self.finish_free_drag();
+        }
+    }
+    /// The drag becomes the chosen model's new place (view only).
+    fn finish_free_drag(&mut self) {
+        self.free_turning = None;
+        let Some(delta) = self.free_preview.take().filter(|d| !d.is_noop()) else {
+            return;
+        };
+        if let (Some(shown), Some((_, place))) = (self.compare.shown, self.free_base()) {
+            let placed =
+                compare::compose(place, delta.pivot, delta.factor, delta.turned, delta.offset);
+            self.compare.free[shown] = Some(placed);
+            eprintln!(
+                "compare_free_place slot={shown} offset={:?} scale={:.3} yaw={:.3}",
+                placed.offset, placed.scale, placed.yaw
+            );
+        }
     }
     fn in_viewports(&self) -> bool {
         self.parked.is_some() && self.compare.submode == compare::SubMode::Viewports
@@ -799,6 +915,12 @@ impl App {
         }
         for slot in failed {
             self.remove_slot(slot)?;
+        }
+        // «Свободный»: a model keeps the place it got (also when others come).
+        if self.compare.submode == compare::SubMode::Free {
+            for (slot, _, _, place, _) in self.compare_layout_with(false) {
+                self.compare.free[slot].get_or_insert(place);
+            }
         }
         let layout = self.compare_layout();
         let primary = layout.iter().find(|m| m.4).map(|m| m.3);
@@ -930,6 +1052,14 @@ impl App {
             eprintln!("compare_arrangement {arrangement:?}");
         }
         if let Some(submode) = self.compare_submode.take() {
+            if submode == compare::SubMode::Free && self.compare.submode == compare::SubMode::Lineup
+            {
+                for (slot, _, _, place, _) in self.compare_layout() {
+                    self.compare.free[slot].get_or_insert(place);
+                }
+            }
+            self.free_preview = None;
+            self.free_turning = None;
             self.compare.submode = submode;
             self.compare_fit = true;
             eprintln!("compare_submode {submode:?}");
@@ -944,6 +1074,12 @@ impl App {
                 }
             }
             eprintln!("compare_sync_cameras {sync}");
+        }
+        if std::mem::take(&mut self.compare_free_reset) {
+            self.compare.free = vec![None; compare::SLOTS];
+            self.free_preview = None;
+            self.compare_fit = true;
+            eprintln!("compare_free_reset");
         }
         if let Some(same) = self.compare_same_height.take() {
             self.compare.same_height = same;
@@ -1039,6 +1175,33 @@ impl App {
                 );
                 if viewports != self.compare.count() {
                     return Err("Compare smoke: not one viewport per model".into());
+                }
+                self.compare_submode = Some(compare::SubMode::Free);
+                self.compare_smoke = Some(10);
+            }
+            // «Свободный»: the chosen model doubled, turned and moved on the
+            // floor through the same path as a gizmo drag.
+            Some(10) if frames.is_multiple_of(4) => {
+                let Some((bounds, _)) = self.free_base() else {
+                    return Err("Compare smoke: no model chosen in «Свободный»".into());
+                };
+                let mut delta = model_gizmo::Delta::new(model_gizmo::pivot(bounds));
+                delta.factor = 2.;
+                delta.turned = 0.5;
+                delta.offset = [1., 0., 0.5];
+                self.free_preview = Some(delta);
+                self.finish_free_drag();
+                let (placed, place) = self.free_base().expect("Model still chosen");
+                let height = (bounds.max[1] - bounds.min[1]) * 2.;
+                let ok = placed.min[1].abs() < 1e-3
+                    && ((placed.max[1] - placed.min[1]) - height).abs() < 1e-3 * height.max(1.)
+                    && (place.yaw - 0.5).abs() < 1e-4;
+                eprintln!(
+                    "compare_smoke free ok={ok} floor={:.4} yaw={:.3}",
+                    placed.min[1], place.yaw
+                );
+                if !ok {
+                    return Err("Compare smoke: the free gizmo drag was not applied".into());
                 }
                 self.compare_submode = Some(compare::SubMode::Lineup);
                 self.compare_smoke = Some(7);
@@ -3718,6 +3881,23 @@ impl App {
                 view_h,
             )
         });
+        if self.parked.is_some() {
+            self.ui.model_gizmo = if self.in_free() {
+                self.free_base().and_then(|(bounds, _)| {
+                    model_gizmo::screen(
+                        &self.camera,
+                        bounds,
+                        self.free_preview.as_ref(),
+                        self.free_turning,
+                        view_w,
+                        view_h,
+                    )
+                    .map(compare::free_handles)
+                })
+            } else {
+                None
+            };
+        }
         self.ui.helper_overlay = self
             .current
             .as_ref()
@@ -3782,7 +3962,11 @@ impl App {
         }
         {
             let (width, height) = frame.scene.map_or((1, 1), |r| (r.width, r.height));
-            self.model_gizmo_actions(&actions, width, height);
+            if self.in_free() {
+                self.free_gizmo_actions(&actions, width, height);
+            } else {
+                self.model_gizmo_actions(&actions, width, height);
+            }
         }
         self.update_hover();
         let outline = self.outline_settings();
@@ -4127,6 +4311,7 @@ impl App {
         if actions.compare_sync.is_some() {
             self.compare_sync = actions.compare_sync;
         }
+        self.compare_free_reset |= actions.compare_free_reset;
         if actions.save {
             self.pending_overwrite = true;
         }
@@ -5321,6 +5506,9 @@ fn run() -> GpuResult<()> {
         compare_sync: None,
         compare_drag_slot: None,
         compare_cells: Vec::new(),
+        free_preview: None,
+        free_turning: None,
+        compare_free_reset: false,
         smoke_compare,
         compare_smoke: None,
         failed_replacement_preserved: false,

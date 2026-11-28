@@ -74,7 +74,10 @@ hotfixes.
     side by side, four in quarters, up to 5 × 2), each with its own camera;
     «Синхронная камера» repeats a turn, move or zoom in every viewport. The
     panorama background and shadows are off there.
-  - The «Свободный» sub-mode comes next.
+  - «Свободный» (free): one scene where every model is placed by hand —
+    choose a model in its slot, then the gizmo's ring turns it about its own
+    axis, the floor square moves it, the up arrow (or the centre) sizes it.
+    View only; «В линию» puts them back in a line.
 - **Mouse (ADR-0043, defaults).**
   - Left button selects and drags objects; right button opens the context
     menu.
