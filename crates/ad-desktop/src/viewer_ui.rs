@@ -70,6 +70,8 @@ pub enum Tab {
     Health,
     Info,
     Rigging,
+    /// ADR-0068 §7: fourth tab «Параметры» (owner 2026-11-28).
+    Params,
 }
 /// Pages of «Здоровье».
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -292,6 +294,8 @@ pub struct EditUi {
 }
 pub struct ViewerUi {
     pub(crate) playback: crate::rig_playback::Controls,
+    /// ADR-0068 §7: the owner's icons.
+    pub icons: crate::icons::Icons,
     pub context: egui::Context,
     input: Option<egui_winit::State>,
     pub show_tree: bool,
@@ -536,7 +540,9 @@ impl Default for ViewerUi {
         visuals.selection.bg_fill = Color32::from_rgb(100, 42, 49);
         visuals.selection.stroke = egui::Stroke::new(1., Color32::from_rgb(255, 205, 208));
         context.set_visuals(visuals);
+        let icons = crate::icons::Icons::load(&context);
         Self {
+            icons,
             context,
             input: None,
             show_tree: false,
@@ -2231,6 +2237,31 @@ mod tests {
         let (out, rect, _) = ui.layout(raw(1200., 1000.), None, false);
         out.drop_without_applying_deltas();
         assert!(1200. - rect.right() >= 380., "{rect:?}");
+    }
+    #[test]
+    fn four_icon_tabs_fit_the_narrowest_right_block() {
+        // ADR-0068 §7: «Параметры» is the fourth tab; with icons all four
+        // tabs and «Скрыть» stay inside the block at its minimum width.
+        let mut ui = ViewerUi::default();
+        let (out, _, _) = ui.layout(raw(900., 800.), None, false);
+        out.drop_without_applying_deltas();
+        let tabs: Vec<_> = ui.tab_rects.iter().map(|(t, _)| *t).collect();
+        assert_eq!(tabs, [Tab::Health, Tab::Info, Tab::Rigging, Tab::Params]);
+        let params = ui.tab_rects[3].1;
+        assert!(params.right() <= 900., "{params:?}");
+        click(&mut ui, None, params, (900., 800.));
+        assert_eq!(ui.tab, Tab::Params);
+        // Every tab sits on one row.
+        let y = ui.tab_rects[0].1.center().y;
+        assert!(
+            ui.tab_rects
+                .iter()
+                .all(|(_, r)| (r.center().y - y).abs() < 1.)
+        );
+        // The open tab is wider: it shows its name next to the icon.
+        let (out, _, _) = ui.layout(raw(900., 800.), None, false);
+        out.drop_without_applying_deltas();
+        assert!(ui.tab_rects[3].1.width() > ui.tab_rects[0].1.width() + 20.);
     }
     #[test]
     fn menus_open_with_their_triangle_button_and_close_outside() {

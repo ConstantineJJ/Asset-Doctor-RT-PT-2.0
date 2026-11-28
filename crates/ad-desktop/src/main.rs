@@ -18,6 +18,7 @@ mod edits;
 mod gizmo_paint;
 mod helpers;
 mod history;
+mod icons;
 mod imports;
 mod input;
 mod joint_fit;
@@ -433,6 +434,7 @@ impl App {
             "native_window_ready size={}x{} icon=owner_asset",
             size.width, size.height
         );
+        eprintln!("ui_icons loaded={}", self.ui.icons.loaded());
         self.window = Some(window);
         self.ui
             .attach(self.window.as_ref().expect("Window created"));

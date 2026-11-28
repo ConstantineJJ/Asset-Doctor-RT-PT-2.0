@@ -1,9 +1,10 @@
 //! Owner layout of 2026-11-21: top bar with drop-down menus (▼) without
 //! nested foldable groups, a lamp switch, the right block with tabs
-//! («Здоровье», «Инфо», «Rigging» later), the scene tree under its button in
+//! («Здоровье», «Инфо», «Rigging», «Параметры»), the scene tree under its button in
 //! the viewport's top-left corner and Undo/Redo in its bottom-right corner.
 use super::{Actions, HealthPage, Tab, TopMenu, ViewerUi};
 use crate::diagnostic_ui::triangle;
+use crate::icons::Icon;
 use crate::imports::PreparedAsset;
 use ad_render_vulkan::lighting::{ShadingMode, ViewLighting};
 use egui::{Color32, RichText};
@@ -12,6 +13,8 @@ const DOWN: egui::Vec2 = egui::vec2(0., 1.);
 const UP: egui::Vec2 = egui::vec2(0., -1.);
 const RIGHT: egui::Vec2 = egui::vec2(1., 0.);
 const LAMP_ON: Color32 = Color32::from_rgb(255, 210, 60);
+/// Side of the icons on top-bar buttons and tabs (ADR-0068 §7).
+const ICON: f32 = 22.;
 /// Height of the light grey tool strip under the top bar.
 const STRIP_HEIGHT: f32 = 26.;
 /// Colour marks of the Work-Tree (and fixed outline colours): red, orange,
@@ -114,8 +117,8 @@ impl ViewerUi {
                         }
                         actions.save |= overwrite.clicked();
                         let save = ui
-                            .add_enabled(idle && self.edit.can_save, egui::Button::new("Сохранить копию…"))
-                            .on_hover_text("Проверенная копия GLB в новый файл · Ctrl+Shift+S. Существующие файлы не перезаписываются; после сохранения можно сделать копию рабочим файлом.");
+                            .add_enabled(idle && self.edit.can_save, self.file_button(Icon::Export, "Сохранить копию…", width))
+                            .on_hover_text("Сохранить копию… — проверенная копия GLB в новый файл · Ctrl+Shift+S. Существующие файлы не перезаписываются; после сохранения можно сделать копию рабочим файлом.");
                         #[cfg(test)]
                         {
                             self.save_rect = save.rect;
@@ -123,8 +126,8 @@ impl ViewerUi {
                         actions.save_copy |= save.clicked();
                     }
                     let open = ui
-                        .button("Открыть…")
-                        .on_hover_text("Открыть GLB-модель · Ctrl+O");
+                        .add(self.file_button(Icon::Import, "Открыть…", width))
+                        .on_hover_text("Открыть… — GLB-модель · Ctrl+O");
                     #[cfg(test)]
                     {
                         self.open_rect = open.rect;
@@ -157,6 +160,15 @@ impl ViewerUi {
             });
     }
 
+    /// «Открыть…» / «Сохранить копию…»: icon and name; icon only below
+    /// 1500 points, where the view menus need the room (name on hover).
+    fn file_button(&self, icon: Icon, label: &str, width: f32) -> egui::Button<'static> {
+        match self.icons.image(icon, ICON) {
+            Some(image) if width < 1500. => egui::Button::image(image),
+            _ => self.icons.button(icon, ICON, label.to_owned()),
+        }
+    }
+
     /// The view menus and the lamp switch, in the right part of the top bar:
     /// their right edge meets the viewport's right edge (last frame) when
     /// there is room, otherwise they follow «Очередь ремонтов…».
@@ -179,6 +191,11 @@ impl ViewerUi {
             }
             if menu == TopMenu::Sky {
                 self.skybox_button(ui);
+            }
+            // ADR-0068 §7: «Сетка» is the retopology icon (name on hover).
+            if menu == TopMenu::Grid && self.icons.texture(Icon::Retopology).is_some() {
+                self.menu_button(ui, menu, "").on_hover_text(label);
+                continue;
             }
             let response = self.menu_button(ui, menu, if short { brief } else { label });
             if short && brief != label {
@@ -222,9 +239,11 @@ impl ViewerUi {
     /// A top-bar button with a filled triangle that opens its menu.
     fn menu_button(&mut self, ui: &mut egui::Ui, menu: TopMenu, label: &str) -> egui::Response {
         let open = self.menu == Some(menu);
-        let response = ui.add(
-            egui::Button::selectable(open, format!("{label}      ")).min_size(egui::vec2(0., 28.)),
-        );
+        let button = match (label.is_empty(), self.icons.image(Icon::Retopology, ICON)) {
+            (true, Some(image)) => egui::Button::image_and_text(image, "    ").selected(open),
+            _ => egui::Button::selectable(open, format!("{label}      ")),
+        };
+        let response = ui.add(button.min_size(egui::vec2(0., 28.)));
         let color = ui.visuals().strong_text_color();
         triangle(
             ui.painter(),
@@ -319,36 +338,50 @@ impl ViewerUi {
         if response.hovered() {
             painter.rect_filled(rect, 5., ui.visuals().widgets.hovered.weak_bg_fill);
         }
-        let c = rect.center() - egui::vec2(0., 3.);
-        if on {
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_4 - std::f32::consts::FRAC_PI_2;
-                if a.sin() > 0.5 {
-                    continue; // no rays over the base
-                }
-                let v = egui::vec2(a.cos(), a.sin());
-                painter.line_segment([c + v * 9., c + v * 12.], egui::Stroke::new(1.5, LAMP_ON));
-            }
-            painter.circle_filled(c, 7., LAMP_ON);
-            painter.circle_stroke(
-                c,
-                7.,
-                egui::Stroke::new(1., Color32::from_rgb(150, 110, 20)),
+        if let Some(image) = self.icons.image(Icon::Lamp, 26.) {
+            // ADR-0068 §7: the owner's lamp; dimmed and grey when off.
+            let tint = if on {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(150, 150, 150, 150)
+            };
+            image.tint(tint).paint_at(
+                ui,
+                egui::Rect::from_center_size(rect.center(), egui::vec2(26., 26.)),
             );
         } else {
-            painter.circle_filled(c, 7., Color32::from_rgb(24, 24, 26));
-            painter.circle_stroke(
-                c,
-                7.,
-                egui::Stroke::new(1.5, Color32::from_rgb(225, 225, 225)),
+            let c = rect.center() - egui::vec2(0., 3.);
+            if on {
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4 - std::f32::consts::FRAC_PI_2;
+                    if a.sin() > 0.5 {
+                        continue; // no rays over the base
+                    }
+                    let v = egui::vec2(a.cos(), a.sin());
+                    painter
+                        .line_segment([c + v * 9., c + v * 12.], egui::Stroke::new(1.5, LAMP_ON));
+                }
+                painter.circle_filled(c, 7., LAMP_ON);
+                painter.circle_stroke(
+                    c,
+                    7.,
+                    egui::Stroke::new(1., Color32::from_rgb(150, 110, 20)),
+                );
+            } else {
+                painter.circle_filled(c, 7., Color32::from_rgb(24, 24, 26));
+                painter.circle_stroke(
+                    c,
+                    7.,
+                    egui::Stroke::new(1.5, Color32::from_rgb(225, 225, 225)),
+                );
+            }
+            let base = egui::Rect::from_min_max(c + egui::vec2(-3.5, 6.), c + egui::vec2(3.5, 11.));
+            painter.rect_filled(base, 1., Color32::from_rgb(200, 200, 205));
+            painter.line_segment(
+                [base.left_center(), base.right_center()],
+                egui::Stroke::new(1., Color32::from_rgb(90, 90, 95)),
             );
         }
-        let base = egui::Rect::from_min_max(c + egui::vec2(-3.5, 6.), c + egui::vec2(3.5, 11.));
-        painter.rect_filled(base, 1., Color32::from_rgb(200, 200, 205));
-        painter.line_segment(
-            [base.left_center(), base.right_center()],
-            egui::Stroke::new(1., Color32::from_rgb(90, 90, 95)),
-        );
         let response = response.on_hover_text(if on {
             "Лампа включена. Нажмите, чтобы выключить (останутся заполнение и свет окружения)."
         } else {
@@ -1021,18 +1054,25 @@ impl ViewerUi {
             .show(root, |ui| {
                 ui.add_space(4.);
                 ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (Tab::Health, "Здоровье"),
-                        (Tab::Info, "Инфо"),
-                        (Tab::Rigging, "Rigging"),
+                    // ADR-0068 §7: icons; the open tab also shows its name,
+                    // the others show it on hover (four tabs fit 330 points).
+                    for (tab, icon, label) in [
+                        (Tab::Health, Icon::Health, "Здоровье"),
+                        (Tab::Info, Icon::Info, "Инфо"),
+                        (Tab::Rigging, Icon::Skeleton, "Rigging"),
+                        (Tab::Params, Icon::CommandTerminal, "Параметры"),
                     ] {
-                        let response = ui.add(
-                            egui::Button::selectable(
-                                self.tab == tab,
-                                RichText::new(label).size(15.),
-                            )
-                            .min_size(egui::vec2(0., 30.)),
-                        );
+                        let open = self.tab == tab;
+                        let button = match self.icons.image(icon, ICON) {
+                            Some(image) if open => {
+                                egui::Button::image_and_text(image, RichText::new(label).size(15.))
+                            }
+                            Some(image) => egui::Button::image(image),
+                            None => egui::Button::new(RichText::new(label).size(15.)),
+                        };
+                        let response = ui
+                            .add(button.selected(open).min_size(egui::vec2(0., 30.)))
+                            .on_hover_text(label);
                         #[cfg(test)]
                         {
                             self.tab_rects.push((tab, response.rect));
@@ -1058,6 +1098,7 @@ impl ViewerUi {
                         super::rig_ui::show(
                             ui,
                             asset,
+                            &self.icons,
                             self.playback,
                             &mut self.joint_local_axes,
                             &mut self.joint_gizmo_size,
@@ -1070,12 +1111,15 @@ impl ViewerUi {
                 } else {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if self.tab == Tab::Health {
-                                self.health_tab(ui, asset, loading, actions);
-                            } else {
-                                self.info_tab(ui, asset);
+                        .show(ui, |ui| match self.tab {
+                            Tab::Health => self.health_tab(ui, asset, loading, actions),
+                            Tab::Params => {
+                                ui.strong("Параметры");
+                                ui.weak(
+                                    "Вкладка добавлена; её содержимое появится в следующих шагах.",
+                                );
                             }
+                            _ => self.info_tab(ui, asset),
                         });
                 }
             });
@@ -1089,11 +1133,22 @@ impl ViewerUi {
         actions: &mut Actions,
     ) {
         ui.horizontal(|ui| {
-            for (page, label) in [
-                (HealthPage::Analysis, "Анализ и диагностика"),
-                (HealthPage::Repair, "Ремонт"),
+            // ADR-0068 §7: icon buttons, the name on hover.
+            for (page, icon, label) in [
+                (
+                    HealthPage::Analysis,
+                    Icon::Diagnostics,
+                    "Анализ и диагностика",
+                ),
+                (HealthPage::Repair, Icon::Tools, "Ремонт"),
             ] {
-                let response = ui.selectable_label(self.health_page == page, label);
+                let selected = self.health_page == page;
+                let response = match self.icons.image(icon, 28.) {
+                    Some(image) => ui
+                        .add(egui::Button::image(image).selected(selected))
+                        .on_hover_text(label),
+                    None => ui.selectable_label(selected, label),
+                };
                 #[cfg(test)]
                 {
                     self.page_rects.push((page, response.rect));
@@ -1583,7 +1638,7 @@ impl ViewerUi {
             {
                 {
                     ui.horizontal_centered(|ui| {
-                        let text = RichText::new("      Work-Tree").color(Color32::from_rgb(235, 235, 240)).size(13.);
+                        let text = RichText::new("             Work-Tree").color(Color32::from_rgb(235, 235, 240)).size(13.);
                         let fill = if self.show_tree {
                             Color32::from_rgb(110, 36, 44)
                         } else {
@@ -1597,6 +1652,16 @@ impl ViewerUi {
                             if self.show_tree { DOWN } else { RIGHT },
                             Color32::from_rgb(235, 235, 240),
                         );
+                        // ADR-0068 §7: the version-control icon after the arrow.
+                        if let Some(image) = self.icons.image(Icon::VersionControl, 18.) {
+                            image.paint_at(
+                                ui,
+                                egui::Rect::from_center_size(
+                                    egui::pos2(response.rect.left() + 33., response.rect.center().y),
+                                    egui::vec2(18., 18.),
+                                ),
+                            );
+                        }
                         #[cfg(test)]
                         {
                             self.tree_rect = response.rect;

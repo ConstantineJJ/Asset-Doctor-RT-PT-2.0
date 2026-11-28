@@ -1,0 +1,142 @@
+{
+  "source": "Owner-supplied UI icons (2026-11-28)",
+  "conversion": "cropped to content, padded square, 96x96 RGBA (Lanczos)",
+  "icons": {
+    "rig_controls.png": {
+      "source_sha256": "201f9f44faab0f3fe6841decf7cc4c4ce3ab62c13e71ece46f5f8b31f0d0cf0f",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "7952f8187a81637c732b796471228d8a0b3858bba60bd97f5b0581bd8a8a13ef"
+    },
+    "import.png": {
+      "source_sha256": "5e26c3abc2e4acc256df4266e3b1090afef6408070e51bf83dfa43620c562eed",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "dc0698675e81c39c194d1578ca2a624a167f0197b61fd25296a211e6e9af1d65"
+    },
+    "export.png": {
+      "source_sha256": "7a1c3d3843c0d1866dc8fe9ad5446754658a20e5aa551dc827927d05ee3c45d3",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "59649d06588d25701b00cc97394e157754f2ea0214f0a650fe09e9ee6c31aad0"
+    },
+    "compare.png": {
+      "source_sha256": "a932635b0f19c534396de7a21c1f3788781b79fdfdbf3a689aabbccf061a1fee",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "1f0a9bcca14f5f1f726ee3ec0994c220d854a384cd0364577c22003b0780d4b6"
+    },
+    "lamp.png": {
+      "source_sha256": "fed5d44d8e4eb7e6edbcf5601f2011dc8e000e094c820a0f755eba517c001bdc",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "8aae1ed3a49fd2ca7f22c19cfc2d72c2a1a388d394a53a22db582be897129b30"
+    },
+    "camera.png": {
+      "source_sha256": "1eabb2ea6e10cd5e97803f874ae6522cb3b47a2ea6d3b7407cc9b55aa957ca43",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "a32245ef55acf446560694acde455bd92757d7f09b0b7bb0a44ad166dd81887c"
+    },
+    "radar.png": {
+      "source_sha256": "eb81b679664c6bdbc1df4761b863ab185d6b252d47f9a04e3df3b141067dbcf3",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "12a784c03f54eda0eb8969e90719bdfb4cd06d60bd55a3bfa74f3760de8a330a"
+    },
+    "waypoint.png": {
+      "source_sha256": "af344f8470e17dc0c2d7381564dce64e9e496d36c4959e263a09fe477fb66fc8",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "f1b8df774aa38c9a5918ea3267ab8c2d68225c8ef26af0cf0d9e16a7d799fe59"
+    },
+    "retopology.png": {
+      "source_sha256": "5a51ab6fe88932e51a450872900105f23344e8e75763ef2ac2160bfab165d407",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "16daa38626616e97194bfae77c25f1f4aba0d2519d997c1da064dd0c9a2c057d"
+    },
+    "animation_timeline.png": {
+      "source_sha256": "c480ad130220142f04e17a3e4c449961d786349529c9203296b0795fc759c2c4",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "9712378a2697f1deabd35de897858a379f19a2c8d741738f73b79934ba5d8cec"
+    },
+    "skeleton.png": {
+      "source_sha256": "edecbcc5f9abd28318903c511884e1898b6ff623beb046fadcd7c4f27212dc15",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "b208e677d5fe1793dcaab92c6c93ba4bb4530cd62d9bc33da593d6e8afe05435"
+    },
+    "health.png": {
+      "source_sha256": "f38f3d5c91b7b7759d918c8d07a796476fdaa41d65c4ef6debf9a6b6b3e53bf3",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "57365e7e7ccae0b27a59c6457743fbdd0cb93242be15cf0ee79783224257499e"
+    },
+    "info.png": {
+      "source_sha256": "1b78bbcb486f043fa2a54e4ebeb30d282ec7966bfdf627eb2078f8967f90dbe1",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "1876699944ae378068dc121df163fffa6d9054277cc2a08159accb9d5ae68d40"
+    },
+    "command-terminal.png": {
+      "source_sha256": "a50851d8073505a1f47e368b527569bff2b6090fe053813a224d80a84497c320",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "697a02568e1c8c76b24c5cb1de8fb6740c6b6328de7821e53f76dbb4667b96a9"
+    },
+    "diagnostics.png": {
+      "source_sha256": "2676392108edbed5c158f9033637f6fb5ae3caef57fb83dbd7ec5e99072e835d",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "0c784a2bdf8b0e92701f658a2d0a3e3f2cc5cd250bdabea21d640af751f1e95c"
+    },
+    "tools.png": {
+      "source_sha256": "0fcc9ab4004a61aa9a301ca2f89f55151d376b677f4f536e13d9502955d41f41",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "3c05fd5e1a33ab6086bb7cca2d456ef4deb6dff3d16ba18c9145ba76fc6a6186"
+    },
+    "version-control.png": {
+      "source_sha256": "0d8d96d075ab92069db51032b290187eb1a0f09fc48dc552373a88c0290e43e4",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "7eae44de99457f8bee32d5c7a2ef6a62e3290450bf5cd5d13e3d372bd0513e12"
+    }
+  }
+}

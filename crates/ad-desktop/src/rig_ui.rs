@@ -14,6 +14,7 @@ use ad_document::{
 pub(super) fn show(
     ui: &mut egui::Ui,
     asset: Option<&PreparedAsset>,
+    icons: &crate::icons::Icons,
     mut controls: Controls,
     local_axes: &mut bool,
     gizmo_size: &mut f32,
@@ -39,6 +40,8 @@ pub(super) fn show(
                 .max_height(top)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    // ADR-0068 §7: the animation icon heads the clip tools.
+                    section_title(ui, icons, crate::icons::Icon::AnimationTimeline, "Анимация");
                     animation_section(ui, document, &mut controls, local_axes, gizmo_size, actions);
                     if let Some(clip) = controls.clip {
                         ui.add_space(8.);
@@ -46,6 +49,7 @@ pub(super) fn show(
                     }
                 });
             ui.separator();
+            section_title(ui, icons, crate::icons::Icon::Skeleton, "Риг");
             rig_section(ui, document, controls, fit, actions);
         })
         .response;
@@ -66,6 +70,21 @@ pub(super) fn show(
 
 /// Creating (yellow), the chosen clip (blue) and its keys (pink), each a
 /// card with a form: labels on the left, controls on the right.
+/// An icon and a bold title (ADR-0068 §7); text only without the icon.
+fn section_title(
+    ui: &mut egui::Ui,
+    icons: &crate::icons::Icons,
+    icon: crate::icons::Icon,
+    title: &str,
+) {
+    ui.horizontal(|ui| {
+        if let Some(image) = icons.image(icon, 24.) {
+            ui.add(image);
+        }
+        ui.label(egui::RichText::new(title).strong().size(15.));
+    });
+}
+
 fn animation_section(
     ui: &mut egui::Ui,
     document: &AssetDocument,
