@@ -55,6 +55,18 @@ hotfixes.
     Bottom (orthographic) and 3/4.
   - Status bar: the bug icon opens the program log. The window title and
     «Справка» show the version.
+- **Multi Compare (ADR-0068, in progress).** A second mode next to Basic for
+  up to 10 models, view only (no repairs, rig, saving or Undo there).
+  - Dropping two or more GLB files into the window, or opening more models
+    while one is open (**Ctrl+O** takes several files), starts Compare;
+    the Basic model keeps its edits and history and is shown read-only in
+    its slot.
+  - Ten coloured slots in two rows under the top bar: a click shows that
+    model, the right button opens its menu (show, remove).
+  - Switch modes with the Basic / Multi Compare buttons in the top bar,
+    the «Compare» button at the bottom of the viewport, or **Enter**.
+  - For now one model is shown at a time; the sub-modes (viewports,
+    lineup, free placement) come next.
 - **Mouse (ADR-0043, defaults).**
   - Left button selects and drags objects; right button opens the context
     menu.

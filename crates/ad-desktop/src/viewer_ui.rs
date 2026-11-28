@@ -7,6 +7,8 @@ use ad_render_vulkan::{
 use egui::{Color32, RichText};
 use winit::{event::WindowEvent, window::Window};
 
+#[path = "compare_ui.rs"]
+mod compare_ui;
 #[path = "panels.rs"]
 mod panels;
 #[path = "playback_bar.rs"]
@@ -93,6 +95,12 @@ pub struct Actions {
     pub(crate) fit_cancel: bool,
     pub(crate) animation_preview: Option<Option<ad_document::ChannelValue>>,
     pub open: bool,
+    /// ADR-0068: switch Basic / Multi Compare, or go to the given mode;
+    /// show or remove a slot's model.
+    pub compare_toggle: bool,
+    pub compare_mode: Option<bool>,
+    pub compare_show: Option<usize>,
+    pub compare_remove: Option<usize>,
     pub fit: bool,
     pub cancel: bool,
     /// Start a read-only repair preview for this source primitive.
@@ -296,6 +304,14 @@ pub struct ViewerUi {
     pub(crate) playback: crate::rig_playback::Controls,
     /// ADR-0068 §7: the owner's icons.
     pub icons: crate::icons::Icons,
+    /// ADR-0068: Multi Compare is open (slots shown), set by the app each frame.
+    pub compare: Option<crate::compare::View>,
+    #[cfg(test)]
+    mode_rects: Vec<(bool, egui::Rect)>,
+    #[cfg(test)]
+    slot_rects: Vec<egui::Rect>,
+    #[cfg(test)]
+    compare_button_rect: egui::Rect,
     pub context: egui::Context,
     input: Option<egui_winit::State>,
     pub show_tree: bool,
@@ -543,6 +559,13 @@ impl Default for ViewerUi {
         let icons = crate::icons::Icons::load(&context);
         Self {
             icons,
+            compare: None,
+            #[cfg(test)]
+            mode_rects: Vec::new(),
+            #[cfg(test)]
+            slot_rects: Vec::new(),
+            #[cfg(test)]
+            compare_button_rect: egui::Rect::NOTHING,
             context,
             input: None,
             show_tree: false,
@@ -1693,6 +1716,13 @@ impl ViewerUi {
             let height=root.max_rect().height();
             let read_only = asset.is_some_and(|asset| asset.document().is_read_only());
             self.top_bar(root, width, loading, read_only, &mut actions);
+            // ADR-0068: Compare has its slots and its own bottom block, and
+            // none of the Basic panels, gizmos or the playback bar.
+            let compare=self.compare.clone();
+            let basic=compare.is_none();
+            if let Some(view)=compare.as_ref() {
+                self.compare_slots(root,view,&mut actions);
+            }
             egui::Panel::bottom("status").exact_size(if self.error.is_some(){64.}else{32.}).resizable(false).show(root,|ui| {
                 if let Some(error)=&self.error {
                     ui.add(egui::Label::new(RichText::new(error).color(Color32::from_rgb(255,173,173))).truncate()).on_hover_text(error);
@@ -1716,10 +1746,13 @@ impl ViewerUi {
                     });
                 });
             });
-            if self.show_tree {
+            if let Some(view)=compare.as_ref() {
+                self.compare_block(root,view,&mut actions);
+            }
+            if self.show_tree && basic {
                 self.work_tree_panel(root);
             }
-            if self.show_summary && width>=680. {
+            if self.show_summary && width>=680. && basic {
                 self.right_panel(root,asset,loading,&mut actions);
             }
             // Leave the central root area unclaimed by egui. A CentralPanel would
@@ -1737,24 +1770,24 @@ impl ViewerUi {
                     painter.rect_filled(rect,0.,color.gamma_multiply(0.12));
                     painter.rect_stroke(rect,0.,egui::Stroke::new(1.,color),egui::StrokeKind::Inside);
                 }
-                if asset.is_some() && self.skeleton_on && let Some(overlay)=self.skeleton.take() {
+                if basic && asset.is_some() && self.skeleton_on && let Some(overlay)=self.skeleton.take() {
                     self.skeleton_ui(&context,root,&overlay,asset.map(PreparedAsset::document),&mut actions);
                     self.skeleton=Some(overlay);
                 }
-                if asset.is_some() && !self.fit_uv.is_empty() {
+                if basic && asset.is_some() && !self.fit_uv.is_empty() {
                     self.fit_ui(root);
                 }
-                if asset.is_some() && let Some(path)=self.root_path_uv.take() {
+                if basic && asset.is_some() && let Some(path)=self.root_path_uv.take() {
                     self.root_path_ui(root,&path);
                     self.root_path_uv=Some(path);
                 }
-                if asset.is_some() && let Some(gizmo)=self.joint_gizmo.take() {
+                if basic && asset.is_some() && let Some(gizmo)=self.joint_gizmo.take() {
                     self.joint_gizmo_ui(&context,root,&gizmo,&mut actions);
                     self.joint_gizmo=Some(gizmo);
                 } else {
                     self.joint_drag=None;
                 }
-                if asset.is_some() && !read_only && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
+                if basic && asset.is_some() && !read_only && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
                     self.model_gizmo_ui(&context,root,gizmo,&mut actions);
                 } else {
                     self.model_turn=None;
@@ -1767,13 +1800,21 @@ impl ViewerUi {
                     self.lamp_hot=None;
                 }
                 self.pointer_on_gizmo |= self.lamp_hot.is_some();
-                self.work_tree_strip(root,width);
-                self.corner_overlay(&context,width,loading,&mut actions);
-                self.playback_bar(&context,asset,&mut actions);
+                if basic {
+                    self.work_tree_strip(root,width);
+                    self.corner_overlay(&context,width,loading,&mut actions);
+                    self.playback_bar(&context,asset,&mut actions);
+                    self.compare_button(&context,&mut actions);
+                } else {
+                    self.strip_rect=egui::Rect::NOTHING;
+                    self.corner_rect=egui::Rect::NOTHING;
+                    self.bar_rect=egui::Rect::NOTHING;
+                }
                 if asset.is_none() {
                     let center=self.scene.center();
-                    root.painter().text(center-egui::vec2(0.,16.),egui::Align2::CENTER_CENTER,"Откройте модель",egui::FontId::proportional(24.),Color32::from_rgb(220,224,232));
-                    root.painter().text(center+egui::vec2(0.,22.),egui::Align2::CENTER_CENTER,"Ctrl+O или перетащите GLB в окно",egui::FontId::proportional(14.),Color32::from_rgb(154,164,181));
+                    let (title,hint)=if basic {("Откройте модель","Ctrl+O или перетащите GLB в окно; несколько файлов — Compare")} else {("Multi Compare","Перетащите модели в окно или Ctrl+O · до 10 моделей")};
+                    root.painter().text(center-egui::vec2(0.,16.),egui::Align2::CENTER_CENTER,title,egui::FontId::proportional(24.),Color32::from_rgb(220,224,232));
+                    root.painter().text(center+egui::vec2(0.,22.),egui::Align2::CENTER_CENTER,hint,egui::FontId::proportional(14.),Color32::from_rgb(154,164,181));
                 }
             }
             self.menu_popup(&context,height,asset,&mut actions);
@@ -1782,7 +1823,9 @@ impl ViewerUi {
             self.skybox_window(&context,&mut actions);
             self.log_window(&context);
             self.update_window(&context,&mut actions);
-            self.context_menu_ui(&context,asset,&mut actions);
+            if basic {
+                self.context_menu_ui(&context,asset,&mut actions);
+            }
             if let Some(info)=self.edit.preview.clone() {
                 let ready=!loading && self.edit.busy.is_none();
                 let code=crate::edits::repair_label(info.kind);
@@ -2237,6 +2280,57 @@ mod tests {
         let (out, rect, _) = ui.layout(raw(1200., 1000.), None, false);
         out.drop_without_applying_deltas();
         assert!(1200. - rect.right() >= 380., "{rect:?}");
+    }
+    #[test]
+    fn compare_shows_ten_slots_without_the_basic_panels() {
+        // ADR-0068: Basic has the «Compare» button and the right block.
+        let mut ui = ViewerUi::default();
+        let size = (1400., 900.);
+        warm(&mut ui, None, size);
+        assert!(ui.compare_button_rect.is_positive());
+        assert!(!ui.tab_rects.is_empty());
+        let button = ui.compare_button_rect;
+        let actions = click(&mut ui, None, button, size);
+        assert!(actions.compare_toggle);
+        // Compare: two filled slots of ten, no tabs, no Work-Tree strip.
+        let mut view = crate::compare::View {
+            slots: (0..crate::compare::SLOTS).map(|_| None).collect(),
+            shown: Some(0),
+            queued: 1,
+        };
+        view.slots[0] = Some(crate::compare::SlotView {
+            name: "Basic.glb".into(),
+            basic: true,
+        });
+        view.slots[3] = Some(crate::compare::SlotView {
+            name: "Other.glb".into(),
+            basic: false,
+        });
+        ui.compare = Some(view);
+        ui.tab_rects.clear();
+        let (out, scene, _) = ui.layout(raw(size.0, size.1), None, false);
+        out.drop_without_applying_deltas();
+        assert_eq!(ui.slot_rects.len(), crate::compare::SLOTS);
+        assert!(ui.tab_rects.is_empty(), "no right block in Compare");
+        assert!(!ui.strip_rect.is_positive());
+        // Two rows of five under the top bar, above the viewport.
+        let rows: std::collections::BTreeSet<i32> =
+            ui.slot_rects.iter().map(|r| r.top() as i32).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(ui.slot_rects.iter().all(|r| r.bottom() <= scene.top()));
+        // The viewport takes the width of the closed side panels.
+        assert!(scene.width() > size.0 - 20., "{scene:?}");
+        let slot = ui.slot_rects[3];
+        let actions = click(&mut ui, None, slot, size);
+        assert_eq!(actions.compare_show, Some(3));
+        // An empty slot does nothing.
+        let empty = ui.slot_rects[5];
+        let actions = click(&mut ui, None, empty, size);
+        assert_eq!(actions.compare_show, None);
+        // The Basic mode button asks to go back.
+        let basic = ui.mode_rects.iter().find(|(c, _)| !c).unwrap().1;
+        let actions = click(&mut ui, None, basic, size);
+        assert_eq!(actions.compare_mode, Some(false));
     }
     #[test]
     fn four_icon_tabs_fit_the_narrowest_right_block() {

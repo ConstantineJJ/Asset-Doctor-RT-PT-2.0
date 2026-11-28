@@ -81,6 +81,7 @@ impl ViewerUi {
         {
             self.menu_rects.clear();
             self.tab_rects.clear();
+            self.mode_rects.clear();
             self.page_rects.clear();
             self.lamp_handle_rects.clear();
             self.model_gizmo_rects.clear();
@@ -104,7 +105,9 @@ impl ViewerUi {
                     let _ = self.menu_button(ui, TopMenu::Settings, "Настройки");
                     ui.separator();
                     let idle = !loading && self.edit.busy.is_none();
-                    if width >= 900. {
+                    // ADR-0068: nothing is saved in Compare.
+                    let basic = self.compare.is_none();
+                    if width >= 900. && basic {
                         let overwrite = ui
                             .add_enabled(
                                 idle && self.edit.can_overwrite && self.edit.dirty,
@@ -133,12 +136,15 @@ impl ViewerUi {
                         self.open_rect = open.rect;
                     }
                     actions.open |= open.clicked();
-                    if self.edit.dirty && width >= 900. {
+                    ui.separator();
+                    self.mode_buttons(ui, actions);
+                    if self.edit.dirty && width >= 900. && basic {
                         ui.colored_label(Color32::from_rgb(255, 190, 120), "* не сохранено")
                             .on_hover_text("Есть правки, которых нет ни в исходном файле, ни в последней проверенной копии.");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if width >= 1400.
+                            && basic
                             && ui
                                 .add_enabled(
                                     !loading && !read_only,
@@ -161,10 +167,11 @@ impl ViewerUi {
     }
 
     /// «Открыть…» / «Сохранить копию…»: icon and name; icon only below
-    /// 1500 points, where the view menus need the room (name on hover).
+    /// 2000 points, where the view menus and the mode buttons need the room
+    /// (name on hover).
     fn file_button(&self, icon: Icon, label: &str, width: f32) -> egui::Button<'static> {
         match self.icons.image(icon, ICON) {
-            Some(image) if width < 1500. => egui::Button::image(image),
+            Some(image) if width < 2000. => egui::Button::image(image),
             _ => self.icons.button(icon, ICON, label.to_owned()),
         }
     }

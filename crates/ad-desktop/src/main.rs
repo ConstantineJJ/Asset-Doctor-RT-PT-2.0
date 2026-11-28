@@ -13,6 +13,7 @@ macro_rules! eprintln {
 
 mod accent;
 mod camera;
+mod compare;
 mod diagnostic_ui;
 mod edits;
 mod gizmo_paint;
@@ -253,6 +254,31 @@ struct App {
     /// Repair kind exercised by --smoke-edit (default G002).
     smoke_repair: ad_heal::RepairKind,
     ui: viewer_ui::ViewerUi,
+    /// ADR-0068 Multi Compare: its models and import queue (kept across
+    /// mode switches) and, while Compare is open, the parked Basic state.
+    compare: compare::Compare,
+    parked: Option<Parked>,
+    /// Requests resolved in tick (GPU uploads, native dialogs).
+    compare_toggle: bool,
+    compare_show: Option<usize>,
+    compare_remove: Option<usize>,
+    pending_drops: Vec<PathBuf>,
+    pending_add_dialog: bool,
+    /// Smoke: files added to Compare after the Basic import, and its stage.
+    smoke_compare: Vec<PathBuf>,
+    compare_smoke: Option<u8>,
+}
+
+/// ADR-0068: the Basic state put aside while Compare is open. The Basic
+/// model, its history and unsaved edits are not changed; Compare may show
+/// the model read-only (then it is `App.current` and `current` here is None).
+struct Parked {
+    current: Option<PreparedAsset>,
+    confirmed: Option<Confirmed>,
+    working_path: Option<PathBuf>,
+    overwrite_confirmed: Option<PathBuf>,
+    tree: ui_model::SceneTree,
+    camera: Camera,
 }
 
 impl App {
@@ -442,6 +468,359 @@ impl App {
         Ok(())
     }
 
+    /// ADR-0068: the Basic model, wherever Compare keeps it.
+    fn basic_asset(&self) -> Option<&PreparedAsset> {
+        match self.parked.as_ref() {
+            Some(parked) => parked.current.as_ref().or_else(|| {
+                (self.compare.shown.is_some() && self.compare.shown == self.compare.basic_slot())
+                    .then_some(self.current.as_ref())
+                    .flatten()
+            }),
+            None => self.current.as_ref(),
+        }
+    }
+    /// «Открыть…» / Ctrl+O. With a model open (or in Compare) the chosen
+    /// files are added to Compare (owner 2026-11-28); otherwise one file
+    /// opens in Basic, several start Compare.
+    fn open_requested(&mut self) {
+        if self.current.is_some() || self.parked.is_some() {
+            self.pending_add_dialog = true;
+        } else {
+            self.pending_guard = Some(AfterSave::Choose);
+        }
+    }
+    /// Files chosen or dropped together.
+    fn route_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if self.parked.is_none() && self.current.is_none() && paths.len() == 1 && !self.importing {
+            let path = paths.into_iter().next().expect("One path");
+            self.pending_guard = Some(AfterSave::Open(path));
+            return;
+        }
+        if self.parked.is_none() && !self.enter_compare() {
+            return;
+        }
+        let refused = self.compare.enqueue(paths);
+        if !refused.is_empty() {
+            self.ui.set_status(
+                format!("Все 10 мест заняты; не добавлено: {}", refused.join(", ")),
+                true,
+            );
+        }
+        self.title();
+    }
+    /// Opens Compare: parks the Basic state; the Basic model stays shown in
+    /// its slot (read-only) until another slot is chosen.
+    fn enter_compare(&mut self) -> bool {
+        if self.parked.is_some() {
+            return true;
+        }
+        if self.importing
+            || self.editing
+            || self.saving
+            || self.queue.as_ref().is_some_and(queue::Queue::running)
+        {
+            self.ui.set_status(
+                "Compare: дождитесь окончания загрузки, правки или сохранения",
+                true,
+            );
+            return false;
+        }
+        self.playback.reset();
+        self.ui.playback = self.playback.controls;
+        self.fit_worker.cancel();
+        self.ui.fit = joint_fit::FitState::default();
+        self.ui.root_path.motion = None;
+        self.reset_gizmo_state();
+        self.pending_preview = None;
+        self.object_drag = None;
+        self.ui.hover_node = None;
+        self.parked = Some(Parked {
+            current: None,
+            confirmed: self.confirmed.take(),
+            working_path: self.working_path.take(),
+            overwrite_confirmed: self.overwrite_confirmed.take(),
+            tree: std::mem::take(&mut self.ui.tree),
+            camera: self.camera.clone(),
+        });
+        self.compare.shown = None;
+        if let Some(asset) = self.current.as_ref() {
+            self.compare.shown = self.compare.place_basic(asset.document().name());
+            self.ui.tree.replace(asset.document());
+        }
+        self.pick_cache = None;
+        self.overrides_key = None;
+        eprintln!(
+            "compare_entered models={} basic_slot={:?}",
+            self.compare.count(),
+            self.compare.basic_slot()
+        );
+        self.ui
+            .set_status("Multi Compare · Enter — вернуться в Basic", false);
+        self.title();
+        true
+    }
+    /// Gives the shown model back to its slot (or to the parked Basic).
+    fn put_back_shown(&mut self) {
+        let Some(asset) = self.current.take() else {
+            return;
+        };
+        match self.compare.shown {
+            Some(slot) if Some(slot) == self.compare.basic_slot() => {
+                if let Some(parked) = self.parked.as_mut() {
+                    parked.current = Some(asset);
+                }
+            }
+            Some(slot) => self.compare.give_back(slot, asset),
+            None => {
+                if let Some(parked) = self.parked.as_mut() {
+                    parked.current = Some(asset);
+                }
+            }
+        }
+        self.compare.shown = None;
+    }
+    /// Shows one slot's model (one model at a time in this step).
+    fn show_slot(&mut self, slot: usize) -> GpuResult<()> {
+        if self.parked.is_none() || self.compare.shown == Some(slot) {
+            return Ok(());
+        }
+        let basic = self.compare.basic_slot() == Some(slot);
+        let next = if basic {
+            self.parked.as_mut().and_then(|p| p.current.take())
+        } else {
+            self.compare.take(slot)
+        };
+        let Some(next) = next else {
+            return Ok(());
+        };
+        let renderer = self.renderer.as_mut().ok_or("No renderer for Compare")?;
+        if let Err(error) = renderer.set_scene(next.snapshot()) {
+            // The shown model stays; the other one goes back to its place.
+            if basic {
+                if let Some(parked) = self.parked.as_mut() {
+                    parked.current = Some(next);
+                }
+            } else {
+                self.compare.give_back(slot, next);
+            }
+            self.ui
+                .set_status(format!("Compare: модель не показана: {error}"), true);
+            return Ok(());
+        }
+        self.put_back_shown();
+        self.camera.fit(next.snapshot().bounds);
+        self.ui.tree.replace(next.document());
+        eprintln!(
+            "compare_shown slot={slot} document={} basic={basic}",
+            next.document().id().0
+        );
+        self.current = Some(next);
+        self.compare.shown = Some(slot);
+        self.pick_cache = None;
+        self.overrides_key = None;
+        self.title();
+        Ok(())
+    }
+    /// The first occupied slot, the Basic one first.
+    fn first_slot(&self) -> Option<usize> {
+        self.compare
+            .basic_slot()
+            .or_else(|| self.compare.slots.iter().position(Option::is_some))
+    }
+    /// Removes a Compare model; another one is shown in its place.
+    fn remove_slot(&mut self, slot: usize) -> GpuResult<()> {
+        if self.compare.basic_slot() == Some(slot) {
+            return Ok(());
+        }
+        if self.compare.shown == Some(slot) {
+            self.put_back_shown();
+        }
+        if self.compare.remove(slot) {
+            eprintln!(
+                "compare_model_removed slot={slot} models={} total={}",
+                self.compare.count(),
+                self.compare.total_bytes()
+            );
+        }
+        if self.parked.is_some() && self.current.is_none() {
+            match self.first_slot() {
+                Some(next) => self.show_slot(next)?,
+                None => {
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.clear_scene()?;
+                    }
+                }
+            }
+        }
+        self.title();
+        Ok(())
+    }
+    /// Back to Basic: the Basic model, its file state, tree and camera.
+    fn leave_compare(&mut self) -> GpuResult<()> {
+        if self.parked.is_none() {
+            return Ok(());
+        }
+        self.put_back_shown();
+        let parked = self.parked.take().expect("Compare is open");
+        self.current = parked.current;
+        let renderer = self.renderer.as_mut().ok_or("No renderer for Basic")?;
+        match self.current.as_ref() {
+            Some(asset) => {
+                let tag = (asset.document().id(), asset.document().revision());
+                if renderer.scene_tag() != Some(tag) {
+                    renderer.set_scene(asset.snapshot())?;
+                }
+            }
+            None => renderer.clear_scene()?,
+        }
+        self.confirmed = parked.confirmed;
+        self.working_path = parked.working_path;
+        self.overwrite_confirmed = parked.overwrite_confirmed;
+        self.ui.tree = parked.tree;
+        self.camera = parked.camera;
+        self.playback.reset();
+        self.ui.playback = self.playback.controls;
+        self.pick_cache = None;
+        self.overrides_key = None;
+        eprintln!(
+            "compare_left basic_document={:?} revision={:?}",
+            self.current.as_ref().map(|a| a.document().id().0),
+            self.current.as_ref().map(|a| a.document().revision())
+        );
+        self.ui.set_status("Basic", false);
+        self.title();
+        Ok(())
+    }
+    /// Mode switches, slot requests, drops and the Compare import queue.
+    fn process_compare(&mut self) -> GpuResult<()> {
+        if std::mem::take(&mut self.compare_toggle) {
+            if self.parked.is_some() {
+                self.leave_compare()?;
+            } else {
+                self.enter_compare();
+            }
+        }
+        let drops = std::mem::take(&mut self.pending_drops);
+        self.route_paths(drops);
+        if std::mem::take(&mut self.pending_add_dialog)
+            && let Some(window) = self.window.as_ref()
+        {
+            match native::choose_models(window) {
+                Ok(paths) => self.route_paths(paths),
+                Err(error) => native::show_error(&error.to_string()),
+            }
+        }
+        if let Some(slot) = self.compare_remove.take() {
+            self.remove_slot(slot)?;
+        }
+        if let Some(slot) = self.compare_show.take() {
+            self.show_slot(slot)?;
+        }
+        match self.compare.poll() {
+            Some(compare::Polled::Added(slot)) => {
+                if self.parked.is_some() && self.current.is_none() {
+                    self.show_slot(slot)?;
+                }
+                self.title();
+            }
+            Some(compare::Polled::Refused(reason)) => {
+                eprintln!("compare_import_refused");
+                self.ui.set_status(reason, true);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+    /// ADR-0068 smoke: add the given files to Compare, show every slot,
+    /// remove one, return to Basic and prove the Basic model, its scene and
+    /// its file state are unchanged.
+    fn advance_compare_smoke(&mut self) -> GpuResult<()> {
+        if self.smoke_compare.is_empty()
+            || !self.failed_replacement_preserved
+            || self.importing
+            || self.current.is_none() && self.parked.is_none()
+        {
+            return Ok(());
+        }
+        let frames = self.renderer.as_ref().map_or(0, |r| r.mesh_frames);
+        match self.compare_smoke {
+            None => {
+                let basic = self.current.as_ref().expect("Basic model checked");
+                self.expected_tag = Some((basic.document().id(), basic.document().revision()));
+                self.compare_smoke = Some(0);
+                self.pending_drops = self.smoke_compare.clone();
+            }
+            Some(0) if !self.compare.is_loading() && self.parked.is_some() => {
+                let wanted = 1 + self.smoke_compare.len();
+                if self.compare.count() != wanted {
+                    return Err(format!(
+                        "Compare smoke: {} models, expected {wanted}",
+                        self.compare.count()
+                    )
+                    .into());
+                }
+                self.compare_smoke = Some(1);
+            }
+            // Show every slot in turn, a few frames each.
+            Some(step @ 1..=3) if frames.is_multiple_of(4) => {
+                let slots: Vec<usize> = (0..compare::SLOTS)
+                    .filter(|&s| self.compare.slots[s].is_some())
+                    .collect();
+                if let Some(&slot) = slots.get(usize::from(step - 1)) {
+                    self.show_slot(slot)?;
+                    let tag = self.renderer.as_ref().and_then(Renderer::scene_tag);
+                    let shown = self
+                        .current
+                        .as_ref()
+                        .map(|a| (a.document().id(), a.document().revision()));
+                    if tag != shown {
+                        return Err("Compare smoke: the GPU scene is not the shown model".into());
+                    }
+                }
+                self.compare_smoke = Some(step + 1);
+            }
+            Some(4) => {
+                // Edits and saving are refused in Compare.
+                if self.request_edit(EditKind::Undo) {
+                    return Err("Compare smoke: an edit started in Compare".into());
+                }
+                let last = (0..compare::SLOTS)
+                    .rev()
+                    .find(|&s| self.compare.slots[s].is_some())
+                    .expect("Compare has models");
+                let before = self.compare.total_bytes();
+                self.remove_slot(last)?;
+                eprintln!(
+                    "compare_smoke removed slot={last} bytes_before={before} bytes_after={}",
+                    self.compare.total_bytes()
+                );
+                self.compare_smoke = Some(5);
+            }
+            Some(5) => {
+                self.leave_compare()?;
+                let basic = self
+                    .current
+                    .as_ref()
+                    .map(|a| (a.document().id(), a.document().revision()));
+                let tag = self.renderer.as_ref().and_then(Renderer::scene_tag);
+                let preserved = basic == self.expected_tag && tag == self.expected_tag;
+                eprintln!(
+                    "compare_smoke done basic_preserved={preserved} models={} dirty={}",
+                    self.compare.count(),
+                    self.is_dirty()
+                );
+                if !preserved {
+                    return Err("Compare smoke: the Basic model or its scene changed".into());
+                }
+                self.compare_smoke = Some(9);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     fn start_import(&mut self, path: PathBuf) {
         // A new model supersedes any edit still being prepared (decision 5).
         self.edits.cancel();
@@ -462,7 +841,16 @@ impl App {
     }
     fn title(&self) {
         if let Some(window) = self.window.as_ref() {
-            let title = if let Some(asset) = self.current.as_ref() {
+            let title = if self.parked.is_some() {
+                format!(
+                    "{}{APP_TITLE} — Multi Compare: {} | Enter: Basic",
+                    if self.is_dirty() { "* " } else { "" },
+                    self.current.as_ref().map_or("нет моделей".into(), |a| a
+                        .document()
+                        .name()
+                        .to_owned())
+                )
+            } else if let Some(asset) = self.current.as_ref() {
                 format!(
                     "{}{APP_TITLE} — {} | {} vertices · {} triangles | Ctrl+O: open · F: fit · H: help",
                     if self.is_dirty() { "* " } else { "" },
@@ -659,7 +1047,8 @@ impl App {
         let Some(asset) = self.current.as_ref() else {
             return false;
         };
-        if self.importing || self.editing || self.saving {
+        // ADR-0068: Compare models are never edited.
+        if self.importing || self.editing || self.saving || self.parked.is_some() {
             return false;
         }
         if matches!(kind, EditKind::Animation(..)) {
@@ -1359,7 +1748,11 @@ impl App {
         }
     }
     fn is_dirty(&self) -> bool {
-        match (self.current.as_ref(), self.confirmed.as_ref()) {
+        let (asset, confirmed) = match self.parked.as_ref() {
+            Some(parked) => (self.basic_asset(), parked.confirmed.as_ref()),
+            None => (self.current.as_ref(), self.confirmed.as_ref()),
+        };
+        match (asset, confirmed) {
             (Some(asset), Some(confirmed)) => confirmed.is_dirty(asset),
             _ => false,
         }
@@ -1433,7 +1826,7 @@ impl App {
         let Some(asset) = self.current.as_ref() else {
             return;
         };
-        if self.saving || self.editing || self.importing {
+        if self.saving || self.editing || self.importing || self.parked.is_some() {
             return;
         }
         let Some(window) = self.window.as_ref() else {
@@ -1474,7 +1867,7 @@ impl App {
     /// «Сохранить» (ADR-0035): replaces the working file after verification.
     /// The first overwrite of each working file is confirmed in a native dialog.
     fn start_overwrite(&mut self) {
-        if self.saving || self.editing || self.importing {
+        if self.saving || self.editing || self.importing || self.parked.is_some() {
             return;
         }
         let (Some(asset), Some(path)) = (self.current.as_ref(), self.working_path.clone()) else {
@@ -1666,6 +2059,13 @@ impl App {
     }
     /// Close/replace guard (decision 2): ask only when the model is dirty.
     fn guarded(&mut self, after: AfterSave, event_loop: &ActiveEventLoop) {
+        // ADR-0068: the unsaved guard and its save act on the Basic model.
+        if self.parked.is_some()
+            && let Err(error) = self.leave_compare()
+        {
+            self.ui.set_status(format!("Compare: {error}"), true);
+            return;
+        }
         if self.saving {
             self.ui
                 .set_status("Дождитесь окончания сохранения копии", false);
@@ -1721,9 +2121,8 @@ impl App {
     }
     fn choose_model(&mut self) {
         if let Some(window) = self.window.as_ref() {
-            match native::choose_model(window) {
-                Ok(Some(path)) => self.start_import(path),
-                Ok(None) => (),
+            match native::choose_models(window) {
+                Ok(paths) => self.route_paths(paths),
                 Err(error) => native::show_error(&error.to_string()),
             }
         }
@@ -1856,8 +2255,32 @@ impl App {
     }
     fn run_command(&mut self, action: input::Action) {
         use input::Action as A;
+        // ADR-0068: Compare has no edits, saving, selection or animation
+        // controls (clip buttons on the slots come later).
+        if self.parked.is_some()
+            && !matches!(
+                action,
+                A::Open
+                    | A::Fit
+                    | A::ToggleFloor
+                    | A::ToggleWireframe
+                    | A::ToggleAxes
+                    | A::ToggleBounds
+                    | A::ToggleLampIcon
+                    | A::ToggleFullscreen
+                    | A::ToggleFrameless
+                    | A::Help
+                    | A::Cancel
+                    | A::Orbit
+                    | A::Pan
+                    | A::ToggleCompare
+            )
+        {
+            return;
+        }
         match action {
-            A::Open => self.pending_guard = Some(AfterSave::Choose),
+            A::ToggleCompare => self.compare_toggle = true,
+            A::Open => self.open_requested(),
             A::Save => self.pending_overwrite = true,
             A::SaveCopy => self.pending_save = true,
             A::Undo => self.request_history(EditKind::Undo),
@@ -1916,6 +2339,10 @@ impl App {
                     self.ui.window_mode = viewer_ui::WindowMode::Normal;
                 }
                 self.ui.dismiss_help();
+                if self.compare.is_loading() {
+                    self.compare.cancel();
+                    self.ui.set_status("Compare: загрузка отменена", false);
+                }
                 if self.importing {
                     self.cancel_import();
                 }
@@ -1934,6 +2361,10 @@ impl App {
     /// pixels on screen) can still be clicked.
     fn pick_hit(&mut self, x: f64, y: f64) -> Option<(ad_document::NodeId, glam::Vec3)> {
         const RINGS: [f64; 3] = [0., 3., 6.];
+        // ADR-0068: nothing is selected in Compare.
+        if self.parked.is_some() {
+            return None;
+        }
         self.current.as_ref()?;
         self.ui.viewport_uv(x, y)?;
         self.ensure_pick_cache();
@@ -3051,6 +3482,7 @@ impl App {
                 guides: Some(std::sync::Arc::new(guides)),
             })
         });
+        self.ui.compare = self.parked.is_some().then(|| self.compare.view());
         let (mut frame, mut actions) =
             self.ui
                 .frame(&window, self.current.as_ref(), self.importing);
@@ -3364,7 +3796,21 @@ impl App {
         }
         // Open native dialogs only after the acquired image has been submitted.
         if actions.open {
-            self.pending_guard = Some(AfterSave::Choose);
+            self.open_requested();
+        }
+        // ADR-0068 mode switch, slot clicks and the slot menu.
+        if actions.compare_toggle
+            || actions
+                .compare_mode
+                .is_some_and(|compare| compare != self.parked.is_some())
+        {
+            self.compare_toggle = true;
+        }
+        if actions.compare_show.is_some() {
+            self.compare_show = actions.compare_show;
+        }
+        if actions.compare_remove.is_some() {
+            self.compare_remove = actions.compare_remove;
         }
         if actions.save {
             self.pending_overwrite = true;
@@ -3412,6 +3858,9 @@ impl App {
         Ok(())
     }
     fn request_history(&mut self, kind: EditKind) {
+        if self.parked.is_some() {
+            return;
+        }
         let allowed = self.current.as_ref().is_some_and(|asset| match kind {
             EditKind::Undo => asset.session.can_undo(),
             _ => asset.session.can_redo(),
@@ -3578,6 +4027,8 @@ impl App {
                 return Ok(());
             }
         }
+        self.process_compare()?;
+        self.advance_compare_smoke()?;
         self.advance_edit_smoke()?;
         if self.smoke_queue
             && self.queue.is_none()
@@ -3656,6 +4107,8 @@ impl App {
                 // background; the smoke waits for it.
                 || self.skybox_job.is_some()
                 || self.pending_skybox.is_some()
+                // ADR-0068: the Compare smoke finishes back in Basic.
+                || (!self.smoke_compare.is_empty() && self.compare_smoke != Some(9))
                 // ADR-0066: a playing clip is checked once on the GPU.
                 || gpu_skin_wait)
         {
@@ -3754,7 +4207,8 @@ impl ApplicationHandler for App {
                 Ok(())
             }
             WindowEvent::DroppedFile(path) => {
-                self.pending_guard = Some(AfterSave::Open(path));
+                // ADR-0068: files dropped together are routed together in tick.
+                self.pending_drops.push(path);
                 Ok(())
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -4117,6 +4571,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_overwrite = false;
     let mut smoke_queue = false;
     let mut smoke_place = false;
+    let mut smoke_compare = Vec::new();
     let mut smoke_object = false;
     let mut smoke_input = false;
     let mut bindings_arg: Option<PathBuf> = None;
@@ -4232,6 +4687,9 @@ fn run() -> GpuResult<()> {
                 smoke_edit = true;
                 smoke_object = true;
             }
+            "--smoke-compare-add" => smoke_compare.push(PathBuf::from(
+                args.next().ok_or("--smoke-compare-add needs a GLB path")?,
+            )),
             "--smoke-guard" => smoke_guard = 1,
             "--smoke-overwrite" => smoke_overwrite = true,
             "--smoke-queue" => smoke_queue = true,
@@ -4519,6 +4977,15 @@ fn run() -> GpuResult<()> {
         smoke_import,
         smoke_bad,
         expected_tag: None,
+        compare: compare::Compare::new(),
+        parked: None,
+        compare_toggle: false,
+        compare_show: None,
+        compare_remove: None,
+        pending_drops: Vec::new(),
+        pending_add_dialog: false,
+        smoke_compare,
+        compare_smoke: None,
         failed_replacement_preserved: false,
         smoke_gpu_fault,
         smoke_good,

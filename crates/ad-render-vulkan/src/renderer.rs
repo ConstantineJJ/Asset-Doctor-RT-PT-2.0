@@ -294,6 +294,16 @@ impl Renderer {
             stage_ms: started.elapsed().as_millis(),
         })
     }
+    /// ADR-0068: no model shown (Compare with nothing loaded yet). Waits for
+    /// the GPU first, so the dropped scene is no longer in use.
+    pub fn clear_scene(&mut self) -> GpuResult<()> {
+        if self.scene.is_some() {
+            self.wait_idle()?;
+            self.scene = None;
+            eprintln!("gpu_scene_cleared");
+        }
+        Ok(())
+    }
     /// Smoke/test seam: the next `stage_scene` fails at the given step after
     /// the candidate was really uploaded. One-shot; never set by product UI.
     pub fn inject_scene_fault(&mut self, fault: Option<SceneFault>) {
