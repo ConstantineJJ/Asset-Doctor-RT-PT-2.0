@@ -51,7 +51,8 @@ pub(crate) const OUTLINE_COLORS: [[u8; 3]; 18] = [
     [255, 255, 255], // white
 ];
 /// View menus of the top bar, left to right (ADR-0045 amendment).
-const VIEW_MENUS: [(TopMenu, &str, &str); 9] = [
+/// Owner 2026-11-29: «Освещение» lives inside «Окружение».
+const VIEW_MENUS: [(TopMenu, &str, &str); 8] = [
     (TopMenu::View, "Вид", "Вид"),
     (
         TopMenu::Shading,
@@ -59,13 +60,27 @@ const VIEW_MENUS: [(TopMenu, &str, &str); 9] = [
         "Шейдинг",
     ),
     (TopMenu::Grid, "Сетка и помощники", "Сетка"),
-    (TopMenu::Light, "Освещение", "Освещение"),
     (TopMenu::Lamp, "Лампа", "Лампа"),
     (TopMenu::Exposure, "Экспозиция и сила света", "Экспозиция"),
     (TopMenu::Scene, "Сцена", "Сцена"),
-    (TopMenu::Sky, "Окружение", "Окружение"),
+    (TopMenu::Sky, "Окружение и освещение", "Окружение"),
     (TopMenu::Model, "Модель", "Модель"),
 ];
+
+/// ADR-0068 §7: the owner's icon of a top-bar menu.
+fn menu_icon(menu: TopMenu) -> Option<Icon> {
+    Some(match menu {
+        TopMenu::Settings => Icon::Settings,
+        TopMenu::View => Icon::View,
+        TopMenu::Shading => Icon::Shading,
+        TopMenu::Grid => Icon::Retopology,
+        TopMenu::Lamp => Icon::Lighting,
+        TopMenu::Exposure => Icon::Exposure,
+        TopMenu::Scene => Icon::GridFloor,
+        TopMenu::Sky => Icon::Environment,
+        TopMenu::Model => Icon::Model,
+    })
+}
 
 impl ViewerUi {
     pub(super) fn top_bar(
@@ -102,7 +117,12 @@ impl ViewerUi {
                         ui.strong("ASSET DOCTOR");
                         ui.separator();
                     }
-                    let _ = self.menu_button(ui, TopMenu::Settings, "Настройки");
+                    if self.icons.texture(Icon::Settings).is_some() {
+                        self.menu_button(ui, TopMenu::Settings, "")
+                            .on_hover_text("Настройки");
+                    } else {
+                        let _ = self.menu_button(ui, TopMenu::Settings, "Настройки");
+                    }
                     ui.separator();
                     let idle = !loading && self.edit.busy.is_none();
                     // ADR-0068: nothing is saved in Compare.
@@ -199,8 +219,8 @@ impl ViewerUi {
             if menu == TopMenu::Sky {
                 self.skybox_button(ui);
             }
-            // ADR-0068 §7: «Сетка» is the retopology icon (name on hover).
-            if menu == TopMenu::Grid && self.icons.texture(Icon::Retopology).is_some() {
+            // ADR-0068 §7: menus with an icon show only it (name on hover).
+            if menu_icon(menu).is_some_and(|icon| self.icons.texture(icon).is_some()) {
                 self.menu_button(ui, menu, "").on_hover_text(label);
                 continue;
             }
@@ -215,8 +235,12 @@ impl ViewerUi {
     /// «SkyBox» opens or closes the SkyBox window (and lists its folder the
     /// first time).
     fn skybox_button(&mut self, ui: &mut egui::Ui) {
+        let button = match self.icons.image(Icon::Skybox, ICON) {
+            Some(image) => egui::Button::image(image).selected(self.show_skybox),
+            None => egui::Button::selectable(self.show_skybox, "SkyBox"),
+        };
         let response = ui
-            .add(egui::Button::selectable(self.show_skybox, "SkyBox").min_size(egui::vec2(0., 28.)))
+            .add(button.min_size(egui::vec2(0., 28.)))
             .on_hover_text("Выбор панорамы-фона с превью (PNG/JPEG/HDR), поворот и качество.");
         #[cfg(test)]
         {
@@ -246,7 +270,8 @@ impl ViewerUi {
     /// A top-bar button with a filled triangle that opens its menu.
     fn menu_button(&mut self, ui: &mut egui::Ui, menu: TopMenu, label: &str) -> egui::Response {
         let open = self.menu == Some(menu);
-        let button = match (label.is_empty(), self.icons.image(Icon::Retopology, ICON)) {
+        let image = menu_icon(menu).and_then(|icon| self.icons.image(icon, ICON));
+        let button = match (label.is_empty(), image) {
             (true, Some(image)) => egui::Button::image_and_text(image, "    ").selected(open),
             _ => egui::Button::selectable(open, format!("{label}      ")),
         };
@@ -285,43 +310,61 @@ impl ViewerUi {
         if response.hovered() {
             painter.rect_filled(rect, 5., ui.visuals().widgets.hovered.weak_bg_fill);
         }
-        let c = rect.center();
-        let n = 28;
-        let points: Vec<egui::Pos2> = (0..n)
-            .map(|i| {
-                let a = i as f32 / n as f32 * std::f32::consts::TAU;
-                let r = 9. + 1.8 * (3. * a).sin() + 1.1 * (5. * a + 1.).cos();
-                c + egui::vec2(a.cos(), a.sin()) * r
-            })
-            .collect();
-        let fixed = self
-            .outline_color
-            .map(|i| OUTLINE_COLORS[i % OUTLINE_COLORS.len()]);
-        if self.outline_on {
-            let fill = fixed.map_or(
-                Color32::from_rgba_unmultiplied(255, 255, 255, 40),
-                |[r, g, b]| Color32::from_rgba_unmultiplied(r, g, b, 70),
-            );
-            painter.add(egui::Shape::convex_polygon(
-                points.clone(),
-                fill,
-                egui::Stroke::NONE,
-            ));
-        }
-        // Dashed outline: every other segment; the dynamic mode cycles colours.
-        for i in (0..n).step_by(2) {
-            let color = match (self.outline_on, fixed) {
-                (false, _) => ui.visuals().weak_text_color(),
+        // ADR-0068 §7: the owner's outline icon, tinted with the fixed outline
+        // colour, grey when off; the painted amoeba is the fallback.
+        if let Some(image) = self.icons.image(Icon::Outline, 26.) {
+            let tint = match (
+                self.outline_on,
+                self.outline_color
+                    .map(|i| OUTLINE_COLORS[i % OUTLINE_COLORS.len()]),
+            ) {
+                (false, _) => Color32::from_rgba_unmultiplied(150, 150, 150, 150),
                 (true, Some([r, g, b])) => Color32::from_rgb(r, g, b),
-                (true, None) => {
-                    let [r, g, b] = MARK_COLORS[(i / 2) % MARK_COLORS.len()];
-                    Color32::from_rgb(r, g, b)
-                }
+                (true, None) => Color32::WHITE,
             };
-            painter.line_segment(
-                [points[i], points[(i + 1) % n]],
-                egui::Stroke::new(1.8, color),
+            image.tint(tint).paint_at(
+                ui,
+                egui::Rect::from_center_size(rect.center(), egui::vec2(26., 26.)),
             );
+        } else {
+            let c = rect.center();
+            let n = 28;
+            let points: Vec<egui::Pos2> = (0..n)
+                .map(|i| {
+                    let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                    let r = 9. + 1.8 * (3. * a).sin() + 1.1 * (5. * a + 1.).cos();
+                    c + egui::vec2(a.cos(), a.sin()) * r
+                })
+                .collect();
+            let fixed = self
+                .outline_color
+                .map(|i| OUTLINE_COLORS[i % OUTLINE_COLORS.len()]);
+            if self.outline_on {
+                let fill = fixed.map_or(
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 40),
+                    |[r, g, b]| Color32::from_rgba_unmultiplied(r, g, b, 70),
+                );
+                painter.add(egui::Shape::convex_polygon(
+                    points.clone(),
+                    fill,
+                    egui::Stroke::NONE,
+                ));
+            }
+            // Dashed outline: every other segment; the dynamic mode cycles colours.
+            for i in (0..n).step_by(2) {
+                let color = match (self.outline_on, fixed) {
+                    (false, _) => ui.visuals().weak_text_color(),
+                    (true, Some([r, g, b])) => Color32::from_rgb(r, g, b),
+                    (true, None) => {
+                        let [r, g, b] = MARK_COLORS[(i / 2) % MARK_COLORS.len()];
+                        Color32::from_rgb(r, g, b)
+                    }
+                };
+                painter.line_segment(
+                    [points[i], points[(i + 1) % n]],
+                    egui::Stroke::new(1.8, color),
+                );
+            }
         }
         let response = response.on_hover_text(if self.outline_on {
             "Контур объектов включён (Tab): пунктир — под курсором, сплошной — выбранный. Цвет — в «Настройках»."
@@ -345,7 +388,7 @@ impl ViewerUi {
         if response.hovered() {
             painter.rect_filled(rect, 5., ui.visuals().widgets.hovered.weak_bg_fill);
         }
-        if let Some(image) = self.icons.image(Icon::Lamp, 26.) {
+        if let Some(image) = self.icons.image(Icon::Sun, 26.) {
             // ADR-0068 §7: the owner's lamp; dimmed and grey when off.
             let tint = if on {
                 Color32::WHITE
@@ -432,11 +475,14 @@ impl ViewerUi {
                             TopMenu::View => self.view_menu(ui),
                             TopMenu::Shading => self.shading_menu(ui),
                             TopMenu::Grid => self.grid_menu(ui),
-                            TopMenu::Light => self.light_menu(ui),
                             TopMenu::Lamp => self.lamp_menu(ui, actions),
                             TopMenu::Exposure => self.exposure_menu(ui),
                             TopMenu::Scene => self.scene_menu(ui),
-                            TopMenu::Sky => self.sky_menu(ui),
+                            TopMenu::Sky => {
+                                self.sky_menu(ui);
+                                ui.separator();
+                                self.light_menu(ui);
+                            }
                             TopMenu::Model => self.model_menu(ui, asset, actions),
                         }
                     });
@@ -1173,6 +1219,7 @@ impl ViewerUi {
             HealthPage::Analysis => crate::diagnostic_ui::analysis(
                 ui,
                 asset,
+                &self.icons,
                 &mut self.carousel,
                 can_preview,
                 &mut buttons,
@@ -1520,33 +1567,48 @@ impl ViewerUi {
         } else {
             ui.visuals().weak_text_color()
         };
-        let painter = ui.painter();
-        let c = rect.center() + egui::vec2(0., 1.);
-        let stroke = egui::Stroke::new(1.3, color);
-        for dy in [-3.5f32, 0., 3.5] {
+        // ADR-0068 §7: the owner's bug icon; orange with fresh warnings.
+        if let Some(image) = self.icons.image(Icon::Log, 20.) {
+            let tint = if fresh {
+                Color32::from_rgb(255, 200, 120)
+            } else if response.hovered() || self.show_log {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(200, 200, 200, 210)
+            };
+            image.tint(tint).paint_at(
+                ui,
+                egui::Rect::from_center_size(rect.center(), egui::vec2(20., 20.)),
+            );
+        } else {
+            let painter = ui.painter();
+            let c = rect.center() + egui::vec2(0., 1.);
+            let stroke = egui::Stroke::new(1.3, color);
+            for dy in [-3.5f32, 0., 3.5] {
+                painter.line_segment(
+                    [c + egui::vec2(-3., dy), c + egui::vec2(-8., dy - 2.)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [c + egui::vec2(3., dy), c + egui::vec2(8., dy - 2.)],
+                    stroke,
+                );
+            }
+            painter.add(egui::Shape::ellipse_filled(
+                c + egui::vec2(0., 1.),
+                egui::vec2(4.5, 6.),
+                color,
+            ));
+            painter.circle_filled(c + egui::vec2(0., -6.), 2.8, color);
             painter.line_segment(
-                [c + egui::vec2(-3., dy), c + egui::vec2(-8., dy - 2.)],
+                [c + egui::vec2(-1.5, -8.), c + egui::vec2(-4., -10.5)],
                 stroke,
             );
             painter.line_segment(
-                [c + egui::vec2(3., dy), c + egui::vec2(8., dy - 2.)],
+                [c + egui::vec2(1.5, -8.), c + egui::vec2(4., -10.5)],
                 stroke,
             );
         }
-        painter.add(egui::Shape::ellipse_filled(
-            c + egui::vec2(0., 1.),
-            egui::vec2(4.5, 6.),
-            color,
-        ));
-        painter.circle_filled(c + egui::vec2(0., -6.), 2.8, color);
-        painter.line_segment(
-            [c + egui::vec2(-1.5, -8.), c + egui::vec2(-4., -10.5)],
-            stroke,
-        );
-        painter.line_segment(
-            [c + egui::vec2(1.5, -8.), c + egui::vec2(4., -10.5)],
-            stroke,
-        );
         let response = response.on_hover_text(if fresh {
             "Журнал работы программы: есть новые предупреждения"
         } else {
@@ -1726,7 +1788,11 @@ impl ViewerUi {
                             ui.add_space((depth.min(12) * 12) as f32);
                             let hidden = self.tree.hidden.contains(&id.0);
                             let (eye, response) = ui.allocate_exact_size(egui::vec2(20., 20.), egui::Sense::click());
-                            paint_eye(ui.painter(), eye.center(), !hidden, if response.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() });
+                            // ADR-0068 §7: a hidden node shows the owner's crossed eye.
+                            match self.icons.image(crate::icons::Icon::Hide, 18.).filter(|_| hidden) {
+                                Some(image) => image.paint_at(ui, egui::Rect::from_center_size(eye.center(), egui::vec2(18., 18.))),
+                                None => paint_eye(ui.painter(), eye.center(), !hidden, if response.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() }),
+                            }
                             if response.on_hover_text(if hidden { "Показать" } else { "Скрыть" }).clicked() {
                                 if hidden {
                                     self.tree.hidden.remove(&id.0);
@@ -1803,6 +1869,10 @@ impl ViewerUi {
                 ui.horizontal(|ui| {
                     #[cfg(test)]
                     self.view_rects.clear();
+                    // ADR-0068 §7: the fixed views under the owner's icon.
+                    if let Some(image) = self.icons.image(Icon::Views, 24.) {
+                        ui.add(image).on_hover_text("Фиксированные виды");
+                    }
                     for view in crate::camera::View::ALL {
                         let response = ui
                             .add(

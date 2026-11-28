@@ -58,7 +58,6 @@ pub enum TopMenu {
     View,
     Shading,
     Grid,
-    Light,
     Lamp,
     Exposure,
     Scene,
@@ -1528,21 +1527,30 @@ impl ViewerUi {
                 if hot && self.lamp_hot.is_none() {
                     self.lamp_hot = Some(LampPart::Icon);
                 }
-                let radius = if hot { 8. } else { 6. };
-                let painter = ui.painter();
-                let dark = egui::Stroke::new(1.5, Color32::from_rgb(40, 36, 24));
-                painter.circle_filled(rect.center(), radius, color);
-                painter.circle_stroke(rect.center(), radius, dark);
-                for i in 0..8 {
-                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                    let v = egui::vec2(a.cos(), a.sin());
-                    painter.line_segment(
-                        [
-                            rect.center() + v * (radius + 2.),
-                            rect.center() + v * (radius + 5.),
-                        ],
-                        egui::Stroke::new(2., color),
+                // ADR-0068 §7: the same sun as the lamp switch.
+                if let Some(image) = self.icons.image(crate::icons::Icon::Sun, 28.) {
+                    let side = if hot { 28. } else { 24. };
+                    image.paint_at(
+                        ui,
+                        egui::Rect::from_center_size(rect.center(), egui::vec2(side, side)),
                     );
+                } else {
+                    let radius = if hot { 8. } else { 6. };
+                    let painter = ui.painter();
+                    let dark = egui::Stroke::new(1.5, Color32::from_rgb(40, 36, 24));
+                    painter.circle_filled(rect.center(), radius, color);
+                    painter.circle_stroke(rect.center(), radius, dark);
+                    for i in 0..8 {
+                        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                        let v = egui::vec2(a.cos(), a.sin());
+                        painter.line_segment(
+                            [
+                                rect.center() + v * (radius + 2.),
+                                rect.center() + v * (radius + 5.),
+                            ],
+                            egui::Stroke::new(2., color),
+                        );
+                    }
                 }
                 if response.dragged_by(egui::PointerButton::Primary) {
                     let d = response.drag_delta();
@@ -2074,7 +2082,7 @@ mod tests {
             normal_maps: false,
             ao_maps: false,
             emission: false,
-            menu: Some(TopMenu::Light),
+            menu: Some(TopMenu::Sky),
             ..Default::default()
         };
         let source = std::sync::Arc::<[u8]>::from(
@@ -2435,7 +2443,6 @@ mod tests {
                 TopMenu::View,
                 TopMenu::Shading,
                 TopMenu::Grid,
-                TopMenu::Light,
                 TopMenu::Lamp,
                 TopMenu::Exposure,
                 TopMenu::Scene,
@@ -2641,7 +2648,6 @@ FORMAT=32-bit_rle_rgbe
                 TopMenu::Settings,
                 TopMenu::View,
                 TopMenu::Grid,
-                TopMenu::Light,
                 TopMenu::Lamp,
                 TopMenu::Exposure,
                 TopMenu::Scene,

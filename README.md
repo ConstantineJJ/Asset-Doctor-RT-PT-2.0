@@ -37,9 +37,10 @@ hotfixes.
 - **Layout (ADR-0045).**
   - Top bar: «Настройки» (help, keys and mouse, outline colour, window
     mode, updates, Exit) and the file buttons on the left. On the right, the drop-down menus «Вид»,
-    «Сетка и помощники», «Освещение», «Лампа», «Экспозиция и сила света»,
-    «Сцена», «Окружение», the «SkyBox» button and «Модель», then the outline
-    («амёба») and lamp switches.
+    «Шейдинг», «Сетка и помощники», «Лампа», «Экспозиция и сила света»,
+    «Сцена», «Окружение» (with lighting and shadows), the «SkyBox» button and
+    «Модель», then the outline and lamp switches. Menus and buttons show the
+    owner's icons; the name appears on hover.
   - Right block, with tabs:
     - «Здоровье»: finding cards, repair list, queue, history;
     - «Инфо»;
