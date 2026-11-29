@@ -372,6 +372,19 @@ impl Renderer {
         }
         Ok(())
     }
+    /// ADR-0068: the scene of a document — the main one or a Compare scene.
+    pub(crate) fn scene_of(&self, document: DocumentId) -> Option<&GpuScene> {
+        self.scene
+            .iter()
+            .chain(self.extras.iter().map(|(_, scene, _)| scene))
+            .find(|scene| scene.document_id == document)
+    }
+    pub(crate) fn scene_of_mut(&mut self, document: DocumentId) -> Option<&mut GpuScene> {
+        self.scene
+            .iter_mut()
+            .chain(self.extras.iter_mut().map(|(_, scene, _)| scene))
+            .find(|scene| scene.document_id == document)
+    }
     /// ADR-0068: uploads one more scene (a Compare model), drawn at the
     /// origin until placed. The same document is never uploaded twice.
     pub fn add_extra_scene(&mut self, snapshot: &GeometrySnapshot) -> GpuResult<()> {
@@ -873,9 +886,18 @@ impl Renderer {
             )?;
             // ADR-0066: a waiting GPU pose is skinned before any pass reads
             // the vertices (the previous frame retired above).
-            if let Some(skin) = self.scene.as_mut().and_then(|scene| scene.skin.as_mut())
-                && skin.record(self.command)?
+            // ADR-0068: and every Compare scene with a waiting pose.
+            let mut skinned = false;
+            for scene in self
+                .scene
+                .iter_mut()
+                .chain(self.extras.iter_mut().map(|(_, scene, _)| scene))
             {
+                if let Some(skin) = scene.skin.as_mut() {
+                    skinned |= skin.record(self.command)?;
+                }
+            }
+            if skinned {
                 self.skin_frames += 1;
             }
             // ADR-0044: the lamp's depth map before the main pass.

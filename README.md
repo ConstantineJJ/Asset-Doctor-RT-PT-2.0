@@ -78,6 +78,9 @@ hotfixes.
     choose a model in its slot, then the gizmo's ring turns it about its own
     axis, the floor square moves it, the up arrow (or the centre) sizes it.
     View only; «В линию» puts them back in a line.
+  - Animations: a model with clips has ◀ ▶/❚❚ ▶ on its slot (previous clip,
+    play or pause, next clip); every model plays on its own, «▶ Все» starts
+    them all. Clips play on the GPU (CPU for morph targets).
 - **Mouse (ADR-0043, defaults).**
   - Left button selects and drags objects; right button opens the context
     menu.

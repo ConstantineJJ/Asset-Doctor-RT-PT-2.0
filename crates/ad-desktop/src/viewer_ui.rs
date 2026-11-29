@@ -106,6 +106,10 @@ pub struct Actions {
     pub compare_submode: Option<crate::compare::SubMode>,
     pub compare_sync: Option<bool>,
     pub compare_free_reset: bool,
+    /// ADR-0068 step 5: a slot's clip (-1 previous, 0 play/pause, +1 next)
+    /// and play / pause every model.
+    pub compare_clip: Option<(usize, i8)>,
+    pub compare_play_all: Option<bool>,
     pub fit: bool,
     pub cancel: bool,
     /// Start a read-only repair preview for this source primitive.
@@ -325,6 +329,8 @@ pub struct ViewerUi {
     submode_rects: Vec<(crate::compare::SubMode, egui::Rect)>,
     #[cfg(test)]
     sync_rect: egui::Rect,
+    #[cfg(test)]
+    clip_rects: Vec<(usize, i8, egui::Rect)>,
     pub context: egui::Context,
     input: Option<egui_winit::State>,
     pub show_tree: bool,
@@ -589,6 +595,8 @@ impl Default for ViewerUi {
             submode_rects: Vec::new(),
             #[cfg(test)]
             sync_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            clip_rects: Vec::new(),
             context,
             input: None,
             show_tree: false,
@@ -2351,10 +2359,14 @@ mod tests {
         view.slots[0] = Some(crate::compare::SlotView {
             name: "Basic.glb".into(),
             basic: true,
+            ..Default::default()
         });
         view.slots[3] = Some(crate::compare::SlotView {
             name: "Other.glb".into(),
             basic: false,
+            clips: 2,
+            clip: Some("Walk".into()),
+            playing: false,
         });
         ui.compare = Some(view);
         ui.tab_rects.clear();
@@ -2373,6 +2385,23 @@ mod tests {
         let slot = ui.slot_rects[3];
         let actions = click(&mut ui, None, slot, size);
         assert_eq!(actions.compare_show, Some(3));
+        // ADR-0068 step 5: the clip buttons of a model with clips, on top of
+        // its slot (they do not choose the slot).
+        let buttons: Vec<_> = ui
+            .clip_rects
+            .iter()
+            .filter(|(s, _, _)| *s == 3)
+            .map(|(_, step, rect)| (*step, *rect))
+            .collect();
+        assert_eq!(buttons.iter().map(|b| b.0).collect::<Vec<_>>(), [-1, 0, 1]);
+        assert!(buttons.iter().all(|b| slot.contains_rect(b.1)));
+        let actions = click(&mut ui, None, buttons[1].1, size);
+        assert_eq!(actions.compare_clip, Some((3, 0)));
+        assert_eq!(actions.compare_show, None);
+        assert!(
+            ui.clip_rects.iter().all(|(s, _, _)| *s == 3),
+            "no buttons without clips"
+        );
         // An empty slot does nothing.
         let empty = ui.slot_rects[5];
         let actions = click(&mut ui, None, empty, size);

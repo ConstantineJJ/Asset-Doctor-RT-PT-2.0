@@ -260,8 +260,11 @@ impl Renderer {
     /// Publish a CPU pose for the current read-only scene: positions,
     /// normals and tangents are overwritten in place after an idle wait.
     /// Indices, draws and materials are shared with the base snapshot.
+    /// ADR-0068: any scene of the snapshot's document (Compare scenes too).
     pub fn set_scene_pose(&mut self, snapshot: &GeometrySnapshot) -> GpuResult<()> {
-        let scene = self.scene.as_ref().ok_or("No scene for animation")?;
+        let scene = self
+            .scene_of(snapshot.document_id)
+            .ok_or("No scene for animation")?;
         let positions = as_bytes(&snapshot.positions);
         let normals = as_bytes(&snapshot.normals);
         let tangents = as_bytes(&snapshot.tangents);
@@ -274,7 +277,9 @@ impl Renderer {
             return Err("Animation pose does not match the current scene".into());
         }
         self.wait_idle()?;
-        let scene = self.scene.as_mut().expect("Scene checked before upload");
+        let scene = self
+            .scene_of_mut(snapshot.document_id)
+            .expect("Scene checked before upload");
         // SAFETY: wait_idle retired every submission that reads these buffers.
         unsafe {
             scene.vertices.overwrite(positions)?;
@@ -297,8 +302,10 @@ impl Renderer {
         if !self.gpu.compute {
             return Err("This GPU queue has no compute support".into());
         }
-        let scene = self.scene.as_ref().ok_or("No scene for skinning")?;
-        if scene.document_id != layout.document_id || scene.revision != layout.revision {
+        let scene = self
+            .scene_of(layout.document_id)
+            .ok_or("No scene for skinning")?;
+        if scene.revision != layout.revision {
             return Err("Skinning layout belongs to another scene".into());
         }
         if scene.skin.is_some() {
@@ -310,7 +317,9 @@ impl Renderer {
             layout.vertices.len(),
             layout.matrices
         );
-        self.scene.as_mut().expect("scene checked").skin = Some(skin);
+        self.scene_of_mut(layout.document_id)
+            .expect("scene checked")
+            .skin = Some(skin);
         Ok(())
     }
 
@@ -321,8 +330,8 @@ impl Renderer {
         revision: u64,
         matrices: &[[[f32; 4]; 4]],
     ) -> GpuResult<()> {
-        let scene = self.scene.as_mut().ok_or("No scene for skinning")?;
-        if scene.document_id != document || scene.revision != revision {
+        let scene = self.scene_of_mut(document).ok_or("No scene for skinning")?;
+        if scene.revision != revision {
             return Err("Skinning pose belongs to another scene".into());
         }
         let skin = scene
@@ -345,11 +354,23 @@ impl Renderer {
             .is_some_and(|skin| skin.pending.is_some())
     }
 
+    /// A GPU pose of this document is set but not yet skinned.
+    pub fn skin_pending_of(&self, document: DocumentId) -> bool {
+        self.scene_of(document)
+            .and_then(|scene| scene.skin.as_ref())
+            .is_some_and(|skin| skin.pending.is_some())
+    }
+
     /// Smoke check: the scene's current positions, read back after an idle
     /// wait (what the last frame drew).
     pub fn scene_positions(&mut self) -> GpuResult<Vec<[f32; 3]>> {
+        let document = self.scene.as_ref().ok_or("No scene")?.document_id;
+        self.scene_positions_of(document)
+    }
+    /// ADR-0068 smoke: the same for any scene (Compare scenes too).
+    pub fn scene_positions_of(&mut self, document: DocumentId) -> GpuResult<Vec<[f32; 3]>> {
         self.wait_idle()?;
-        let scene = self.scene.as_ref().ok_or("No scene")?;
+        let scene = self.scene_of(document).ok_or("No scene")?;
         // SAFETY: wait_idle retired every access to the buffer.
         let bytes = unsafe { scene.vertices.read()? };
         Ok(bytes

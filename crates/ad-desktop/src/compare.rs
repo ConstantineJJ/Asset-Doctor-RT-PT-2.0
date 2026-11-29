@@ -541,10 +541,14 @@ pub struct View {
     pub arrangement: Arrangement,
     pub same_height: bool,
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SlotView {
     pub name: String,
     pub basic: bool,
+    /// ADR-0068 step 5: the model's clips, the chosen one and whether it plays.
+    pub clips: usize,
+    pub clip: Option<String>,
+    pub playing: bool,
 }
 
 impl Compare {
@@ -557,6 +561,7 @@ impl Compare {
                     e.as_ref().map(|e| SlotView {
                         name: e.name.clone(),
                         basic: matches!(e.holder, Holder::Basic),
+                        ..SlotView::default()
                     })
                 })
                 .collect(),

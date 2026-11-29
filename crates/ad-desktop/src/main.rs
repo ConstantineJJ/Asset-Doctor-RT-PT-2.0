@@ -284,9 +284,28 @@ struct App {
     compare_free_reset: bool,
     /// ADR-0068: picking data of the Compare models (a click chooses one).
     compare_picks: std::collections::HashMap<u64, picking::PickData>,
+    /// ADR-0068 step 5: each slot's clip, requests from the slots and the
+    /// block, and whether the Basic scene was posed in Compare (its rest
+    /// pose comes back on leaving).
+    compare_clips: Vec<CompareClip>,
+    compare_clip: Option<(usize, i8)>,
+    compare_play_all: Option<bool>,
+    basic_posed: bool,
+    /// Smoke: the last pose shown per slot (clip, time).
+    compare_shown_pose: Vec<Option<(usize, f32)>>,
     /// Smoke: files added to Compare after the Basic import, and its stage.
     smoke_compare: Vec<PathBuf>,
     compare_smoke: Option<u8>,
+}
+
+/// ADR-0068 step 5: a Compare model's clip: controls, the moment playback
+/// started (and from which time) and its GPU skinning layout (outer None:
+/// not built yet; inner None: CPU pose, e.g. morph targets).
+#[derive(Default)]
+struct CompareClip {
+    controls: rig_playback::Controls,
+    anchor: Option<(Instant, f32)>,
+    layout: Option<Option<std::sync::Arc<ad_document::SkinLayout>>>,
 }
 
 /// ADR-0068: the Basic state put aside while Compare is open. The Basic
@@ -299,6 +318,8 @@ struct Parked {
     overwrite_confirmed: Option<PathBuf>,
     tree: ui_model::SceneTree,
     camera: Camera,
+    /// The Basic clip controls (a playing clip plays on after Compare).
+    playback: rig_playback::Controls,
 }
 
 impl App {
@@ -548,6 +569,7 @@ impl App {
             );
             return false;
         }
+        let basic_playback = self.playback.controls;
         self.playback.reset();
         self.ui.playback = self.playback.controls;
         self.fit_worker.cancel();
@@ -571,6 +593,7 @@ impl App {
             overwrite_confirmed: self.overwrite_confirmed.take(),
             tree: std::mem::take(&mut self.ui.tree),
             camera: self.camera.clone(),
+            playback: basic_playback,
         });
         self.compare.shown = None;
         if let Some(asset) = self.current.as_ref() {
@@ -734,6 +757,147 @@ impl App {
                 )
             })
             .collect()
+    }
+    /// The model of a slot, wherever it is kept.
+    fn slot_asset(&self, slot: usize) -> Option<&PreparedAsset> {
+        match &self.compare.slots.get(slot)?.as_ref()?.holder {
+            compare::Holder::Basic => self.basic_asset(),
+            compare::Holder::Loaded(Some(asset)) => Some(asset.as_ref()),
+            compare::Holder::Loaded(None) => self.current.as_ref(),
+        }
+    }
+    /// The interface view of Compare with each model's clips.
+    fn compare_view(&self) -> compare::View {
+        let mut view = self.compare.view();
+        for (slot, entry) in view.slots.iter_mut().enumerate() {
+            let (Some(entry), Some(asset)) = (entry.as_mut(), self.slot_asset(slot)) else {
+                continue;
+            };
+            let clips = asset.document().animation_clips();
+            let controls = self.compare_clips[slot].controls;
+            entry.clips = clips.len();
+            entry.playing = controls.playing;
+            entry.clip = controls
+                .clip
+                .and_then(|c| clips.get(c))
+                .map(|c| c.name.clone());
+        }
+        view
+    }
+    /// A slot's clip button: -1 previous, 0 play / pause, +1 next.
+    fn compare_clip_command(&mut self, slot: usize, step: i8) {
+        let Some(asset) = self.slot_asset(slot) else {
+            return;
+        };
+        let durations: Vec<f32> = asset
+            .document()
+            .animation_clips()
+            .iter()
+            .map(|clip| clip.duration)
+            .collect();
+        let state = &mut self.compare_clips[slot];
+        let next = if step == 0 {
+            state.controls.toggled(&durations)
+        } else {
+            state.controls.switched(durations.len(), isize::from(step))
+        };
+        let Some(next) = next else {
+            return;
+        };
+        state.controls = next;
+        state.anchor = next.playing.then(|| (Instant::now(), next.time));
+        eprintln!(
+            "compare_clip slot={slot} clip={:?} playing={}",
+            next.clip, next.playing
+        );
+    }
+    /// ADR-0068 step 5: every playing Compare model gets this moment's pose
+    /// — on the GPU (skinning matrices) or, without a GPU layout (morph
+    /// targets), as a CPU pose.
+    fn advance_compare_clips(&mut self) -> GpuResult<()> {
+        if self.parked.is_none() || self.suspended {
+            return Ok(());
+        }
+        let gpu = self.renderer.as_ref().is_some_and(Renderer::gpu_skinning);
+        let limits = ad_document::ImportLimits::default();
+        let cancel = ad_document::Cancellation::default();
+        let basic = self.basic_asset().map(|a| a.document().id());
+        for slot in 0..compare::SLOTS {
+            if !self.compare_clips[slot].controls.playing {
+                continue;
+            }
+            let Some(asset) = self.slot_asset(slot) else {
+                continue;
+            };
+            let document = asset.document();
+            let state = &self.compare_clips[slot];
+            let Some(clip) = state
+                .controls
+                .clip
+                .filter(|&c| c < document.animation_clips().len())
+            else {
+                continue;
+            };
+            let duration = document.animation_clips()[clip].duration;
+            let time = match state.anchor {
+                Some((start, from)) if duration > 0. => {
+                    (from + start.elapsed().as_secs_f32()) % duration
+                }
+                _ => state.controls.time,
+            };
+            let layout = match &state.layout {
+                Some(layout) => layout.clone(),
+                None if gpu => document
+                    .view()
+                    .skin_layout(limits, &cancel)
+                    .ok()
+                    .flatten()
+                    .map(std::sync::Arc::new),
+                None => None,
+            };
+            enum Pose {
+                Gpu(std::sync::Arc<ad_document::SkinLayout>, Vec<[[f32; 4]; 4]>),
+                Cpu(Box<ad_document::GeometrySnapshot>),
+            }
+            let pose = match &layout {
+                Some(layout) => document
+                    .view()
+                    .pose_matrices(layout, Some((clip, time, None)), &cancel)
+                    .map(|m| Pose::Gpu(layout.clone(), m)),
+                None => document
+                    .view()
+                    .animated_snapshot(clip, time, None, limits, &cancel)
+                    .map(|snapshot| Pose::Cpu(Box::new(snapshot))),
+            };
+            let (id, revision) = (document.id(), document.revision());
+            let state = &mut self.compare_clips[slot];
+            state.layout = Some(layout);
+            state.controls.time = time;
+            let pose = match pose {
+                Ok(pose) => pose,
+                Err(error) => {
+                    state.controls.playing = false;
+                    state.anchor = None;
+                    self.ui.set_status(format!("Анимация: {error}"), true);
+                    continue;
+                }
+            };
+            let Some(renderer) = self.renderer.as_mut() else {
+                continue;
+            };
+            match pose {
+                Pose::Gpu(layout, matrices) => {
+                    renderer.set_scene_skin(&layout)?;
+                    renderer.set_skin_pose(id, revision, &matrices)?;
+                }
+                Pose::Cpu(snapshot) => renderer.set_scene_pose(&snapshot)?,
+            }
+            self.compare_shown_pose[slot] = Some((clip, time));
+            if Some(id) == basic {
+                self.basic_posed = true;
+            }
+        }
+        Ok(())
     }
     /// ADR-0068: a click in Compare chooses the model under the pointer —
     /// its viewport in «Вьюпорты», otherwise the nearest triangle hit.
@@ -1036,6 +1200,8 @@ impl App {
             if let Some(document) = document {
                 self.compare_picks.remove(&document.0);
             }
+            self.compare_clips[slot] = CompareClip::default();
+            self.compare_shown_pose[slot] = None;
             if let (Some(document), Some(renderer)) = (document, self.renderer.as_mut()) {
                 renderer.remove_extra_scene(document)?;
             }
@@ -1063,6 +1229,10 @@ impl App {
             return Ok(());
         }
         self.put_back_shown();
+        for clip in &mut self.compare_clips {
+            clip.controls.playing = false;
+            clip.anchor = None;
+        }
         let parked = self.parked.take().expect("Compare is open");
         self.current = parked.current;
         let renderer = self.renderer.as_mut().ok_or("No renderer for Basic")?;
@@ -1075,6 +1245,9 @@ impl App {
                 let tag = (asset.document().id(), asset.document().revision());
                 if renderer.scene_tag() != Some(tag) {
                     renderer.set_scene(asset.snapshot())?;
+                } else if std::mem::take(&mut self.basic_posed) {
+                    // Its clip played in Compare: back to the rest pose.
+                    renderer.set_scene_pose(asset.snapshot())?;
                 }
             }
             None => renderer.clear_scene()?,
@@ -1085,6 +1258,9 @@ impl App {
         self.ui.tree = parked.tree;
         self.camera = parked.camera;
         self.playback.reset();
+        if parked.playback.clip.is_some() {
+            self.playback.apply(parked.playback);
+        }
         self.ui.playback = self.playback.controls;
         self.pick_cache = None;
         self.overrides_key = None;
@@ -1150,6 +1326,17 @@ impl App {
                 }
             }
             eprintln!("compare_sync_cameras {sync}");
+        }
+        if let Some((slot, step)) = self.compare_clip.take() {
+            self.compare_clip_command(slot, step);
+        }
+        if let Some(play) = self.compare_play_all.take() {
+            for slot in 0..compare::SLOTS {
+                if self.compare_clips[slot].controls.playing != play {
+                    self.compare_clip_command(slot, 0);
+                }
+            }
+            eprintln!("compare_play_all {play}");
         }
         if std::mem::take(&mut self.compare_free_reset) {
             self.compare.free = vec![None; compare::SLOTS];
@@ -1282,16 +1469,23 @@ impl App {
                 // A click on another model in the scene chooses it, the
                 // camera stays where it is.
                 let (w, h) = self.last_view;
-                // Aimed at the centre of the model's first part (a model's
-                // box centre can be empty space between its parts).
+                // Aimed at the middle of the model's first triangle (a box
+                // centre can be empty space or the edge of a triangle).
                 let target = self
                     .compare_layout()
                     .into_iter()
                     .find(|m| Some(m.0) != self.compare.shown)
                     .and_then(|(slot, _, _, place, _)| {
                         let snapshot = self.slot_snapshot(slot)?;
-                        let (lo, hi) = *picking::draw_bounds(&snapshot).first()?;
-                        let centre = place.apply(((lo + hi) * 0.5).to_array());
+                        let corner = |k: usize| {
+                            let i = *snapshot.indices.get(k)? as usize;
+                            snapshot
+                                .positions
+                                .get(i)
+                                .map(|p| glam::Vec3::from_array(*p))
+                        };
+                        let middle = (corner(0)? + corner(1)? + corner(2)?) / 3.;
+                        let centre = place.apply(middle.to_array());
                         Some((slot, self.camera.project(centre, w, h)?))
                     });
                 if let Some((slot, uv)) = target {
@@ -1307,6 +1501,90 @@ impl App {
                     }
                 }
                 self.compare_submode = Some(compare::SubMode::Lineup);
+                self.compare_smoke = Some(20);
+            }
+            // ADR-0068 step 5: the clip of the first model with clips plays
+            // (its slot's ▶), then pauses; the GPU pose read back must match
+            // the CPU pose of the same moment.
+            Some(20) if frames.is_multiple_of(4) => {
+                let slot = (0..compare::SLOTS).find(|&s| {
+                    self.slot_asset(s)
+                        .is_some_and(|a| !a.document().animation_clips().is_empty())
+                });
+                match slot {
+                    Some(slot) => {
+                        self.compare_clip = Some((slot, 0));
+                        self.compare_smoke = Some(21);
+                    }
+                    None => self.compare_smoke = Some(7),
+                }
+            }
+            Some(21) if frames.is_multiple_of(8) => {
+                let slot = (0..compare::SLOTS)
+                    .find(|&s| self.compare_clips[s].controls.playing)
+                    .ok_or("Compare smoke: no clip is playing")?;
+                self.compare_clip = Some((slot, 0));
+                self.compare_smoke = Some(22);
+            }
+            Some(22) => {
+                let Some((slot, (clip, time))) =
+                    (0..compare::SLOTS).find_map(|s| self.compare_shown_pose[s].map(|p| (s, p)))
+                else {
+                    return Err("Compare smoke: no clip pose was shown".into());
+                };
+                let document = self
+                    .slot_asset(slot)
+                    .map(|a| a.document().id())
+                    .ok_or("Compare smoke: the clip's model is gone")?;
+                let Some(renderer) = self.renderer.as_mut() else {
+                    return Ok(());
+                };
+                if renderer.skin_pending_of(document) {
+                    return Ok(());
+                }
+                let got = renderer.scene_positions_of(document)?;
+                let expected = self
+                    .slot_asset(slot)
+                    .expect("Model checked above")
+                    .document()
+                    .view()
+                    .animated_snapshot(
+                        clip,
+                        time,
+                        None,
+                        ad_document::ImportLimits::default(),
+                        &ad_document::Cancellation::default(),
+                    )?;
+                let error = got
+                    .iter()
+                    .zip(&expected.positions)
+                    .flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs() / (1. + b.abs())))
+                    .fold(0f32, f32::max);
+                let ok = got.len() == expected.positions.len() && error <= 1e-3;
+                eprintln!(
+                    "compare_smoke anim slot={slot} clip={clip} time={time:.3} vertices={} max_error={error:.2e} ok={ok}",
+                    got.len()
+                );
+                if !ok {
+                    return Err(
+                        "Compare smoke: the clip pose on the GPU differs from the CPU".into(),
+                    );
+                }
+                self.compare_play_all = Some(true);
+                self.compare_smoke = Some(23);
+            }
+            // «▶ Все» starts every model with clips; then «❚❚ Все».
+            Some(23) if frames.is_multiple_of(4) => {
+                let playing = self
+                    .compare_clips
+                    .iter()
+                    .filter(|c| c.controls.playing)
+                    .count();
+                eprintln!("compare_smoke play_all playing={playing}");
+                if playing == 0 {
+                    return Err("Compare smoke: «play all» started nothing".into());
+                }
+                self.compare_play_all = Some(false);
                 self.compare_smoke = Some(7);
             }
             Some(7) if frames.is_multiple_of(4) => {
@@ -4049,7 +4327,7 @@ impl App {
                 guides: Some(std::sync::Arc::new(guides)),
             })
         });
-        self.ui.compare = self.parked.is_some().then(|| self.compare.view());
+        self.ui.compare = self.parked.is_some().then(|| self.compare_view());
         let (mut frame, mut actions) =
             self.ui
                 .frame(&window, self.current.as_ref(), self.importing);
@@ -4418,6 +4696,12 @@ impl App {
         if actions.compare_sync.is_some() {
             self.compare_sync = actions.compare_sync;
         }
+        if actions.compare_clip.is_some() {
+            self.compare_clip = actions.compare_clip;
+        }
+        if actions.compare_play_all.is_some() {
+            self.compare_play_all = actions.compare_play_all;
+        }
         self.compare_free_reset |= actions.compare_free_reset;
         if actions.save {
             self.pending_overwrite = true;
@@ -4635,6 +4919,7 @@ impl App {
             }
         }
         self.process_compare()?;
+        self.advance_compare_clips()?;
         self.advance_compare_smoke()?;
         self.advance_edit_smoke()?;
         if self.smoke_queue
@@ -5620,6 +5905,13 @@ fn run() -> GpuResult<()> {
         free_turning: None,
         compare_free_reset: false,
         compare_picks: std::collections::HashMap::new(),
+        compare_clips: (0..compare::SLOTS)
+            .map(|_| CompareClip::default())
+            .collect(),
+        compare_clip: None,
+        compare_play_all: None,
+        basic_posed: false,
+        compare_shown_pose: vec![None; compare::SLOTS],
         smoke_compare,
         compare_smoke: None,
         failed_replacement_preserved: false,

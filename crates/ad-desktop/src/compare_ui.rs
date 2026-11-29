@@ -2,12 +2,15 @@
 //! under the top bar, the bottom block and the Basic «Compare» button.
 use super::{Actions, ViewerUi};
 use crate::compare::{Arrangement, SLOT_COLORS, SLOTS, SubMode, View};
+use crate::diagnostic_ui::triangle;
 use crate::hint::Hint;
 use crate::icons::Icon;
 use egui::{Color32, RichText};
 
 /// Height of one slot row.
 const SLOT_HEIGHT: f32 = 26.;
+/// Side of a slot's clip button.
+const CLIP_BUTTON: f32 = 20.;
 
 impl ViewerUi {
     /// Two icon buttons in the top bar: «Basic» and «Multi Compare».
@@ -47,6 +50,8 @@ impl ViewerUi {
     ) {
         #[cfg(test)]
         self.slot_rects.clear();
+        #[cfg(test)]
+        self.clip_rects.clear();
         egui::Panel::top("compare_slots")
             .exact_size(2. * SLOT_HEIGHT + 14.)
             .resizable(false)
@@ -105,14 +110,20 @@ impl ViewerUi {
             Some(entry) => entry.name.clone(),
             None => String::new(),
         };
+        // ADR-0068 step 5: room for the clip buttons at the right end.
+        let buttons = entry.is_some_and(|e| e.clips > 0) && rect.width() >= 150.;
+        let text_right = if buttons { 3. * CLIP_BUTTON + 14. } else { 12. };
         if !text.is_empty() {
             let galley = painter.layout(
                 text.clone(),
                 egui::FontId::proportional(13.),
                 Color32::from_rgb(245, 246, 250),
-                rect.width() - 24.,
+                rect.width() - 12. - text_right,
             );
-            let clip = rect.shrink2(egui::vec2(12., 0.));
+            let clip = egui::Rect::from_min_max(
+                rect.min + egui::vec2(12., 0.),
+                rect.max - egui::vec2(text_right, 0.),
+            );
             painter.with_clip_rect(clip).galley(
                 egui::pos2(clip.left(), rect.center().y - galley.size().y / 2.),
                 galley,
@@ -130,6 +141,9 @@ impl ViewerUi {
         if response.clicked() {
             actions.compare_show = Some(slot);
         }
+        if buttons {
+            self.clip_buttons(ui, rect, slot, entry, actions);
+        }
         let basic = entry.basic;
         response.context_menu(|ui| {
             if ui.button("Показать").clicked() {
@@ -141,6 +155,77 @@ impl ViewerUi {
                 ui.close();
             }
         });
+    }
+
+    /// ◀ previous clip, ▶ / ❚❚ play or pause, ▶ next clip: contrast round
+    /// buttons at the right end of a slot (on top of it).
+    fn clip_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        slot: usize,
+        entry: &crate::compare::SlotView,
+        actions: &mut Actions,
+    ) {
+        let clip = entry.clip.clone().unwrap_or_else(|| "первый клип".into());
+        for (i, step) in [-1i8, 0, 1].into_iter().enumerate() {
+            let centre = egui::pos2(
+                rect.right() - 6. - CLIP_BUTTON * (2.5 - i as f32) - 2. * (2 - i) as f32,
+                rect.center().y,
+            );
+            let button = egui::Rect::from_center_size(centre, egui::vec2(CLIP_BUTTON, CLIP_BUTTON));
+            #[cfg(test)]
+            self.clip_rects.push((slot, step, button));
+            let response = ui.interact(
+                button,
+                ui.id().with(("clip", slot, step)),
+                egui::Sense::click(),
+            );
+            let painter = ui.painter();
+            let fill = if response.hovered() {
+                Color32::from_rgb(250, 250, 252)
+            } else {
+                Color32::from_rgba_unmultiplied(16, 18, 24, 220)
+            };
+            let ink = if response.hovered() {
+                Color32::from_rgb(16, 18, 24)
+            } else {
+                Color32::WHITE
+            };
+            painter.circle_filled(centre, CLIP_BUTTON / 2., fill);
+            match step {
+                -1 => triangle(painter, centre, 4.5, egui::vec2(-1., 0.), ink),
+                1 => triangle(painter, centre, 4.5, egui::vec2(1., 0.), ink),
+                _ if entry.playing => {
+                    for dx in [-2.5, 2.5] {
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(
+                                centre + egui::vec2(dx, 0.),
+                                egui::vec2(2.6, 9.),
+                            ),
+                            0.5,
+                            ink,
+                        );
+                    }
+                }
+                _ => triangle(
+                    painter,
+                    centre + egui::vec2(1., 0.),
+                    5.,
+                    egui::vec2(1., 0.),
+                    ink,
+                ),
+            }
+            let hint = match step {
+                -1 => "Предыдущий клип".to_owned(),
+                1 => "Следующий клип".to_owned(),
+                _ if entry.playing => format!("Пауза · {clip}"),
+                _ => format!("Играть · {clip} (клипов: {})", entry.clips),
+            };
+            if response.hint(hint).clicked() {
+                actions.compare_clip = Some((slot, step));
+            }
+        }
     }
 
     /// The Compare block at the bottom: sub-modes (coming in the next
@@ -243,6 +328,21 @@ impl ViewerUi {
                     }
                     if height.clicked() {
                         actions.compare_same_height = Some(!view.same_height);
+                    }
+                    // ADR-0068 step 5: every model's clip at once.
+                    if view.slots.iter().flatten().any(|e| e.clips > 0) {
+                        ui.separator();
+                        let playing = view.slots.iter().flatten().any(|e| e.playing);
+                        let all = ui
+                            .button(if playing { "❚❚ Все" } else { "▶ Все" })
+                            .hint(if playing {
+                                "Остановить анимации всех моделей"
+                            } else {
+                                "Запустить анимации всех моделей сразу"
+                            });
+                        if all.clicked() {
+                            actions.compare_play_all = Some(!playing);
+                        }
                     }
                     ui.separator();
                     let count = view.slots.iter().flatten().count();
