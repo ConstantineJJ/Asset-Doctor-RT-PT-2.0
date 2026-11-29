@@ -109,6 +109,13 @@ pub struct Actions {
     /// ADR-0068 step 5: a slot's clip (-1 previous, 0 play/pause, +1 next)
     /// and play / pause every model.
     pub compare_clip: Option<(usize, i8)>,
+    /// ADR-0068 step 6: hide / show a slot, solo, show all, open in Basic,
+    /// floor highlight.
+    pub compare_hide: Option<(usize, bool)>,
+    pub compare_solo: Option<usize>,
+    pub compare_show_all: bool,
+    pub compare_open_basic: Option<usize>,
+    pub compare_highlight: Option<bool>,
     pub compare_play_all: Option<bool>,
     pub fit: bool,
     pub cancel: bool,
@@ -331,6 +338,8 @@ pub struct ViewerUi {
     sync_rect: egui::Rect,
     #[cfg(test)]
     clip_rects: Vec<(usize, i8, egui::Rect)>,
+    #[cfg(test)]
+    highlight_rect: egui::Rect,
     pub context: egui::Context,
     input: Option<egui_winit::State>,
     pub show_tree: bool,
@@ -597,6 +606,8 @@ impl Default for ViewerUi {
             sync_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             clip_rects: Vec::new(),
+            #[cfg(test)]
+            highlight_rect: egui::Rect::NOTHING,
             context,
             input: None,
             show_tree: false,
@@ -2355,6 +2366,7 @@ mod tests {
             sync_cameras: false,
             arrangement: crate::compare::Arrangement::Line,
             same_height: false,
+            highlight: false,
         };
         view.slots[0] = Some(crate::compare::SlotView {
             name: "Basic.glb".into(),
@@ -2367,6 +2379,7 @@ mod tests {
             clips: 2,
             clip: Some("Walk".into()),
             playing: false,
+            hidden: false,
         });
         ui.compare = Some(view);
         ui.tab_rects.clear();
@@ -2421,6 +2434,9 @@ mod tests {
         let height = ui.same_height_rect;
         let actions = click(&mut ui, None, height, size);
         assert_eq!(actions.compare_same_height, Some(true));
+        let glow = ui.highlight_rect;
+        let actions = click(&mut ui, None, glow, size);
+        assert_eq!(actions.compare_highlight, Some(true));
         // «Вьюпорты»: chosen from the block; there, «Синхронная камера»
         // takes the place of the arrangements.
         let viewports = ui

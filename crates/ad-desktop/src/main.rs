@@ -290,6 +290,13 @@ struct App {
     compare_clips: Vec<CompareClip>,
     compare_clip: Option<(usize, i8)>,
     compare_play_all: Option<bool>,
+    /// ADR-0068 step 6 requests: hide / show, solo, show all, open in Basic,
+    /// floor highlight.
+    compare_hide: Option<(usize, bool)>,
+    compare_solo: Option<usize>,
+    compare_show_all: bool,
+    compare_open_basic: Option<usize>,
+    compare_highlight: Option<bool>,
     basic_posed: bool,
     /// Smoke: the last pose shown per slot (clip, time).
     compare_shown_pose: Vec<Option<(usize, f32)>>,
@@ -707,7 +714,9 @@ impl App {
     )> {
         let mut models = Vec::new();
         for (slot, entry) in self.compare.slots.iter().enumerate() {
-            let Some(entry) = entry else { continue };
+            let Some(entry) = entry.as_ref().filter(|e| !e.hidden) else {
+                continue;
+            };
             let (asset, basic) = match &entry.holder {
                 compare::Holder::Basic => (self.basic_asset(), true),
                 compare::Holder::Loaded(Some(asset)) => (Some(asset.as_ref()), false),
@@ -1160,7 +1169,27 @@ impl App {
         let layout = self.compare_layout();
         let primary = layout.iter().find(|m| m.4).map(|m| m.3);
         let extras: Vec<_> = layout.iter().filter(|m| !m.4).map(|m| (m.1, m.3)).collect();
+        // ADR-0068 step 6: the floor under each model in its slot colour.
+        let glows: Vec<ad_render_vulkan::grid::FloorGlow> = if self.compare.highlight {
+            layout
+                .iter()
+                .map(|(slot, document, b, _, _)| {
+                    let [r, g, bl] = compare::SLOT_COLORS[*slot % compare::SLOTS];
+                    let footprint = (b.max[0] - b.min[0]).max(b.max[2] - b.min[2]);
+                    ad_render_vulkan::grid::FloorGlow {
+                        document: *document,
+                        center: [(b.min[0] + b.max[0]) / 2., (b.min[2] + b.max[2]) / 2.],
+                        floor_y: b.min[1],
+                        radius: (footprint * 0.75).max(1e-3),
+                        color: [r, g, bl].map(|c| f32::from(c) / 255.),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_floor_glows(glows);
             renderer.set_scene_places(primary, &extras);
             // Work-Tree marks belong to Basic.
             renderer.set_draw_overrides(Vec::new());
@@ -1237,6 +1266,7 @@ impl App {
         self.current = parked.current;
         let renderer = self.renderer.as_mut().ok_or("No renderer for Basic")?;
         renderer.set_scene_places(Some(Default::default()), &[]);
+        renderer.set_floor_glows(Vec::new());
         renderer.clear_extra_scenes()?;
         self.compare_picks.clear();
         self.camera.reach_bounds(None);
@@ -1326,6 +1356,36 @@ impl App {
                 }
             }
             eprintln!("compare_sync_cameras {sync}");
+        }
+        if let Some((slot, hidden)) = self.compare_hide.take() {
+            self.compare.set_hidden(slot, hidden);
+            self.compare_fit = true;
+            eprintln!("compare_hidden slot={slot} hidden={hidden}");
+        }
+        if let Some(slot) = self.compare_solo.take() {
+            self.compare.solo(slot);
+            self.compare_fit = true;
+            eprintln!("compare_solo slot={slot}");
+        }
+        if std::mem::take(&mut self.compare_show_all) {
+            self.compare.show_all();
+            self.compare_fit = true;
+            eprintln!("compare_show_all");
+        }
+        if let Some(on) = self.compare_highlight.take() {
+            self.compare.highlight = on;
+            eprintln!("compare_highlight {on}");
+        }
+        // A double click or «Открыть в Basic»: the Basic slot just goes back;
+        // another model replaces the Basic one after the unsaved guard.
+        if let Some(slot) = self.compare_open_basic.take()
+            && self.parked.is_some()
+        {
+            if self.compare.basic_slot() == Some(slot) {
+                self.leave_compare()?;
+            } else if self.compare.slots.get(slot).is_some_and(Option::is_some) {
+                self.pending_guard = Some(AfterSave::Promote(slot));
+            }
         }
         if let Some((slot, step)) = self.compare_clip.take() {
             self.compare_clip_command(slot, step);
@@ -1631,6 +1691,64 @@ impl App {
                 );
                 if !preserved {
                     return Err("Compare smoke: the Basic model or its scene changed".into());
+                }
+                // ADR-0068 step 6: back to Compare for the slot menu and the
+                // highlight, then a model opened in Basic.
+                self.compare_toggle = true;
+                self.compare_smoke = Some(30);
+            }
+            Some(30) if self.parked.is_some() && frames.is_multiple_of(4) => {
+                self.compare_highlight = Some(true);
+                let other = (0..compare::SLOTS)
+                    .find(|&s| {
+                        self.compare.slots[s].is_some() && Some(s) != self.compare.basic_slot()
+                    })
+                    .ok_or("Compare smoke: no Compare model left")?;
+                self.compare_hide = Some((other, true));
+                self.compare_smoke = Some(31);
+            }
+            Some(31) if frames.is_multiple_of(4) => {
+                let glows = self.renderer.as_ref().map_or(0, Renderer::floor_glows);
+                let drawn = self.compare_layout().len();
+                eprintln!(
+                    "compare_smoke highlight glows={glows} drawn={drawn} models={}",
+                    self.compare.count()
+                );
+                if glows != drawn || drawn + 1 != self.compare.count() {
+                    return Err("Compare smoke: highlight or hide did not apply".into());
+                }
+                self.compare_show_all = true;
+                self.compare_smoke = Some(32);
+            }
+            Some(32) if frames.is_multiple_of(4) => {
+                let other = (0..compare::SLOTS)
+                    .find(|&s| {
+                        self.compare.slots[s].is_some() && Some(s) != self.compare.basic_slot()
+                    })
+                    .ok_or("Compare smoke: no Compare model left")?;
+                if self.compare_layout().len() != self.compare.count() {
+                    return Err("Compare smoke: «Показать все» did not show every model".into());
+                }
+                self.expected_tag = self
+                    .slot_asset(other)
+                    .map(|a| (a.document().id(), a.document().revision()));
+                self.compare_open_basic = Some(other);
+                self.compare_smoke = Some(33);
+            }
+            Some(33) if self.parked.is_none() && !self.importing => {
+                let basic = self
+                    .current
+                    .as_ref()
+                    .map(|a| (a.document().id(), a.document().revision()));
+                let tag = self.renderer.as_ref().and_then(Renderer::scene_tag);
+                let ok = basic.is_some() && basic == self.expected_tag && tag == basic;
+                eprintln!(
+                    "compare_smoke promoted ok={ok} working_file={} dirty={}",
+                    self.working_path.is_some(),
+                    self.is_dirty()
+                );
+                if !ok {
+                    return Err("Compare smoke: the model did not open in Basic".into());
                 }
                 self.compare_smoke = Some(9);
             }
@@ -2934,7 +3052,69 @@ impl App {
             }
             AfterSave::Choose => self.choose_model(),
             AfterSave::Open(path) => self.start_import(path),
+            AfterSave::Promote(slot) => {
+                if let Err(error) = self.promote_to_basic(slot) {
+                    self.ui
+                        .set_status(format!("Модель не открыта в Basic: {error}"), true);
+                }
+            }
         }
+    }
+    /// ADR-0068 step 6: a Compare model becomes the Basic model (Compare
+    /// has been left and the unsaved guard has run). The previous Basic
+    /// model leaves; the new one gets its file as the working file.
+    fn promote_to_basic(&mut self, slot: usize) -> GpuResult<()> {
+        let Some(snapshot) = self.slot_snapshot(slot) else {
+            return Ok(());
+        };
+        // The scene first: if the upload fails, nothing changes.
+        self.renderer
+            .as_mut()
+            .ok_or("No renderer")?
+            .set_scene(&snapshot)?;
+        let Some((asset, path)) = self.compare.promote(slot) else {
+            return Ok(());
+        };
+        self.compare_clips[slot] = CompareClip::default();
+        self.compare_picks.clear();
+        self.playback.reset();
+        self.ui.playback = self.playback.controls;
+        self.reset_gizmo_state();
+        self.pending_preview = None;
+        self.queue = None;
+        self.confirmed = Some(Confirmed::imported(&asset));
+        self.working_path = path;
+        self.overwrite_confirmed = None;
+        self.camera.fit(asset.snapshot().bounds);
+        self.ui.tree.replace(asset.document());
+        self.pick_cache = None;
+        self.overrides_key = None;
+        self.basic_posed = false;
+        // ANIM-01, as when a file opens: a model with clips starts its first.
+        if self.ui.autoplay {
+            let durations: Vec<f32> = asset
+                .document()
+                .animation_clips()
+                .iter()
+                .map(|clip| clip.duration)
+                .collect();
+            if let Some(controls) = self.playback.controls.toggled(&durations) {
+                self.playback.apply(controls);
+                self.ui.playback = controls;
+                eprintln!("autoplay clip=0 clips={}", durations.len());
+            }
+        }
+        eprintln!(
+            "compare_promoted slot={slot} document={}",
+            asset.document().id().0
+        );
+        self.ui.set_status(
+            format!("Открыта в Basic: {}", asset.document().name()),
+            false,
+        );
+        self.current = Some(asset);
+        self.title();
+        Ok(())
     }
     fn choose_model(&mut self) {
         if let Some(window) = self.window.as_ref() {
@@ -3091,12 +3271,18 @@ impl App {
                     | A::Orbit
                     | A::Pan
                     | A::ToggleCompare
+                    | A::ToggleHighlight
             )
         {
             return;
         }
         match action {
             A::ToggleCompare => self.compare_toggle = true,
+            A::ToggleHighlight => {
+                if self.parked.is_some() {
+                    self.compare_highlight = Some(!self.compare.highlight);
+                }
+            }
             A::Open => self.open_requested(),
             A::Save => self.pending_overwrite = true,
             A::SaveCopy => self.pending_save = true,
@@ -4702,6 +4888,19 @@ impl App {
         if actions.compare_play_all.is_some() {
             self.compare_play_all = actions.compare_play_all;
         }
+        if actions.compare_hide.is_some() {
+            self.compare_hide = actions.compare_hide;
+        }
+        if actions.compare_solo.is_some() {
+            self.compare_solo = actions.compare_solo;
+        }
+        self.compare_show_all |= actions.compare_show_all;
+        if actions.compare_open_basic.is_some() {
+            self.compare_open_basic = actions.compare_open_basic;
+        }
+        if actions.compare_highlight.is_some() {
+            self.compare_highlight = actions.compare_highlight;
+        }
         self.compare_free_reset |= actions.compare_free_reset;
         if actions.save {
             self.pending_overwrite = true;
@@ -5910,6 +6109,11 @@ fn run() -> GpuResult<()> {
             .collect(),
         compare_clip: None,
         compare_play_all: None,
+        compare_hide: None,
+        compare_solo: None,
+        compare_show_all: false,
+        compare_open_basic: None,
+        compare_highlight: None,
         basic_posed: false,
         compare_shown_pose: vec![None; compare::SLOTS],
         smoke_compare,

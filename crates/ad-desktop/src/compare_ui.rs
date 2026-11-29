@@ -92,6 +92,12 @@ impl ViewerUi {
             (true, false, true) => 150,
             (true, false, false) => 110,
         };
+        // A hidden model's slot is pale.
+        let alpha = if entry.is_some_and(|e| e.hidden) {
+            alpha / 3
+        } else {
+            alpha
+        };
         painter.rect_filled(
             rect,
             SLOT_HEIGHT / 2.,
@@ -138,21 +144,65 @@ impl ViewerUi {
         } else {
             format!("{text}\nНажмите, чтобы показать. ПКМ — меню.")
         });
-        if response.clicked() {
+        if response.double_clicked() {
+            // ADR-0068 step 6: a double click opens the model in Basic.
+            actions.compare_open_basic = Some(slot);
+        } else if response.clicked() {
             actions.compare_show = Some(slot);
+        }
+        if entry.hidden {
+            ui.painter().line_segment(
+                [
+                    rect.left_center() + egui::vec2(10., 0.),
+                    rect.right_center() - egui::vec2(10., 0.),
+                ],
+                egui::Stroke::new(1., Color32::from_rgba_unmultiplied(255, 255, 255, 90)),
+            );
         }
         if buttons {
             self.clip_buttons(ui, rect, slot, entry, actions);
         }
         let basic = entry.basic;
+        let hidden = entry.hidden;
         response.context_menu(|ui| {
-            if ui.button("Показать").clicked() {
+            if ui.button("Навести камеру").clicked() {
                 actions.compare_show = Some(slot);
                 ui.close();
             }
-            if !basic && ui.button("Убрать из сравнения").clicked() {
-                actions.compare_remove = Some(slot);
+            if ui
+                .button("Открыть в Basic")
+                .hint("Модель откроется одна в обычном редакторе · двойной щелчок")
+                .clicked()
+            {
+                actions.compare_open_basic = Some(slot);
                 ui.close();
+            }
+            ui.separator();
+            if ui
+                .button(if hidden {
+                    "Показать"
+                } else {
+                    "Скрыть"
+                })
+                .clicked()
+            {
+                actions.compare_hide = Some((slot, !hidden));
+                ui.close();
+            }
+            if ui.button("Только эта (solo)").clicked() {
+                actions.compare_solo = Some(slot);
+                ui.close();
+            }
+            if ui.button("Показать все").clicked() {
+                actions.compare_show_all = true;
+                ui.close();
+            }
+            if !basic {
+                ui.separator();
+                if ui.button("Убрать из сравнения").clicked() {
+                    actions.compare_remove = Some(slot);
+                    ui.close();
+                }
             }
         });
     }
@@ -328,6 +378,18 @@ impl ViewerUi {
                     }
                     if height.clicked() {
                         actions.compare_same_height = Some(!view.same_height);
+                    }
+                    // ADR-0068 step 6: the floor under each model in its slot
+                    // colour · Ctrl+`.
+                    let glow = ui
+                        .add(egui::Button::selectable(view.highlight, "Подсветка"))
+                        .hint("Подсветить пол под каждой моделью цветом её слота · Ctrl+` (ё)");
+                    #[cfg(test)]
+                    {
+                        self.highlight_rect = glow.rect;
+                    }
+                    if glow.clicked() {
+                        actions.compare_highlight = Some(!view.highlight);
                     }
                     // ADR-0068 step 5: every model's clip at once.
                     if view.slots.iter().flatten().any(|e| e.clips > 0) {

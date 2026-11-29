@@ -81,6 +81,12 @@ hotfixes.
   - Animations: a model with clips has ◀ ▶/❚❚ ▶ on its slot (previous clip,
     play or pause, next clip); every model plays on its own, «▶ Все» starts
     them all. Clips play on the GPU (CPU for morph targets).
+  - Slot menu (right button): turn the camera to the model, open it in
+    Basic, hide / show it, «solo», show all, remove. A double click on a
+    slot opens that model alone in Basic (after the usual question about
+    unsaved edits of the previous Basic model).
+  - **Ctrl+`** (the «ё» key) or «Подсветка»: the floor under each model
+    glows in its slot colour.
 - **Mouse (ADR-0043, defaults).**
   - Left button selects and drags objects; right button opens the context
     menu.

@@ -141,20 +141,28 @@ void main() {
         float furrows=0.5+0.5*sin(p.x*12.0);
         float blur=smoothstep(0.2,0.6,length(fwidth(p))*12.0);
         rgb=base*(0.85+0.15*mix(furrows,0.5,blur))*(0.9+0.2*fbm(p));
+    } else if (pattern==10) {
+        // ADR-0068: a Compare model's floor highlight in its slot colour.
+        rgb=a;
+        alpha=0.72;
     } else {
         rgb=a;
         alpha=max(minor*0.22,major*0.5);
     }
-    rgb=mix(rgb,vec3(0.85,0.25,0.25),x_axis);
-    alpha=max(alpha,x_axis*0.85);
-    rgb=mix(rgb,vec3(0.25,0.45,0.95),z_axis);
-    alpha=max(alpha,z_axis*0.85);
+    if (pattern!=10) {
+        rgb=mix(rgb,vec3(0.85,0.25,0.25),x_axis);
+        alpha=max(alpha,x_axis*0.85);
+        rgb=mix(rgb,vec3(0.25,0.45,0.95),z_axis);
+        alpha=max(alpha,z_axis*0.85);
+    }
     // ADR-0044: the lamp's shadow on the floor (darker, and visible even on
     // the transparent studio grid).
     float lit=lit_fraction(vec3(world_xz.x,pc.plane.y,world_xz.y));
     rgb*=0.35+0.65*lit;
     alpha=max(alpha,(1.0-lit)*0.55);
     float r=length(world_xz-vec2(pc.plane.x,pc.plane.z));
-    float fade=1.0-smoothstep(0.55*pc.plane.w,pc.plane.w,r);
+    float fade=pattern==10
+        ?1.0-smoothstep(0.15*pc.plane.w,pc.plane.w,r)
+        :1.0-smoothstep(0.55*pc.plane.w,pc.plane.w,r);
     color=vec4(rgb,alpha*fade*pc.style.w);
 }

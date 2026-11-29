@@ -154,6 +154,10 @@ pub struct Renderer {
     primary_hidden: bool,
     primary_place: ScenePlace,
     extras: Vec<(DocumentId, GpuScene, ScenePlace)>,
+    /// Compare scenes not drawn now (hidden or solo of another model).
+    hidden_extras: Vec<DocumentId>,
+    /// ADR-0068: floor highlights under Compare models.
+    glows: Vec<crate::grid::FloorGlow>,
     /// ADR-0068 Viewports (empty: one view of every scene).
     viewports: Vec<CompareViewport>,
     /// ADR-0066: frames whose vertices the skinning pass wrote.
@@ -240,6 +244,8 @@ impl Renderer {
             primary_hidden: false,
             primary_place: ScenePlace::default(),
             extras: Vec::new(),
+            hidden_extras: Vec::new(),
+            glows: Vec::new(),
             viewports: Vec::new(),
             skin_frames: 0,
             scene_fault: None,
@@ -438,13 +444,19 @@ impl Renderer {
     pub fn extra_geometry_bytes(&self) -> usize {
         self.extras.iter().map(|(_, s, _)| s.geometry_bytes()).sum()
     }
-    /// Places of the main scene (None hides it) and of the extra scenes.
-    /// Invalid places are ignored.
+    /// Places of the main scene (None hides it) and of the extra scenes;
+    /// an extra scene not listed is not drawn. Invalid places are ignored.
     pub fn set_scene_places(
         &mut self,
         primary: Option<ScenePlace>,
         extras: &[(DocumentId, ScenePlace)],
     ) {
+        self.hidden_extras = self
+            .extras
+            .iter()
+            .map(|(id, _, _)| *id)
+            .filter(|id| extras.iter().all(|(listed, _)| listed != id))
+            .collect();
         self.primary_hidden = primary.is_none();
         self.primary_place = primary.filter(ScenePlace::is_valid).unwrap_or_default();
         for (document, place) in extras {
@@ -454,6 +466,25 @@ impl Renderer {
                 entry.2 = *place;
             }
         }
+    }
+    /// ADR-0068: highlights on the floor under Compare models (empty: none).
+    pub fn set_floor_glows(&mut self, glows: Vec<crate::grid::FloorGlow>) {
+        self.glows = glows
+            .into_iter()
+            .filter(|g| {
+                g.center.iter().chain(&g.color).all(|v| v.is_finite())
+                    && g.floor_y.is_finite()
+                    && g.radius.is_finite()
+                    && g.radius > 0.
+            })
+            .map(|g| crate::grid::FloorGlow {
+                color: g.color.map(crate::sky::srgb_to_linear),
+                ..g
+            })
+            .collect();
+    }
+    pub fn floor_glows(&self) -> usize {
+        self.glows.len()
     }
     /// ADR-0068 Viewports: each model in its own rectangle with its own
     /// camera (at most ten; empty for the normal single view).
@@ -908,8 +939,10 @@ impl Renderer {
             {
                 drawn.push((scene, self.primary_place, true));
             }
-            for (_, scene, place) in &self.extras {
-                drawn.push((scene, *place, false));
+            for (id, scene, place) in &self.extras {
+                if !self.hidden_extras.contains(id) {
+                    drawn.push((scene, *place, false));
+                }
             }
             if let (Some(shadow), Some(map), false) = (
                 self.active_shadow(),
@@ -1323,6 +1356,54 @@ impl Renderer {
                                 );
                                 device.cmd_draw(self.command, 6, 1, 0, 0);
                                 self.grid_frames += 1;
+                            }
+                            // ADR-0068: highlights after the floor, under the
+                            // models (depth-tested, a hair above the floor).
+                            if let Some(pipeline) = chain.grid.as_ref() {
+                                let glows: Vec<_> = self
+                                    .glows
+                                    .iter()
+                                    .filter(|g| only.is_none_or(|d| g.document == d))
+                                    .collect();
+                                if !glows.is_empty() {
+                                    device.cmd_bind_pipeline(
+                                        self.command,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        pipeline.handle,
+                                    );
+                                    device.cmd_bind_descriptor_sets(
+                                        self.command,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        pipeline.layout,
+                                        0,
+                                        &[self
+                                            .frame
+                                            .as_ref()
+                                            .expect("Frame binding initialized")
+                                            .set],
+                                        &[],
+                                    );
+                                }
+                                for glow in glows {
+                                    let lifted = crate::grid::FloorGlow {
+                                        floor_y: glow.floor_y + glow.radius * 0.002,
+                                        ..*glow
+                                    };
+                                    let push = crate::grid::GridPush::glow(view_matrix, &lifted);
+                                    let bytes = std::slice::from_raw_parts(
+                                        (&push as *const crate::grid::GridPush).cast::<u8>(),
+                                        std::mem::size_of::<crate::grid::GridPush>(),
+                                    );
+                                    device.cmd_push_constants(
+                                        self.command,
+                                        pipeline.layout,
+                                        vk::ShaderStageFlags::VERTEX
+                                            | vk::ShaderStageFlags::FRAGMENT,
+                                        0,
+                                        bytes,
+                                    );
+                                    device.cmd_draw(self.command, 6, 1, 0, 0);
+                                }
                             }
                             continue;
                         }

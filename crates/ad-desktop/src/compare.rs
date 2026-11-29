@@ -45,6 +45,10 @@ pub struct Entry {
     pub bytes: u64,
     pub gpu_bytes: u64,
     pub holder: Holder,
+    /// The file it was opened from (it becomes the working file in Basic).
+    pub path: Option<PathBuf>,
+    /// ADR-0068 step 6: not drawn (hidden, or solo of another model).
+    pub hidden: bool,
 }
 
 /// Compare sub-modes (owner 2026-11-28); «Свободный» comes later.
@@ -79,6 +83,8 @@ pub struct Compare {
     pub same_height: bool,
     /// GPU budget of the Compare scenes (set from the device on entry).
     pub gpu_budget: u64,
+    /// ADR-0068 step 6: each model's floor lit in its slot colour (Ctrl+`).
+    pub highlight: bool,
     /// «Свободный»: where each slot's model stands (view only).
     pub free: Vec<Option<ScenePlace>>,
     pending: VecDeque<PathBuf>,
@@ -124,6 +130,7 @@ impl Compare {
             arrangement: Arrangement::Line,
             same_height: false,
             gpu_budget: u64::MAX,
+            highlight: false,
             free: vec![None; SLOTS],
             pending: VecDeque::new(),
             loading: None,
@@ -165,6 +172,8 @@ impl Compare {
             bytes: 0,
             gpu_bytes: 0,
             holder: Holder::Basic,
+            path: None,
+            hidden: false,
         });
         Some(slot)
     }
@@ -204,12 +213,12 @@ impl Compare {
         let name = file_name(&path);
         Some(match completion.result {
             Err(error) => Polled::Refused(format!("{name}: {error}")),
-            Ok(asset) => self.admit(name, asset),
+            Ok(asset) => self.admit(name, asset, path),
         })
     }
     /// ADR-0068 §2: a model is kept only if all Compare models together stay
     /// within the CPU budget and a slot is free.
-    fn admit(&mut self, name: String, asset: PreparedAsset) -> Polled {
+    fn admit(&mut self, name: String, asset: PreparedAsset, path: PathBuf) -> Polled {
         let bytes = accounted_bytes(&asset);
         if self.total_bytes().saturating_add(bytes) > CPU_BUDGET {
             return Polled::Refused(format!(
@@ -240,6 +249,8 @@ impl Compare {
             bytes,
             gpu_bytes,
             holder: Holder::Loaded(Some(Box::new(asset))),
+            path: Some(path),
+            hidden: false,
         });
         Polled::Added(slot)
     }
@@ -259,6 +270,41 @@ impl Compare {
             }
         }
         removable
+    }
+    /// ADR-0068 step 6: «Открыть в Basic» — the slot's model becomes the
+    /// Basic model (its slot is the Basic slot now) and the previous Basic
+    /// model leaves Compare. Returns the model and its file.
+    pub fn promote(&mut self, slot: usize) -> Option<(PreparedAsset, Option<PathBuf>)> {
+        let asset = self.take(slot)?;
+        if let Some(old) = self.basic_slot() {
+            self.slots[old] = None;
+            self.free[old] = None;
+        }
+        let entry = self.slots[slot].as_mut()?;
+        entry.holder = Holder::Basic;
+        entry.bytes = 0;
+        entry.gpu_bytes = 0;
+        entry.hidden = false;
+        self.shown = Some(slot);
+        Some((asset, entry.path.clone()))
+    }
+    /// Hide or show one model; `solo` shows only it; `all` shows every one.
+    pub fn set_hidden(&mut self, slot: usize, hidden: bool) {
+        if let Some(Some(entry)) = self.slots.get_mut(slot) {
+            entry.hidden = hidden;
+        }
+    }
+    pub fn solo(&mut self, slot: usize) {
+        for (s, entry) in self.slots.iter_mut().enumerate() {
+            if let Some(entry) = entry {
+                entry.hidden = s != slot;
+            }
+        }
+    }
+    pub fn show_all(&mut self) {
+        for entry in self.slots.iter_mut().flatten() {
+            entry.hidden = false;
+        }
     }
     /// Takes a Compare model out of its slot to show it.
     pub fn take(&mut self, slot: usize) -> Option<PreparedAsset> {
@@ -540,11 +586,14 @@ pub struct View {
     pub sync_cameras: bool,
     pub arrangement: Arrangement,
     pub same_height: bool,
+    pub highlight: bool,
 }
 #[derive(Clone, Default)]
 pub struct SlotView {
     pub name: String,
     pub basic: bool,
+    /// ADR-0068 step 6: not drawn now.
+    pub hidden: bool,
     /// ADR-0068 step 5: the model's clips, the chosen one and whether it plays.
     pub clips: usize,
     pub clip: Option<String>,
@@ -561,6 +610,7 @@ impl Compare {
                     e.as_ref().map(|e| SlotView {
                         name: e.name.clone(),
                         basic: matches!(e.holder, Holder::Basic),
+                        hidden: e.hidden,
                         ..SlotView::default()
                     })
                 })
@@ -571,6 +621,7 @@ impl Compare {
             sync_cameras: self.sync_cameras,
             arrangement: self.arrangement,
             same_height: self.same_height,
+            highlight: self.highlight,
         }
     }
 }
@@ -775,9 +826,35 @@ mod tests {
         // The Basic slot cannot be removed or taken; a Compare one can.
         assert!(compare.take(0).is_none());
         assert!(!compare.remove(0));
+        // Hidden, solo, all again.
+        compare.solo(1);
+        assert!(compare.slots[0].as_ref().unwrap().hidden);
+        assert!(!compare.slots[1].as_ref().unwrap().hidden);
+        compare.show_all();
+        assert!(compare.slots.iter().flatten().all(|e| !e.hidden));
         assert!(compare.remove(1));
         assert_eq!(compare.total_bytes(), 0);
         assert_eq!(compare.count(), 1);
+    }
+
+    #[test]
+    fn open_in_basic_moves_the_model_into_the_basic_slot() {
+        let mut compare = Compare::new();
+        assert_eq!(compare.place_basic("Old.glb"), Some(0));
+        compare.enqueue(vec![fixture("Twin_Cubes.glb")]);
+        assert!(matches!(wait(&mut compare), Polled::Added(1)));
+        let (asset, path) = compare.promote(1).expect("Model promoted");
+        assert!(asset.document().id().0 > ID_BASE);
+        assert!(path.is_some_and(|p| p.ends_with("Twin_Cubes.glb")));
+        // The old Basic model left; the slot is the Basic slot now and
+        // owns no Compare bytes.
+        assert!(compare.slots[0].is_none());
+        assert_eq!(compare.basic_slot(), Some(1));
+        assert_eq!(compare.total_bytes(), 0);
+        assert!(
+            compare.promote(1).is_none(),
+            "the Basic slot cannot be promoted"
+        );
     }
 
     #[test]
