@@ -20,6 +20,10 @@ pub(crate) fn memory_type(gpu: &Gpu, bits: u32, flags: vk::MemoryPropertyFlags) 
         .ok_or_else(|| "No compatible GPU memory type".into())
 }
 
+/// The first buffer logs which memory buffers get (smoke evidence).
+static BUFFER_MEMORY_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) struct Buffer {
     pub handle: vk::Buffer,
     memory: vk::DeviceMemory,
@@ -60,17 +64,35 @@ impl Buffer {
                 .gpu
                 .device
                 .get_buffer_memory_requirements(buffer.handle);
-            let index = memory_type(
+            // ADR-0068 step 8: vertex, index and skinning buffers live in
+            // video memory the CPU can still write (resizable BAR or the
+            // small BAR window); only when there is none, or it is full,
+            // in system memory that the GPU reads over the bus (the old
+            // behaviour, measured 3x slower with ten Compare models).
+            let host =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let allocate = |index: u32| {
+                buffer.gpu.device.allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(index),
+                    None,
+                )
+            };
+            let fast = memory_type(
                 &buffer.gpu,
                 req.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?;
-            buffer.memory = buffer.gpu.device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(index),
-                None,
-            )?;
+                host | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok()
+            .and_then(|index| allocate(index).ok());
+            buffer.memory = match fast {
+                Some(memory) => memory,
+                None => allocate(memory_type(&buffer.gpu, req.memory_type_bits, host)?)?,
+            };
+            if !BUFFER_MEMORY_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("gpu_buffer_memory device_local={}", fast.is_some());
+            }
             buffer
                 .gpu
                 .device
@@ -83,7 +105,8 @@ impl Buffer {
     /// Caller must retire every GPU access before overwriting this coherent buffer.
     pub unsafe fn overwrite(&self, bytes: &[u8]) -> GpuResult<()> {
         validate_write(self.size, bytes.len())?;
-        // SAFETY: Allocation is HOST_VISIBLE|COHERENT, bounds checked above;
+        // SAFETY: Allocation is HOST_VISIBLE|COHERENT (maybe also
+        // DEVICE_LOCAL), bounds checked above;
         // caller guarantees no device access while mapped/copied.
         unsafe {
             let target = self.gpu.device.map_memory(
