@@ -475,6 +475,274 @@ impl ViewerUi {
         }
     }
 
+    /// ADR-0068 step 7: the ruler (a right triangle with marks) at the
+    /// right edge of the viewport. A click opens or closes the black
+    /// curtain; dragging it pulls the curtain up to 3/4 of the window.
+    pub(super) fn comparison_curtain(&mut self, context: &egui::Context, view: &View, width: f32) {
+        let scene = self.scene;
+        if scene.width() < 200. || scene.height() < 120. {
+            return;
+        }
+        let max = (width * 0.75).min(scene.width() - 40.).max(0.);
+        self.curtain = self.curtain.clamp(0., max);
+        let handle_at = egui::pos2(scene.right() - self.curtain - 40., scene.top() + 10.);
+        let handle = egui::Area::new(egui::Id::new("compare_ruler"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(handle_at)
+            .show(context, |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(32., 32.), egui::Sense::click_and_drag());
+                let painter = ui.painter();
+                let hot = response.hovered() || response.dragged();
+                painter.rect_filled(
+                    rect,
+                    6.,
+                    Color32::from_rgba_unmultiplied(12, 14, 18, if hot { 240 } else { 200 }),
+                );
+                // A right-triangle ruler: the right angle at the bottom left,
+                // marks along the bottom edge.
+                let ink = if hot {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(220, 224, 232)
+                };
+                let a = rect.left_bottom() + egui::vec2(6., -6.);
+                let b = rect.right_bottom() + egui::vec2(-6., -6.);
+                let c = rect.left_top() + egui::vec2(6., 6.);
+                painter.add(egui::Shape::closed_line(
+                    vec![a, b, c],
+                    egui::Stroke::new(1.6, ink),
+                ));
+                for i in 1..5 {
+                    let x = a.x + (b.x - a.x) * i as f32 / 5.;
+                    let len = if i % 2 == 0 { 5. } else { 3. };
+                    painter.line_segment(
+                        [egui::pos2(x, a.y), egui::pos2(x, a.y - len)],
+                        egui::Stroke::new(1.2, ink),
+                    );
+                }
+                (rect, response)
+            });
+        let (rect, response) = handle.inner;
+        #[cfg(test)]
+        {
+            self.ruler_rect = rect;
+        }
+        #[cfg(not(test))]
+        let _ = rect;
+        let response = response
+            .hint("Сравнение: таблица и графики · щелчок — открыть или закрыть, тянуть — шире");
+        if response.dragged() {
+            self.curtain = (self.curtain - response.drag_delta().x).clamp(0., max);
+        } else if response.clicked() {
+            self.curtain = if self.curtain > 40. {
+                0.
+            } else {
+                (width * 0.5).min(max)
+            };
+        }
+        if response.hovered() || response.dragged() {
+            self.pointer_on_gizmo = true;
+        }
+        if self.curtain < 1. {
+            return;
+        }
+        let area = egui::Rect::from_min_max(
+            egui::pos2(scene.right() - self.curtain, scene.top()),
+            scene.right_bottom(),
+        );
+        egui::Area::new(egui::Id::new("compare_curtain"))
+            .order(egui::Order::Middle)
+            .fixed_pos(area.min)
+            .show(context, |ui| {
+                ui.set_min_size(area.size());
+                ui.set_max_size(area.size());
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(8, 9, 12, 240))
+                    .inner_margin(12.)
+                    .show(ui, |ui| {
+                        ui.set_min_size(area.size() - egui::vec2(24., 24.));
+                        egui::ScrollArea::both()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.comparison_table(ui, view));
+                    });
+            });
+        if context
+            .pointer_hover_pos()
+            .is_some_and(|p| area.contains(p))
+        {
+            self.pointer_on_gizmo = true;
+        }
+    }
+
+    /// The table (a row per parameter, a column per model in its slot
+    /// colour, the largest value marked) and the charts.
+    fn comparison_table(&mut self, ui: &mut egui::Ui, view: &View) {
+        use crate::compare::ModelStats;
+        ui.heading("Сравнение моделей");
+        if view.stats.is_empty() {
+            ui.label("Нет моделей.");
+            return;
+        }
+        let mb = |b: u64| format!("{:.1} МБ", b as f64 / 1048576.);
+        let count = |n: usize| {
+            if n == 0 {
+                "—".to_owned()
+            } else {
+                thousands(n as u64)
+            }
+        };
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(&str, &str, Box<dyn Fn(&ModelStats) -> (String, f64)>)> = vec![
+            (
+                "Файл",
+                "Размер GLB-файла",
+                Box::new(move |s| (mb(s.file_bytes), s.file_bytes as f64)),
+            ),
+            (
+                "Вершины",
+                "Вершины отрисовки",
+                Box::new(move |s| (count(s.vertices), s.vertices as f64)),
+            ),
+            (
+                "Треугольники",
+                "Треугольники отрисовки",
+                Box::new(move |s| (count(s.triangles), s.triangles as f64)),
+            ),
+            (
+                "Draw Calls",
+                "Вызовы отрисовки (экземпляры примитивов)",
+                Box::new(move |s| (count(s.draw_calls), s.draw_calls as f64)),
+            ),
+            (
+                "Примитивы",
+                "Примитивы мешей в файле",
+                Box::new(move |s| (count(s.primitives), s.primitives as f64)),
+            ),
+            (
+                "Узлы",
+                "Узлы сцены",
+                Box::new(move |s| (count(s.nodes), s.nodes as f64)),
+            ),
+            (
+                "Материалы",
+                "Разные материалы среди вызовов отрисовки",
+                Box::new(move |s| (count(s.materials), s.materials as f64)),
+            ),
+            (
+                "Текстуры",
+                "Текстуры в файле",
+                Box::new(move |s| (count(s.textures), s.textures as f64)),
+            ),
+            (
+                "Память текстур",
+                "Распакованные текстуры с mip-уровнями",
+                Box::new(move |s| (mb(s.texture_bytes), s.texture_bytes as f64)),
+            ),
+            (
+                "Высота",
+                "Высота модели в единицах файла",
+                Box::new(|s| (format!("{:.2}", s.size[1]), f64::from(s.size[1]))),
+            ),
+            (
+                "Ш × Г",
+                "Ширина и глубина в единицах файла",
+                Box::new(|s| {
+                    (
+                        format!("{:.2} × {:.2}", s.size[0], s.size[2]),
+                        f64::from(s.size[0] * s.size[2]),
+                    )
+                }),
+            ),
+            (
+                "Суставы",
+                "Суставы скинов",
+                Box::new(move |s| (count(s.joints), s.joints as f64)),
+            ),
+            (
+                "Клипы",
+                "Клипы анимации",
+                Box::new(move |s| (count(s.clips), s.clips as f64)),
+            ),
+            (
+                "Морф-цели",
+                "Морф-цели (blend shapes)",
+                Box::new(move |s| (count(s.morph_targets), s.morph_targets as f64)),
+            ),
+            (
+                "BLEND",
+                "Части с прозрачностью (glTF BLEND)",
+                Box::new(move |s| (count(s.blended), s.blended as f64)),
+            ),
+            (
+                "Здоровье",
+                "Замечания «Здоровья»",
+                Box::new(|s| match s.findings {
+                    None => ("н/д".to_owned(), 0.),
+                    Some(0) if s.complete => ("OK".to_owned(), 0.),
+                    Some(n) => (
+                        format!("{n}{}", if s.complete { "" } else { "*" }),
+                        n as f64,
+                    ),
+                }),
+            ),
+        ];
+        #[cfg(test)]
+        {
+            self.curtain_rows = rows.len();
+        }
+        egui::Grid::new("compare_table")
+            .striped(true)
+            .spacing(egui::vec2(18., 6.))
+            .show(ui, |ui| {
+                ui.label("");
+                for s in &view.stats {
+                    let [r, g, b] = SLOT_COLORS[s.slot % SLOTS];
+                    let name: String = s.name.chars().take(18).collect();
+                    ui.label(
+                        RichText::new(name)
+                            .strong()
+                            .color(Color32::from_rgb(r, g, b)),
+                    )
+                    .hint(&s.name);
+                }
+                ui.end_row();
+                for (label, hint, value) in &rows {
+                    ui.label(RichText::new(*label).strong()).hint(*hint);
+                    let values: Vec<(String, f64)> = view.stats.iter().map(value).collect();
+                    let largest = values.iter().map(|v| v.1).fold(f64::MIN, f64::max);
+                    for (text, number) in values {
+                        // The largest value of a row stands out (when they differ).
+                        let mark = view.stats.len() > 1 && number > 0. && number == largest;
+                        ui.label(if mark {
+                            RichText::new(text).color(Color32::from_rgb(255, 190, 110))
+                        } else {
+                            RichText::new(text)
+                        });
+                    }
+                    ui.end_row();
+                }
+            });
+        ui.add_space(14.);
+        for (title, value) in [
+            (
+                "Draw Calls",
+                Box::new(|s: &ModelStats| s.draw_calls as f64) as Box<dyn Fn(&ModelStats) -> f64>,
+            ),
+            (
+                "Треугольники",
+                Box::new(|s: &ModelStats| s.triangles as f64),
+            ),
+            (
+                "Память текстур, МБ",
+                Box::new(|s: &ModelStats| s.texture_bytes as f64 / 1048576.),
+            ),
+        ] {
+            bar_chart(ui, title, view, value.as_ref());
+            ui.add_space(10.);
+        }
+    }
+
     /// Basic: the «Compare» button at the bottom-left of the viewport.
     pub(super) fn compare_button(&mut self, context: &egui::Context, actions: &mut Actions) {
         let scene = self.scene;
@@ -503,5 +771,71 @@ impl ViewerUi {
                     self.pointer_on_gizmo = true;
                 }
             });
+    }
+}
+
+/// 1234567 → «1 234 567».
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('\u{202f}');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// A horizontal bar per model in its slot colour, longest = largest value.
+fn bar_chart(
+    ui: &mut egui::Ui,
+    title: &str,
+    view: &View,
+    value: &dyn Fn(&crate::compare::ModelStats) -> f64,
+) {
+    ui.label(RichText::new(title).strong());
+    let values: Vec<f64> = view.stats.iter().map(value).collect();
+    let largest = values.iter().copied().fold(0f64, f64::max);
+    let width = ui.available_width().clamp(200., 900.);
+    for (s, v) in view.stats.iter().zip(values) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.), egui::Sense::hover());
+        let painter = ui.painter();
+        let label_w = 150.;
+        let name: String = s.name.chars().take(20).collect();
+        painter.text(
+            rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            name,
+            egui::FontId::proportional(12.),
+            Color32::from_rgb(210, 214, 222),
+        );
+        let bar_max = (rect.width() - label_w - 70.).max(10.);
+        let share = if largest > 0. {
+            (v / largest) as f32
+        } else {
+            0.
+        };
+        let [r, g, b] = SLOT_COLORS[s.slot % SLOTS];
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + label_w, rect.top() + 3.),
+            egui::vec2(
+                (bar_max * share).max(if v > 0. { 2. } else { 0. }),
+                rect.height() - 6.,
+            ),
+        );
+        painter.rect_filled(bar, 3., Color32::from_rgb(r, g, b));
+        let text = if v.fract() == 0. {
+            thousands(v as u64)
+        } else {
+            format!("{v:.1}")
+        };
+        painter.text(
+            egui::pos2(bar.right() + 6., rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            egui::FontId::proportional(12.),
+            Color32::WHITE,
+        );
     }
 }

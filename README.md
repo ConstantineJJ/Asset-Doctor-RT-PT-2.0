@@ -87,6 +87,12 @@ hotfixes.
     unsaved edits of the previous Basic model).
   - **Ctrl+`** (the «ё» key) or «Подсветка»: the floor under each model
     glows in its slot colour.
+  - The ruler icon at the right edge of the viewport opens a black curtain
+    (drag it up to 3/4 of the window): a table comparing the models (file
+    size, vertices, triangles, draw calls, primitives, nodes, materials,
+    textures and their memory, size, joints, clips, morph targets, BLEND
+    parts, health) with the largest value of each row marked, and bar charts
+    of draw calls, triangles and texture memory in the slot colours.
 - **Mouse (ADR-0043, defaults).**
   - Left button selects and drags objects; right button opens the context
     menu.

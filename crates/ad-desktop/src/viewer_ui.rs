@@ -322,6 +322,12 @@ pub struct ViewerUi {
     pub icons: crate::icons::Icons,
     /// ADR-0068: Multi Compare is open (slots shown), set by the app each frame.
     pub compare: Option<crate::compare::View>,
+    /// ADR-0068 step 7: width of the comparison curtain (points; 0 = closed).
+    curtain: f32,
+    #[cfg(test)]
+    ruler_rect: egui::Rect,
+    #[cfg(test)]
+    curtain_rows: usize,
     #[cfg(test)]
     mode_rects: Vec<(bool, egui::Rect)>,
     #[cfg(test)]
@@ -590,6 +596,11 @@ impl Default for ViewerUi {
         Self {
             icons,
             compare: None,
+            curtain: 0.,
+            #[cfg(test)]
+            ruler_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            curtain_rows: 0,
             #[cfg(test)]
             mode_rects: Vec::new(),
             #[cfg(test)]
@@ -1642,6 +1653,14 @@ impl ViewerUi {
             (self.scene.min.y + uv[1] * self.scene.height()) as f64 * scale,
         )
     }
+    /// ADR-0068 step 7: the comparison curtain is open (Compare only).
+    pub fn curtain_open(&self) -> bool {
+        self.curtain > 0.
+    }
+    /// Smoke: open or close the curtain (points).
+    pub fn set_curtain(&mut self, width: f32) {
+        self.curtain = width.max(0.);
+    }
     pub fn viewport_uv(&self, x: f64, y: f64) -> Option<[f32; 2]> {
         let scale = self.context.pixels_per_point() as f64;
         let p = egui::pos2((x / scale) as f32, (y / scale) as f32);
@@ -1870,6 +1889,7 @@ impl ViewerUi {
                 } else {
                     if let Some(view)=compare.as_ref() {
                         self.viewport_labels(root,view);
+                        self.comparison_curtain(&context,view,width);
                     }
                     self.strip_rect=egui::Rect::NOTHING;
                     self.corner_rect=egui::Rect::NOTHING;
@@ -2367,6 +2387,7 @@ mod tests {
             arrangement: crate::compare::Arrangement::Line,
             same_height: false,
             highlight: false,
+            stats: Vec::new(),
         };
         view.slots[0] = Some(crate::compare::SlotView {
             name: "Basic.glb".into(),
@@ -2467,6 +2488,24 @@ mod tests {
             .1;
         let actions = click(&mut ui, None, free, size);
         assert_eq!(actions.compare_submode, Some(crate::compare::SubMode::Free));
+        // ADR-0068 step 7: the ruler opens the curtain with the table.
+        assert!(!ui.curtain_open());
+        let ruler = ui.ruler_rect;
+        click(&mut ui, None, ruler, size);
+        assert!(ui.curtain_open());
+        if let Some(view) = ui.compare.as_mut() {
+            view.stats = vec![crate::compare::ModelStats {
+                slot: 3,
+                name: "Other.glb".into(),
+                draw_calls: 5,
+                ..Default::default()
+            }];
+        }
+        warm(&mut ui, None, size);
+        assert_eq!(ui.curtain_rows, 16);
+        let ruler = ui.ruler_rect;
+        click(&mut ui, None, ruler, size);
+        assert!(!ui.curtain_open(), "a second click closes it");
         // The Basic mode button asks to go back.
         let basic = ui.mode_rects.iter().find(|(c, _)| !c).unwrap().1;
         let actions = click(&mut ui, None, basic, size);

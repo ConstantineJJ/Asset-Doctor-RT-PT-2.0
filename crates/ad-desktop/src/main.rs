@@ -778,6 +778,12 @@ impl App {
     /// The interface view of Compare with each model's clips.
     fn compare_view(&self) -> compare::View {
         let mut view = self.compare.view();
+        // ADR-0068 step 7: the table only when its curtain is open.
+        if self.ui.curtain_open() {
+            view.stats = (0..compare::SLOTS)
+                .filter_map(|slot| self.slot_asset(slot).map(|a| compare::stats(slot, a)))
+                .collect();
+        }
         for (slot, entry) in view.slots.iter_mut().enumerate() {
             let (Some(entry), Some(asset)) = (entry.as_mut(), self.slot_asset(slot)) else {
                 continue;
@@ -1698,6 +1704,23 @@ impl App {
                 self.compare_smoke = Some(30);
             }
             Some(30) if self.parked.is_some() && frames.is_multiple_of(4) => {
+                // ADR-0068 step 7: the curtain with the table and charts.
+                self.ui.set_curtain(600.);
+                self.compare_smoke = Some(29);
+            }
+            Some(29) if frames.is_multiple_of(4) => {
+                let rows = self.compare_view().stats.len();
+                eprintln!(
+                    "compare_smoke table models={rows} slots={}",
+                    self.compare.count()
+                );
+                if rows != self.compare.count() {
+                    return Err("Compare smoke: the table does not list every model".into());
+                }
+                self.ui.set_curtain(0.);
+                self.compare_smoke = Some(34);
+            }
+            Some(34) if frames.is_multiple_of(4) => {
                 self.compare_highlight = Some(true);
                 let other = (0..compare::SLOTS)
                     .find(|&s| {

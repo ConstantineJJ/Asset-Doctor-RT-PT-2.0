@@ -576,6 +576,97 @@ pub fn file_name(path: &std::path::Path) -> String {
         .collect()
 }
 
+/// ADR-0068 step 7: what the comparison table and charts show of a model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelStats {
+    pub slot: usize,
+    pub name: String,
+    pub file_bytes: u64,
+    pub vertices: usize,
+    pub triangles: usize,
+    pub draw_calls: usize,
+    pub primitives: usize,
+    pub nodes: usize,
+    /// Distinct materials among the draws (factors, textures, alpha).
+    pub materials: usize,
+    pub textures: usize,
+    pub texture_bytes: u64,
+    /// Width, height and depth of the model as imported.
+    pub size: [f32; 3],
+    pub joints: usize,
+    pub clips: usize,
+    pub morph_targets: usize,
+    /// Draws blended with alpha (glTF BLEND).
+    pub blended: usize,
+    /// Findings of «Здоровье» (None: the analysis did not run).
+    pub findings: Option<usize>,
+    pub complete: bool,
+}
+
+pub fn stats(slot: usize, asset: &PreparedAsset) -> ModelStats {
+    let document = asset.document();
+    let snapshot = asset.snapshot();
+    let texture = |t: &Option<std::sync::Arc<ad_document::Texture>>| {
+        t.as_ref().map_or(0, |t| std::sync::Arc::as_ptr(t) as usize)
+    };
+    let materials: std::collections::HashSet<_> = snapshot
+        .draws
+        .iter()
+        .map(|d| {
+            (
+                d.base_color.map(f32::to_bits),
+                d.metallic_roughness.map(f32::to_bits),
+                d.emissive_factor.map(f32::to_bits),
+                d.alpha_cutoff.map(f32::to_bits),
+                d.blend,
+                [
+                    texture(&d.color_texture),
+                    texture(&d.metallic_roughness_texture),
+                    texture(&d.normal_texture),
+                    texture(&d.occlusion_texture),
+                    texture(&d.emissive_texture),
+                ],
+            )
+        })
+        .collect();
+    let joints = document.rig().map_or(0, |rig| {
+        let mut joints: Vec<usize> = rig
+            .skins
+            .iter()
+            .flat_map(|s| s.joints.iter().map(|j| j.0))
+            .collect();
+        joints.sort_unstable();
+        joints.dedup();
+        joints.len()
+    });
+    let morph_targets = document.morphs().map_or(0, |m| {
+        m.primitives.iter().flatten().map(|p| p.targets.len()).sum()
+    });
+    let textures = document.texture_stats();
+    let b = snapshot.bounds;
+    let report = asset.diagnostics().as_ref().ok();
+    ModelStats {
+        slot,
+        name: document.name().to_owned(),
+        file_bytes: document.source().len() as u64,
+        vertices: snapshot.positions.len(),
+        triangles: snapshot.indices.len() / 3,
+        draw_calls: snapshot.draws.len(),
+        primitives: document.primitives().len(),
+        nodes: document.nodes().len(),
+        materials: materials.len(),
+        textures: textures.textures,
+        texture_bytes: textures.mip_bytes.max(textures.rgba_bytes) as u64,
+        size: [0, 1, 2].map(|k| (b.max[k] - b.min[k]).max(0.)),
+        joints,
+        clips: document.animation_clips().len(),
+        morph_targets,
+        blended: snapshot.draws.iter().filter(|d| d.blend).count(),
+        findings: report.map(|r| r.findings.len()),
+        complete: report.is_some_and(ad_analysis::Report::is_complete),
+    }
+}
+
 /// What the interface shows of Compare (built each frame).
 #[derive(Clone, Default)]
 pub struct View {
@@ -587,6 +678,8 @@ pub struct View {
     pub arrangement: Arrangement,
     pub same_height: bool,
     pub highlight: bool,
+    /// ADR-0068 step 7: the table and charts (models in slot order).
+    pub stats: Vec<ModelStats>,
 }
 #[derive(Clone, Default)]
 pub struct SlotView {
@@ -622,6 +715,7 @@ impl Compare {
             arrangement: self.arrangement,
             same_height: self.same_height,
             highlight: self.highlight,
+            stats: Vec::new(),
         }
     }
 }
@@ -855,6 +949,31 @@ mod tests {
             compare.promote(1).is_none(),
             "the Basic slot cannot be promoted"
         );
+    }
+
+    #[test]
+    fn stats_count_what_the_table_shows() {
+        let mut compare = Compare::new();
+        compare.enqueue(vec![
+            fixture("Twin_Cubes.glb"),
+            fixture("Animation_Checker.glb"),
+        ]);
+        assert!(matches!(wait(&mut compare), Polled::Added(0)));
+        assert!(matches!(wait(&mut compare), Polled::Added(1)));
+        let cubes = compare.take(0).unwrap();
+        let s = stats(0, &cubes);
+        assert_eq!(s.slot, 0);
+        assert_eq!(s.name, "Twin_Cubes.glb");
+        assert_eq!(s.vertices, cubes.snapshot().positions.len());
+        assert_eq!(s.triangles * 3, cubes.snapshot().indices.len());
+        assert_eq!(s.draw_calls, cubes.snapshot().draws.len());
+        assert!(s.file_bytes > 0 && s.materials >= 1 && s.materials <= s.draw_calls);
+        assert!(s.size.iter().all(|v| *v > 0.));
+        assert_eq!((s.clips, s.joints, s.morph_targets), (0, 0, 0));
+        assert!(s.findings.is_some() && s.complete);
+        let animated = compare.take(1).unwrap();
+        let a = stats(1, &animated);
+        assert!(a.clips > 0, "the animated fixture has clips");
     }
 
     #[test]
