@@ -300,6 +300,8 @@ struct App {
     basic_posed: bool,
     /// Smoke: the last pose shown per slot (clip, time).
     compare_shown_pose: Vec<Option<(usize, f32)>>,
+    /// ADR-0068 step 8: the Compare measurement (models, stage, timings).
+    measure: Option<Measure>,
     /// Smoke: files added to Compare after the Basic import, and its stage.
     smoke_compare: Vec<PathBuf>,
     compare_smoke: Option<u8>,
@@ -314,6 +316,50 @@ struct CompareClip {
     anchor: Option<(Instant, f32)>,
     layout: Option<Option<std::sync::Arc<ad_document::SkinLayout>>>,
 }
+
+/// ADR-0068 step 8: measurements with the owner's models (read only): load,
+/// memory, frame times in each sub-mode with and without clips, and memory
+/// over repeated removes and adds.
+struct Measure {
+    paths: Vec<PathBuf>,
+    stage: usize,
+    started: Instant,
+    phase_started: Instant,
+    last_frame: Option<(u64, Instant)>,
+    durations: Vec<f32>,
+    round: u32,
+    removed: Vec<PathBuf>,
+    /// Milliseconds spent per tick on the Compare poses and per redraw (UI,
+    /// recording, submit and present).
+    pose_ms: Vec<f32>,
+    redraw_ms: Vec<f32>,
+}
+impl Measure {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            stage: 0,
+            started: Instant::now(),
+            phase_started: Instant::now(),
+            last_frame: None,
+            durations: Vec::new(),
+            round: 0,
+            removed: Vec::new(),
+            pose_ms: Vec::new(),
+            redraw_ms: Vec::new(),
+        }
+    }
+}
+/// Frame phases: name, sub-mode, clips playing.
+const MEASURE_PHASES: [(&str, compare::SubMode, bool); 4] = [
+    ("lineup", compare::SubMode::Lineup, false),
+    ("lineup_clips", compare::SubMode::Lineup, true),
+    ("viewports_clips", compare::SubMode::Viewports, true),
+    ("free_clips", compare::SubMode::Free, true),
+];
+const MEASURE_WARMUP: usize = 30;
+const MEASURE_FRAMES: usize = 180;
+const MEASURE_ROUNDS: u32 = 3;
 
 /// ADR-0068: the Basic state put aside while Compare is open. The Basic
 /// model, its history and unsaved edits are not changed; Compare may show
@@ -913,6 +959,172 @@ impl App {
             }
         }
         Ok(())
+    }
+    /// ADR-0068 step 8: one step of the measurement; true when it is done.
+    fn advance_measure(&mut self) -> bool {
+        let Some(mut m) = self.measure.take() else {
+            return false;
+        };
+        let done = self.measure_step(&mut m);
+        self.measure = Some(m);
+        done
+    }
+    fn measure_memory(&self, label: &str) {
+        let (ws, private) = native::process_memory().unwrap_or((0, 0));
+        eprintln!(
+            "measure_memory at={label} working_set_mb={} private_mb={} compare_cpu_mb={} compare_gpu_mb={} gpu_geometry_mb={} models={}",
+            ws >> 20,
+            private >> 20,
+            self.compare.total_bytes() >> 20,
+            self.compare.total_gpu_bytes() >> 20,
+            self.renderer
+                .as_ref()
+                .map_or(0, Renderer::extra_geometry_bytes)
+                >> 20,
+            self.compare.count()
+        );
+    }
+    fn measure_step(&mut self, m: &mut Measure) -> bool {
+        let frames = self.renderer.as_ref().map_or(0, |r| r.frames);
+        // Time between frames shown (vsync caps it at the refresh rate).
+        let now = Instant::now();
+        if let Some((last, at)) = m.last_frame
+            && frames > last
+        {
+            m.durations
+                .push(now.duration_since(at).as_secs_f32() * 1000. / (frames - last) as f32);
+        }
+        if m.last_frame.is_none_or(|(last, _)| frames > last) {
+            m.last_frame = Some((frames, now));
+        }
+        if m.started.elapsed().as_secs() > 900 {
+            eprintln!("measure_timeout stage={}", m.stage);
+            return true;
+        }
+        let phases = MEASURE_PHASES.len();
+        match m.stage {
+            0 => {
+                self.measure_memory("start");
+                eprintln!("measure_start models={}", m.paths.len());
+                self.pending_drops = m.paths.clone();
+                m.phase_started = now;
+                m.stage = 1;
+            }
+            1 if self.parked.is_some() && !self.compare.is_loading() => {
+                eprintln!(
+                    "measure_loaded models={} seconds={:.1}",
+                    self.compare.count(),
+                    m.phase_started.elapsed().as_secs_f32()
+                );
+                for slot in 0..compare::SLOTS {
+                    if let Some(asset) = self.slot_asset(slot) {
+                        let s = compare::stats(slot, asset);
+                        eprintln!(
+                            "measure_model slot={slot} file_mb={:.1} vertices={} triangles={} draws={} textures={} texture_mb={:.1} joints={} clips={} name={}",
+                            s.file_bytes as f64 / 1048576.,
+                            s.vertices,
+                            s.triangles,
+                            s.draw_calls,
+                            s.textures,
+                            s.texture_bytes as f64 / 1048576.,
+                            s.joints,
+                            s.clips,
+                            s.name
+                        );
+                    }
+                }
+                self.measure_memory("loaded");
+                m.stage = 2;
+            }
+            // Each phase: set it up, warm up, then time the frames.
+            stage @ 2.. if stage < 2 + phases * 2 => {
+                let (name, submode, clips) = MEASURE_PHASES[(stage - 2) / 2];
+                if (stage - 2) % 2 == 0 {
+                    self.compare_submode = Some(submode);
+                    self.compare_play_all = Some(clips);
+                    self.compare_fit = true;
+                    m.durations.clear();
+                    m.pose_ms.clear();
+                    m.redraw_ms.clear();
+                    m.stage += 1;
+                } else if m.durations.len() >= MEASURE_WARMUP + MEASURE_FRAMES {
+                    let mut times: Vec<f32> = m.durations[MEASURE_WARMUP..].to_vec();
+                    let average = times.iter().sum::<f32>() / times.len() as f32;
+                    times.sort_by(f32::total_cmp);
+                    let p95 = times[times.len() * 95 / 100];
+                    let max = *times.last().unwrap_or(&0.);
+                    let playing = self
+                        .compare_clips
+                        .iter()
+                        .filter(|c| c.controls.playing)
+                        .count();
+                    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len().max(1) as f32;
+                    let cpu_poses = self
+                        .compare_clips
+                        .iter()
+                        .filter(|c| c.controls.playing && matches!(c.layout, Some(None)))
+                        .count();
+                    eprintln!(
+                        "measure_cost phase={name} pose_ms={:.2} redraw_ms={:.2} ticks={} redraws={} cpu_poses={cpu_poses}",
+                        mean(&m.pose_ms),
+                        mean(&m.redraw_ms),
+                        m.pose_ms.len(),
+                        m.redraw_ms.len()
+                    );
+                    eprintln!(
+                        "measure_frames phase={name} frames={} avg_ms={average:.2} p95_ms={p95:.2} max_ms={max:.2} fps={:.0} playing={playing}",
+                        times.len(),
+                        1000. / average.max(0.001)
+                    );
+                    m.stage += 1;
+                }
+            }
+            // Remove five models and add them again, three times: memory
+            // must come back, not grow.
+            stage if stage == 2 + phases * 2 => {
+                self.compare_play_all = Some(false);
+                self.compare_submode = Some(compare::SubMode::Lineup);
+                self.measure_memory("after_frames");
+                m.stage += 1;
+            }
+            stage if stage == 3 + phases * 2 => {
+                if m.round >= MEASURE_ROUNDS {
+                    self.measure_memory("end");
+                    eprintln!(
+                        "measure_done seconds={:.1}",
+                        m.started.elapsed().as_secs_f32()
+                    );
+                    return true;
+                }
+                let slots: Vec<usize> = (0..compare::SLOTS)
+                    .filter(|&s| self.compare.slots[s].is_some())
+                    .take(5)
+                    .collect();
+                m.removed = slots
+                    .iter()
+                    .filter_map(|&s| self.compare.slots[s].as_ref().and_then(|e| e.path.clone()))
+                    .collect();
+                for slot in slots {
+                    if let Err(error) = self.remove_slot(slot) {
+                        eprintln!("measure_remove_failed {error}");
+                    }
+                }
+                self.measure_memory(&format!("round{}_removed", m.round + 1));
+                self.pending_drops = std::mem::take(&mut m.removed);
+                m.stage += 1;
+            }
+            stage
+                if stage == 4 + phases * 2
+                    && !self.compare.is_loading()
+                    && self.pending_drops.is_empty() =>
+            {
+                m.round += 1;
+                self.measure_memory(&format!("round{}_added", m.round));
+                m.stage -= 1;
+            }
+            _ => {}
+        }
+        false
     }
     /// ADR-0068: a click in Compare chooses the model under the pointer —
     /// its viewport in «Вьюпорты», otherwise the nearest triangle hit.
@@ -5141,7 +5353,16 @@ impl App {
             }
         }
         self.process_compare()?;
+        let started = Instant::now();
         self.advance_compare_clips()?;
+        if let Some(m) = self.measure.as_mut() {
+            m.pose_ms.push(started.elapsed().as_secs_f32() * 1000.);
+        }
+        if self.advance_measure() {
+            self.close_requested = true;
+            self.finish(event_loop);
+            return Ok(());
+        }
         self.advance_compare_smoke()?;
         self.advance_edit_smoke()?;
         if self.smoke_queue
@@ -5607,7 +5828,12 @@ impl ApplicationHandler for App {
                         .as_ref()
                         .is_some_and(|window| window.is_minimized() != Some(true)) =>
             {
-                self.redraw()
+                let started = Instant::now();
+                let result = self.redraw();
+                if let Some(m) = self.measure.as_mut() {
+                    m.redraw_ms.push(started.elapsed().as_secs_f32() * 1000.);
+                }
+                result
             }
             _ => Ok(()),
         };
@@ -5703,6 +5929,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_queue = false;
     let mut smoke_place = false;
     let mut smoke_compare = Vec::new();
+    let mut measure_paths = Vec::new();
     let mut smoke_object = false;
     let mut smoke_input = false;
     let mut bindings_arg: Option<PathBuf> = None;
@@ -5818,6 +6045,10 @@ fn run() -> GpuResult<()> {
                 smoke_edit = true;
                 smoke_object = true;
             }
+            "--measure-compare-add" => measure_paths.push(PathBuf::from(
+                args.next()
+                    .ok_or("--measure-compare-add needs a GLB path")?,
+            )),
             "--smoke-compare-add" => smoke_compare.push(PathBuf::from(
                 args.next().ok_or("--smoke-compare-add needs a GLB path")?,
             )),
@@ -6141,6 +6372,7 @@ fn run() -> GpuResult<()> {
         compare_shown_pose: vec![None; compare::SLOTS],
         smoke_compare,
         compare_smoke: None,
+        measure: (!measure_paths.is_empty()).then(|| Measure::new(measure_paths)),
         failed_replacement_preserved: false,
         smoke_gpu_fault,
         smoke_good,
