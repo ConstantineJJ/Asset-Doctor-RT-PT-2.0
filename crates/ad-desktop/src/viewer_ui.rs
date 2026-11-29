@@ -1614,6 +1614,15 @@ impl ViewerUi {
         self.menu = None;
     }
     /// Viewport coordinates (0..1, y down) of a window position in pixels.
+    /// Window pixel of a viewport position (0..1): the inverse of
+    /// `viewport_uv` (smoke clicks).
+    pub fn viewport_pixel(&self, uv: [f32; 2]) -> (f64, f64) {
+        let scale = self.context.pixels_per_point() as f64;
+        (
+            (self.scene.min.x + uv[0] * self.scene.width()) as f64 * scale,
+            (self.scene.min.y + uv[1] * self.scene.height()) as f64 * scale,
+        )
+    }
     pub fn viewport_uv(&self, x: f64, y: f64) -> Option<[f32; 2]> {
         let scale = self.context.pixels_per_point() as f64;
         let p = egui::pos2((x / scale) as f32, (y / scale) as f32);

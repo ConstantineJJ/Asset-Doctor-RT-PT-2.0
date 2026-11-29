@@ -282,6 +282,8 @@ struct App {
     free_preview: Option<model_gizmo::Delta>,
     free_turning: Option<usize>,
     compare_free_reset: bool,
+    /// ADR-0068: picking data of the Compare models (a click chooses one).
+    compare_picks: std::collections::HashMap<u64, picking::PickData>,
     /// Smoke: files added to Compare after the Basic import, and its stage.
     smoke_compare: Vec<PathBuf>,
     compare_smoke: Option<u8>,
@@ -612,6 +614,11 @@ impl App {
     /// Makes a slot the chosen model (title, camera focus). Every Compare
     /// model is drawn; choosing one moves no GPU data.
     fn show_slot(&mut self, slot: usize) -> GpuResult<()> {
+        self.choose_slot(slot, true)
+    }
+    /// Makes a slot the chosen model; `focus` turns the camera to it (a
+    /// slot click), a click in the scene leaves the camera where it is.
+    fn choose_slot(&mut self, slot: usize, focus: bool) -> GpuResult<()> {
         if self.parked.is_none() || self.compare.shown == Some(slot) {
             return Ok(());
         }
@@ -636,7 +643,7 @@ impl App {
         if let Some((_, _, bounds, _, _)) = self
             .compare_layout()
             .into_iter()
-            .find(|entry| entry.0 == slot)
+            .find(|entry| entry.0 == slot && focus)
         {
             self.camera.fit(bounds);
         }
@@ -727,6 +734,70 @@ impl App {
                 )
             })
             .collect()
+    }
+    /// ADR-0068: a click in Compare chooses the model under the pointer —
+    /// its viewport in «Вьюпорты», otherwise the nearest triangle hit.
+    fn compare_click(&mut self, x: f64, y: f64) {
+        let slot = if self.in_viewports() {
+            self.viewport_slot_at(x, y)
+        } else {
+            self.compare_pick(x, y)
+        };
+        if let Some(slot) = slot {
+            eprintln!("compare_click slot={slot}");
+            self.free_preview = None;
+            if let Err(error) = self.choose_slot(slot, false) {
+                self.ui.set_status(format!("Compare: {error}"), true);
+            }
+        }
+    }
+    /// The Compare model hit first by the pointer's ray (each model's own
+    /// triangles, seen where it stands).
+    fn compare_pick(&mut self, x: f64, y: f64) -> Option<usize> {
+        let uv = self.ui.viewport_uv(x, y)?;
+        let (w, h) = self.last_view;
+        let (origin, direction) = picking::ray(&self.camera, uv, w, h)?;
+        let models: Vec<(
+            usize,
+            ad_document::DocumentId,
+            std::sync::Arc<ad_document::GeometrySnapshot>,
+            ad_render_vulkan::renderer::ScenePlace,
+        )> = self
+            .compare_layout()
+            .into_iter()
+            .filter_map(|(slot, id, _, place, _)| {
+                self.slot_snapshot(slot)
+                    .map(|snapshot| (slot, id, snapshot, place))
+            })
+            .collect();
+        let mut best: Option<(usize, f32)> = None;
+        for (slot, id, snapshot, place) in models {
+            let data = self
+                .compare_picks
+                .entry(id.0)
+                .or_insert_with(|| picking::PickData::new(&snapshot));
+            // The ray in the model's own frame (same t as in the scene).
+            let (s, c) = place.yaw.sin_cos();
+            let back = |v: glam::Vec3| glam::Vec3::new(c * v.x - s * v.z, v.y, s * v.x + c * v.z);
+            let local_origin = back((origin - glam::Vec3::from_array(place.offset)) / place.scale);
+            let local_direction = back(direction / place.scale);
+            if let Some((_, t)) =
+                picking::pick(&snapshot, data, local_origin, local_direction, |_| false)
+                && best.is_none_or(|b| t < b.1)
+            {
+                best = Some((slot, t));
+            }
+        }
+        best.map(|b| b.0)
+    }
+    /// The snapshot of a slot's model, wherever it is kept.
+    fn slot_snapshot(&self, slot: usize) -> Option<std::sync::Arc<ad_document::GeometrySnapshot>> {
+        let asset = match &self.compare.slots.get(slot)?.as_ref()?.holder {
+            compare::Holder::Basic => self.basic_asset(),
+            compare::Holder::Loaded(Some(asset)) => Some(asset.as_ref()),
+            compare::Holder::Loaded(None) => self.current.as_ref(),
+        }?;
+        Some(asset.snapshot().clone())
     }
     fn in_free(&self) -> bool {
         self.parked.is_some() && self.compare.submode == compare::SubMode::Free
@@ -962,6 +1033,9 @@ impl App {
             .find(|m| m.0 == slot)
             .map(|m| m.1);
         if self.compare.remove(slot) {
+            if let Some(document) = document {
+                self.compare_picks.remove(&document.0);
+            }
             if let (Some(document), Some(renderer)) = (document, self.renderer.as_mut()) {
                 renderer.remove_extra_scene(document)?;
             }
@@ -994,6 +1068,8 @@ impl App {
         let renderer = self.renderer.as_mut().ok_or("No renderer for Basic")?;
         renderer.set_scene_places(Some(Default::default()), &[]);
         renderer.clear_extra_scenes()?;
+        self.compare_picks.clear();
+        self.camera.reach_bounds(None);
         match self.current.as_ref() {
             Some(asset) => {
                 let tag = (asset.document().id(), asset.document().revision());
@@ -1202,6 +1278,33 @@ impl App {
                 );
                 if !ok {
                     return Err("Compare smoke: the free gizmo drag was not applied".into());
+                }
+                // A click on another model in the scene chooses it, the
+                // camera stays where it is.
+                let (w, h) = self.last_view;
+                // Aimed at the centre of the model's first part (a model's
+                // box centre can be empty space between its parts).
+                let target = self
+                    .compare_layout()
+                    .into_iter()
+                    .find(|m| Some(m.0) != self.compare.shown)
+                    .and_then(|(slot, _, _, place, _)| {
+                        let snapshot = self.slot_snapshot(slot)?;
+                        let (lo, hi) = *picking::draw_bounds(&snapshot).first()?;
+                        let centre = place.apply(((lo + hi) * 0.5).to_array());
+                        Some((slot, self.camera.project(centre, w, h)?))
+                    });
+                if let Some((slot, uv)) = target {
+                    let (x, y) = self.ui.viewport_pixel(uv);
+                    let picked = self.compare_pick(x, y);
+                    self.compare_click(x, y);
+                    eprintln!(
+                        "compare_smoke click expected={slot} picked={picked:?} chosen={:?}",
+                        self.compare.shown
+                    );
+                    if picked != Some(slot) || self.compare.shown != Some(slot) {
+                        return Err("Compare smoke: a click did not choose the model".into());
+                    }
                 }
                 self.compare_submode = Some(compare::SubMode::Lineup);
                 self.compare_smoke = Some(7);
@@ -4000,6 +4103,10 @@ impl App {
         } else {
             None
         };
+        // The far plane reaches every model and the floor, also when the
+        // camera is focused on one of them (owner 2026-11-29: the cut line).
+        self.camera
+            .reach_bounds(compare_bounds.filter(|_| !viewports_on));
         let renderer = self.renderer.as_mut().expect("Drawable renderer checked");
         renderer.set_outline(outline);
         let (width, height) = frame.scene.map_or((1, 1), |r| (r.width, r.height));
@@ -4805,7 +4912,7 @@ impl ApplicationHandler for App {
                             // Ctrl on an object or anything on empty space: a
                             // click changes the selection, a drag draws a box.
                             _ => {
-                                if let Some(start) = self.cursor {
+                                if let Some(start) = self.cursor.filter(|_| self.parked.is_none()) {
                                     self.marquee = Some(Marquee {
                                         start,
                                         now: start,
@@ -4851,7 +4958,10 @@ impl ApplicationHandler for App {
                     } else if let (Some((px, py)), Some((x, y))) = (self.press.take(), self.cursor)
                         && (px - x).hypot(py - y) < 5.
                     {
-                        if self.press_mods.ctrl || self.press_mods.shift {
+                        if self.parked.is_some() {
+                            // ADR-0068: a click on a model chooses it.
+                            self.compare_click(x, y);
+                        } else if self.press_mods.ctrl || self.press_mods.shift {
                             self.modified_click(x, y);
                         } else {
                             let picked = self.pick_at(x, y);
@@ -5509,6 +5619,7 @@ fn run() -> GpuResult<()> {
         free_preview: None,
         free_turning: None,
         compare_free_reset: false,
+        compare_picks: std::collections::HashMap::new(),
         smoke_compare,
         compare_smoke: None,
         failed_replacement_preserved: false,
