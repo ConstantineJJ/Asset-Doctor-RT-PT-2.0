@@ -4,6 +4,7 @@
 //! the viewport's top-left corner and Undo/Redo in its bottom-right corner.
 use super::{Actions, HealthPage, Tab, TopMenu, ViewerUi};
 use crate::diagnostic_ui::triangle;
+use crate::hint::Hint;
 use crate::icons::Icon;
 use crate::imports::PreparedAsset;
 use ad_render_vulkan::lighting::{ShadingMode, ViewLighting};
@@ -13,8 +14,14 @@ const DOWN: egui::Vec2 = egui::vec2(0., 1.);
 const UP: egui::Vec2 = egui::vec2(0., -1.);
 const RIGHT: egui::Vec2 = egui::vec2(1., 0.);
 const LAMP_ON: Color32 = Color32::from_rgb(255, 210, 60);
-/// Side of the icons on top-bar buttons and tabs (ADR-0068 §7).
-const ICON: f32 = 22.;
+/// Side of the icons on top-bar buttons (owner 2026-11-29: twice the first
+/// size) and on the right-block tabs (ADR-0068 §7).
+const ICON: f32 = 40.;
+const TAB_ICON: f32 = 22.;
+/// Height of the top bar (room for the large icons).
+pub(crate) const TOP_BAR: f32 = 60.;
+/// Height of the top-bar buttons.
+const TOP_BUTTON: f32 = 48.;
 /// Height of the light grey tool strip under the top bar.
 const STRIP_HEIGHT: f32 = 26.;
 /// Colour marks of the Work-Tree (and fixed outline colours): red, orange,
@@ -51,7 +58,8 @@ pub(crate) const OUTLINE_COLORS: [[u8; 3]; 18] = [
     [255, 255, 255], // white
 ];
 /// View menus of the top bar, left to right (ADR-0045 amendment).
-const VIEW_MENUS: [(TopMenu, &str, &str); 9] = [
+/// Owner 2026-11-29: «Освещение» lives inside «Окружение».
+const VIEW_MENUS: [(TopMenu, &str, &str); 8] = [
     (TopMenu::View, "Вид", "Вид"),
     (
         TopMenu::Shading,
@@ -59,13 +67,27 @@ const VIEW_MENUS: [(TopMenu, &str, &str); 9] = [
         "Шейдинг",
     ),
     (TopMenu::Grid, "Сетка и помощники", "Сетка"),
-    (TopMenu::Light, "Освещение", "Освещение"),
     (TopMenu::Lamp, "Лампа", "Лампа"),
     (TopMenu::Exposure, "Экспозиция и сила света", "Экспозиция"),
     (TopMenu::Scene, "Сцена", "Сцена"),
-    (TopMenu::Sky, "Окружение", "Окружение"),
+    (TopMenu::Sky, "Окружение и освещение", "Окружение"),
     (TopMenu::Model, "Модель", "Модель"),
 ];
+
+/// ADR-0068 §7: the owner's icon of a top-bar menu.
+fn menu_icon(menu: TopMenu) -> Option<Icon> {
+    Some(match menu {
+        TopMenu::Settings => Icon::Settings,
+        TopMenu::View => Icon::View,
+        TopMenu::Shading => Icon::Shading,
+        TopMenu::Grid => Icon::Retopology,
+        TopMenu::Lamp => Icon::Lighting,
+        TopMenu::Exposure => Icon::Exposure,
+        TopMenu::Scene => Icon::GridFloor,
+        TopMenu::Sky => Icon::Environment,
+        TopMenu::Model => Icon::Model,
+    })
+}
 
 impl ViewerUi {
     pub(super) fn top_bar(
@@ -87,22 +109,35 @@ impl ViewerUi {
             self.model_gizmo_rects.clear();
         }
         egui::Panel::top("tools")
-            .exact_size(48.)
+            .exact_size(TOP_BAR)
             .resizable(false)
             .show(root, |ui| {
                 ui.horizontal_centered(|ui| {
                     if width >= 260. {
-                        ui.label(
-                            RichText::new("✚")
-                                .size(23.)
-                                .color(Color32::from_rgb(240, 68, 78)),
-                        );
+                        // Owner 2026-11-29: the energy shield instead of «✚».
+                        match self.icons.image(Icon::Shield, ICON) {
+                            Some(image) => {
+                                ui.add(image).hint("Asset Doctor RT-PT");
+                            }
+                            None => {
+                                ui.label(
+                                    RichText::new("✚")
+                                        .size(23.)
+                                        .color(Color32::from_rgb(240, 68, 78)),
+                                );
+                            }
+                        }
                     }
                     if width > 1850. {
                         ui.strong("ASSET DOCTOR");
                         ui.separator();
                     }
-                    let _ = self.menu_button(ui, TopMenu::Settings, "Настройки");
+                    if self.icons.texture(Icon::Settings).is_some() {
+                        self.menu_button(ui, TopMenu::Settings, "")
+                            .hint("Настройки");
+                    } else {
+                        let _ = self.menu_button(ui, TopMenu::Settings, "Настройки");
+                    }
                     ui.separator();
                     let idle = !loading && self.edit.busy.is_none();
                     // ADR-0068: nothing is saved in Compare.
@@ -111,9 +146,9 @@ impl ViewerUi {
                         let overwrite = ui
                             .add_enabled(
                                 idle && self.edit.can_overwrite && self.edit.dirty,
-                                egui::Button::new("Сохранить"),
+                                self.file_button(Icon::Save, "Сохранить", width),
                             )
-                            .on_hover_text("Перезаписать рабочий файл проверенной версией · Ctrl+S. Первый раз спрашивает подтверждение; если файл изменён другой программой, перезаписи не будет.");
+                            .hint("Перезаписать рабочий файл проверенной версией · Ctrl+S. Первый раз спрашивает подтверждение; если файл изменён другой программой, перезаписи не будет.");
                         #[cfg(test)]
                         {
                             self.overwrite_rect = overwrite.rect;
@@ -121,7 +156,7 @@ impl ViewerUi {
                         actions.save |= overwrite.clicked();
                         let save = ui
                             .add_enabled(idle && self.edit.can_save, self.file_button(Icon::Export, "Сохранить копию…", width))
-                            .on_hover_text("Сохранить копию… — проверенная копия GLB в новый файл · Ctrl+Shift+S. Существующие файлы не перезаписываются; после сохранения можно сделать копию рабочим файлом.");
+                            .hint("Сохранить копию… — проверенная копия GLB в новый файл · Ctrl+Shift+S. Существующие файлы не перезаписываются; после сохранения можно сделать копию рабочим файлом.");
                         #[cfg(test)]
                         {
                             self.save_rect = save.rect;
@@ -130,7 +165,7 @@ impl ViewerUi {
                     }
                     let open = ui
                         .add(self.file_button(Icon::Import, "Открыть…", width))
-                        .on_hover_text("Открыть… — GLB-модель · Ctrl+O");
+                        .hint("Открыть… — GLB-модель · Ctrl+O");
                     #[cfg(test)]
                     {
                         self.open_rect = open.rect;
@@ -140,7 +175,7 @@ impl ViewerUi {
                     self.mode_buttons(ui, actions);
                     if self.edit.dirty && width >= 900. && basic {
                         ui.colored_label(Color32::from_rgb(255, 190, 120), "* не сохранено")
-                            .on_hover_text("Есть правки, которых нет ни в исходном файле, ни в последней проверенной копии.");
+                            .hint("Есть правки, которых нет ни в исходном файле, ни в последней проверенной копии.");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if width >= 1400.
@@ -148,9 +183,13 @@ impl ViewerUi {
                             && ui
                                 .add_enabled(
                                     !loading && !read_only,
-                                    egui::Button::new("Очередь ремонтов…"),
+                                    match self.icons.image(Icon::Queue, ICON) {
+                                        Some(image) => egui::Button::image(image)
+                                            .min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON)),
+                                        None => egui::Button::new("Очередь ремонтов…"),
+                                    },
                                 )
-                                .on_hover_text("Выполнить все доступные ремонты по очереди с проверкой после каждого шага.")
+                                .hint("Очередь ремонтов — выполнить все доступные ремонты по очереди с проверкой после каждого шага.")
                                 .clicked()
                         {
                             self.show_queue = true;
@@ -171,8 +210,13 @@ impl ViewerUi {
     /// (name on hover).
     fn file_button(&self, icon: Icon, label: &str, width: f32) -> egui::Button<'static> {
         match self.icons.image(icon, ICON) {
-            Some(image) if width < 2000. => egui::Button::image(image),
-            _ => self.icons.button(icon, ICON, label.to_owned()),
+            Some(image) if width < 2000. => {
+                egui::Button::image(image).min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON))
+            }
+            _ => self
+                .icons
+                .button(icon, ICON, label.to_owned())
+                .min_size(egui::vec2(0., TOP_BUTTON)),
         }
     }
 
@@ -199,14 +243,14 @@ impl ViewerUi {
             if menu == TopMenu::Sky {
                 self.skybox_button(ui);
             }
-            // ADR-0068 §7: «Сетка» is the retopology icon (name on hover).
-            if menu == TopMenu::Grid && self.icons.texture(Icon::Retopology).is_some() {
-                self.menu_button(ui, menu, "").on_hover_text(label);
+            // ADR-0068 §7: menus with an icon show only it (name on hover).
+            if menu_icon(menu).is_some_and(|icon| self.icons.texture(icon).is_some()) {
+                self.menu_button(ui, menu, "").hint(label);
                 continue;
             }
             let response = self.menu_button(ui, menu, if short { brief } else { label });
             if short && brief != label {
-                response.on_hover_text(label);
+                response.hint(label);
             }
         }
         self.menu_group_width = start - ui.available_rect_before_wrap().right();
@@ -215,9 +259,13 @@ impl ViewerUi {
     /// «SkyBox» opens or closes the SkyBox window (and lists its folder the
     /// first time).
     fn skybox_button(&mut self, ui: &mut egui::Ui) {
+        let button = match self.icons.image(Icon::Skybox, ICON) {
+            Some(image) => egui::Button::image(image).selected(self.show_skybox),
+            None => egui::Button::selectable(self.show_skybox, "SkyBox"),
+        };
         let response = ui
-            .add(egui::Button::selectable(self.show_skybox, "SkyBox").min_size(egui::vec2(0., 28.)))
-            .on_hover_text("Выбор панорамы-фона с превью (PNG/JPEG/HDR), поворот и качество.");
+            .add(button.min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON)))
+            .hint("Выбор панорамы-фона с превью (PNG/JPEG/HDR), поворот и качество.");
         #[cfg(test)]
         {
             self.skybox_button_rect = response.rect;
@@ -246,11 +294,12 @@ impl ViewerUi {
     /// A top-bar button with a filled triangle that opens its menu.
     fn menu_button(&mut self, ui: &mut egui::Ui, menu: TopMenu, label: &str) -> egui::Response {
         let open = self.menu == Some(menu);
-        let button = match (label.is_empty(), self.icons.image(Icon::Retopology, ICON)) {
+        let image = menu_icon(menu).and_then(|icon| self.icons.image(icon, ICON));
+        let button = match (label.is_empty(), image) {
             (true, Some(image)) => egui::Button::image_and_text(image, "    ").selected(open),
             _ => egui::Button::selectable(open, format!("{label}      ")),
         };
-        let response = ui.add(button.min_size(egui::vec2(0., 28.)));
+        let response = ui.add(button.min_size(egui::vec2(0., TOP_BUTTON)));
         let color = ui.visuals().strong_text_color();
         triangle(
             ui.painter(),
@@ -276,7 +325,8 @@ impl ViewerUi {
     /// The amoeba: object outline on/off (Tab). Coloured like the outline
     /// (several colours for the dynamic contrast), grey when off.
     fn amoeba_switch(&mut self, ui: &mut egui::Ui) {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(30., 30.), egui::Sense::click());
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(TOP_BUTTON, TOP_BUTTON), egui::Sense::click());
         #[cfg(test)]
         {
             self.amoeba_rect = rect;
@@ -285,45 +335,63 @@ impl ViewerUi {
         if response.hovered() {
             painter.rect_filled(rect, 5., ui.visuals().widgets.hovered.weak_bg_fill);
         }
-        let c = rect.center();
-        let n = 28;
-        let points: Vec<egui::Pos2> = (0..n)
-            .map(|i| {
-                let a = i as f32 / n as f32 * std::f32::consts::TAU;
-                let r = 9. + 1.8 * (3. * a).sin() + 1.1 * (5. * a + 1.).cos();
-                c + egui::vec2(a.cos(), a.sin()) * r
-            })
-            .collect();
-        let fixed = self
-            .outline_color
-            .map(|i| OUTLINE_COLORS[i % OUTLINE_COLORS.len()]);
-        if self.outline_on {
-            let fill = fixed.map_or(
-                Color32::from_rgba_unmultiplied(255, 255, 255, 40),
-                |[r, g, b]| Color32::from_rgba_unmultiplied(r, g, b, 70),
-            );
-            painter.add(egui::Shape::convex_polygon(
-                points.clone(),
-                fill,
-                egui::Stroke::NONE,
-            ));
-        }
-        // Dashed outline: every other segment; the dynamic mode cycles colours.
-        for i in (0..n).step_by(2) {
-            let color = match (self.outline_on, fixed) {
-                (false, _) => ui.visuals().weak_text_color(),
+        // ADR-0068 §7: the owner's outline icon, tinted with the fixed outline
+        // colour, grey when off; the painted amoeba is the fallback.
+        if let Some(image) = self.icons.image(Icon::Outline, ICON) {
+            let tint = match (
+                self.outline_on,
+                self.outline_color
+                    .map(|i| OUTLINE_COLORS[i % OUTLINE_COLORS.len()]),
+            ) {
+                (false, _) => Color32::from_rgba_unmultiplied(150, 150, 150, 150),
                 (true, Some([r, g, b])) => Color32::from_rgb(r, g, b),
-                (true, None) => {
-                    let [r, g, b] = MARK_COLORS[(i / 2) % MARK_COLORS.len()];
-                    Color32::from_rgb(r, g, b)
-                }
+                (true, None) => Color32::WHITE,
             };
-            painter.line_segment(
-                [points[i], points[(i + 1) % n]],
-                egui::Stroke::new(1.8, color),
+            image.tint(tint).paint_at(
+                ui,
+                egui::Rect::from_center_size(rect.center(), egui::vec2(ICON, ICON)),
             );
+        } else {
+            let c = rect.center();
+            let n = 28;
+            let points: Vec<egui::Pos2> = (0..n)
+                .map(|i| {
+                    let a = i as f32 / n as f32 * std::f32::consts::TAU;
+                    let r = 9. + 1.8 * (3. * a).sin() + 1.1 * (5. * a + 1.).cos();
+                    c + egui::vec2(a.cos(), a.sin()) * r
+                })
+                .collect();
+            let fixed = self
+                .outline_color
+                .map(|i| OUTLINE_COLORS[i % OUTLINE_COLORS.len()]);
+            if self.outline_on {
+                let fill = fixed.map_or(
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 40),
+                    |[r, g, b]| Color32::from_rgba_unmultiplied(r, g, b, 70),
+                );
+                painter.add(egui::Shape::convex_polygon(
+                    points.clone(),
+                    fill,
+                    egui::Stroke::NONE,
+                ));
+            }
+            // Dashed outline: every other segment; the dynamic mode cycles colours.
+            for i in (0..n).step_by(2) {
+                let color = match (self.outline_on, fixed) {
+                    (false, _) => ui.visuals().weak_text_color(),
+                    (true, Some([r, g, b])) => Color32::from_rgb(r, g, b),
+                    (true, None) => {
+                        let [r, g, b] = MARK_COLORS[(i / 2) % MARK_COLORS.len()];
+                        Color32::from_rgb(r, g, b)
+                    }
+                };
+                painter.line_segment(
+                    [points[i], points[(i + 1) % n]],
+                    egui::Stroke::new(1.8, color),
+                );
+            }
         }
-        let response = response.on_hover_text(if self.outline_on {
+        let response = response.hint(if self.outline_on {
             "Контур объектов включён (Tab): пунктир — под курсором, сплошной — выбранный. Цвет — в «Настройках»."
         } else {
             "Контур объектов выключен (Tab)."
@@ -335,7 +403,8 @@ impl ViewerUi {
 
     /// Yellow lamp: the lamp shines; grey and black: it is off. Click toggles.
     fn lamp_switch(&mut self, ui: &mut egui::Ui) {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(30., 30.), egui::Sense::click());
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(TOP_BUTTON, TOP_BUTTON), egui::Sense::click());
         #[cfg(test)]
         {
             self.lamp_switch_rect = rect;
@@ -345,7 +414,7 @@ impl ViewerUi {
         if response.hovered() {
             painter.rect_filled(rect, 5., ui.visuals().widgets.hovered.weak_bg_fill);
         }
-        if let Some(image) = self.icons.image(Icon::Lamp, 26.) {
+        if let Some(image) = self.icons.image(Icon::Sun, ICON) {
             // ADR-0068 §7: the owner's lamp; dimmed and grey when off.
             let tint = if on {
                 Color32::WHITE
@@ -354,7 +423,7 @@ impl ViewerUi {
             };
             image.tint(tint).paint_at(
                 ui,
-                egui::Rect::from_center_size(rect.center(), egui::vec2(26., 26.)),
+                egui::Rect::from_center_size(rect.center(), egui::vec2(ICON, ICON)),
             );
         } else {
             let c = rect.center() - egui::vec2(0., 3.);
@@ -389,7 +458,7 @@ impl ViewerUi {
                 egui::Stroke::new(1., Color32::from_rgb(90, 90, 95)),
             );
         }
-        let response = response.on_hover_text(if on {
+        let response = response.hint(if on {
             "Лампа включена. Нажмите, чтобы выключить (останутся заполнение и свет окружения)."
         } else {
             "Лампа выключена. Нажмите, чтобы включить."
@@ -432,11 +501,14 @@ impl ViewerUi {
                             TopMenu::View => self.view_menu(ui),
                             TopMenu::Shading => self.shading_menu(ui),
                             TopMenu::Grid => self.grid_menu(ui),
-                            TopMenu::Light => self.light_menu(ui),
                             TopMenu::Lamp => self.lamp_menu(ui, actions),
                             TopMenu::Exposure => self.exposure_menu(ui),
                             TopMenu::Scene => self.scene_menu(ui),
-                            TopMenu::Sky => self.sky_menu(ui),
+                            TopMenu::Sky => {
+                                self.sky_menu(ui);
+                                ui.separator();
+                                self.light_menu(ui);
+                            }
                             TopMenu::Model => self.model_menu(ui, asset, actions),
                         }
                     });
@@ -479,7 +551,7 @@ impl ViewerUi {
         Self::heading(ui, "Справка");
         if ui
             .button("Справка…")
-            .on_hover_text("Клавиши, мышь и что где находится · H")
+            .hint("Клавиши, мышь и что где находится · H")
             .clicked()
         {
             self.help = true;
@@ -490,12 +562,12 @@ impl ViewerUi {
         ui.horizontal(|ui| {
             use super::WindowMode as W;
             ui.selectable_value(&mut self.window_mode, W::Normal, "Окно")
-                .on_hover_text("Обычное окно");
+                .hint("Обычное окно");
             ui.selectable_value(&mut self.window_mode, W::Fullscreen, "Полный экран")
-                .on_hover_text("Без рамки поверх всего · F11 — переключить, Esc — вернуть окно");
+                .hint("Без рамки поверх всего · F11 — переключить, Esc — вернуть окно");
         });
         ui.checkbox(&mut self.frameless, "Окно без рамки и заголовка (F1)")
-            .on_hover_text("Убирает рамку и верхнюю полосу с кнопками свернуть/развернуть/закрыть; F1 — вернуть.");
+            .hint("Убирает рамку и верхнюю полосу с кнопками свернуть/развернуть/закрыть; F1 — вернуть.");
         self.ui_scale_controls(ui);
         ui.separator();
         Self::heading(ui, "Анимация");
@@ -503,14 +575,14 @@ impl ViewerUi {
             &mut self.autoplay,
             "Запускать первый клип при открытии модели",
         )
-        .on_hover_text("Модель с анимацией сразу проигрывает свой первый клип; Пробел — пауза.");
+        .hint("Модель с анимацией сразу проигрывает свой первый клип; Пробел — пауза.");
         ui.separator();
         Self::heading(ui, "Обновления");
         self.update_settings(ui, actions);
         ui.separator();
         let exit = ui
             .button("Выход")
-            .on_hover_text("Закрыть программу; о несохранённых правках будет вопрос");
+            .hint("Закрыть программу; о несохранённых правках будет вопрос");
         #[cfg(test)]
         {
             self.exit_rect = exit.rect;
@@ -533,7 +605,7 @@ impl ViewerUi {
                         .suffix(" %")
                         .text("Масштаб интерфейса"),
                 )
-                .on_hover_text("Размер текста, кнопок и панелей · колёсико — шаг 5 %");
+                .hint("Размер текста, кнопок и панелей · колёсико — шаг 5 %");
             crate::accent::wheel_value(ui, &response, &mut percent, 5., 75.0..=200.0);
             if ui
                 .add_enabled(percent != 100., egui::Button::new("100 %"))
@@ -556,7 +628,7 @@ impl ViewerUi {
                     .suffix(" px")
                     .text("Толщина"),
             )
-            .on_hover_text("Толщина линии контура в пикселях экрана: 1–32 · колёсико — шаг 1.");
+            .hint("Толщина линии контура в пикселях экрана: 1–32 · колёсико — шаг 1.");
         crate::accent::wheel_value(
             ui,
             &width,
@@ -565,7 +637,7 @@ impl ViewerUi {
             ad_render_vulkan::outline::WIDTHS,
         );
         ui.radio_value(&mut self.outline_color, None, "Динамический контраст")
-            .on_hover_text("Линия инвертирует то, что под ней: видна на любом фоне.");
+            .hint("Линия инвертирует то, что под ней: видна на любом фоне.");
         ui.label("Цвет:");
         for row in OUTLINE_COLORS.chunks(9).enumerate() {
             ui.horizontal(|ui| {
@@ -610,7 +682,7 @@ impl ViewerUi {
             ),
         ] {
             ui.radio_value(&mut self.surface, surface, surface.label())
-                .on_hover_text(hint);
+                .hint(hint);
         }
         ui.weak("Только вид: файл не меняется.");
         ui.separator();
@@ -621,7 +693,7 @@ impl ViewerUi {
             &mut self.wireframe,
             format!("Каркас (топологическая сетка) · {wire}"),
         )
-        .on_hover_text("Рёбра треугольников поверх модели.");
+        .hint("Рёбра треугольников поверх модели.");
     }
 
     fn view_menu(&mut self, ui: &mut egui::Ui) {
@@ -654,35 +726,33 @@ impl ViewerUi {
                 }
             })
             .response
-            .on_hover_text("Что показывать на модели: обычное освещение или один канал данных (нормали, UV, карты материала). Только вид · колёсико — соседний.");
+            .hint("Что показывать на модели: обычное освещение или один канал данных (нормали, UV, карты материала). Только вид · колёсико — соседний.");
         let all = ad_render_vulkan::lighting::Channel::ALL;
         let at = all.iter().position(|c| *c == self.channel).unwrap_or(0);
         self.channel = all[crate::accent::wheel_choice(ui, &channel, at, all.len())];
         ui.checkbox(&mut self.textures, "Базовые текстуры")
-            .on_hover_text(
-                "Включить выборку встроенных PNG/JPEG. Исходные материалы не изменяются.",
-            );
+            .hint("Включить выборку встроенных PNG/JPEG. Исходные материалы не изменяются.");
         let pbr = self.lighting.mode == ShadingMode::DirectPbr;
         if !pbr {
             ui.weak("Карты материала действуют в режиме PBR.");
         }
         ui.add_enabled_ui(pbr, |ui| {
-            let _maps = ui.checkbox(&mut self.mr_maps, "Карты металла/шероховатости").on_hover_text("Включить карты параметров материала. Не зависит от переключателя базовых текстур; исходник не изменяется.");
+            let _maps = ui.checkbox(&mut self.mr_maps, "Карты металла/шероховатости").hint("Включить карты параметров материала. Не зависит от переключателя базовых текстур; исходник не изменяется.");
             #[cfg(test)]
             {
                 self.mr_maps_rect = _maps.rect;
             }
-            let _normal = ui.checkbox(&mut self.normal_maps, "Карты нормалей").on_hover_text("Детали поверхности из линейной RGB-карты. Источник и геометрия не изменяются.");
+            let _normal = ui.checkbox(&mut self.normal_maps, "Карты нормалей").hint("Детали поверхности из линейной RGB-карты. Источник и геометрия не изменяются.");
             #[cfg(test)]
             {
                 self.normal_maps_rect = _normal.rect;
             }
-            let _ao = ui.checkbox(&mut self.ao_maps, "Окклюзия · AO").on_hover_text("Затемнение заполняющего света из карты материала. Направленный свет не меняется.");
+            let _ao = ui.checkbox(&mut self.ao_maps, "Окклюзия · AO").hint("Затемнение заполняющего света из карты материала. Направленный свет не меняется.");
             #[cfg(test)]
             {
                 self.ao_maps_rect = _ao.rect;
             }
-            let _emission = ui.checkbox(&mut self.emission, "Свечение").on_hover_text("Собственный цвет поверхности из материала и карты. Без ореола и освещения соседних объектов.");
+            let _emission = ui.checkbox(&mut self.emission, "Свечение").hint("Собственный цвет поверхности из материала и карты. Без ореола и освещения соседних объектов.");
             #[cfg(test)]
             {
                 self.emission_rect = _emission.rect;
@@ -695,17 +765,17 @@ impl ViewerUi {
             self.wireframe_supported,
             egui::Checkbox::new(&mut self.wireframe, "Топологическая сетка (каркас)"),
         )
-        .on_hover_text("Рёбра треугольников поверх модели.")
-        .on_disabled_hover_text("Видеокарта не поддерживает отрисовку линиями (fillModeNonSolid).");
-        ui.checkbox(&mut self.show_axes, "Оси").on_hover_text("Мировые оси из начала координат: X красная, Y зелёная, Z синяя; отрицательные половины тусклее.");
-        ui.checkbox(&mut self.show_bounds, "Габариты").on_hover_text("Ограничивающий бокс модели и её размеры (ширина x высота x глубина, в единицах файла).");
-        ui.checkbox(&mut self.skeleton_on, "Скелет").on_hover_text("Кости и суставы скина поверх модели в текущей позе. Клик по суставу выбирает его во вкладке Rigging.");
+        .hint("Рёбра треугольников поверх модели.")
+        .disabled_hint("Видеокарта не поддерживает отрисовку линиями (fillModeNonSolid).");
+        ui.checkbox(&mut self.show_axes, "Оси").hint("Мировые оси из начала координат: X красная, Y зелёная, Z синяя; отрицательные половины тусклее.");
+        ui.checkbox(&mut self.show_bounds, "Габариты").hint("Ограничивающий бокс модели и её размеры (ширина x высота x глубина, в единицах файла).");
+        ui.checkbox(&mut self.skeleton_on, "Скелет").hint("Кости и суставы скина поверх модели в текущей позе. Клик по суставу выбирает его во вкладке Rigging.");
     }
 
     fn light_menu(&mut self, ui: &mut egui::Ui) {
         let pbr = self.lighting.mode == ShadingMode::DirectPbr;
         Self::heading(ui, "Тени");
-        ui.checkbox(&mut self.shadows, "Тени").on_hover_text(
+        ui.checkbox(&mut self.shadows, "Тени").hint(
             "Тень от лампы на модели и на полу. Только вид; при выключенной лампе теней нет.",
         );
         let strength = ui.add_enabled(
@@ -719,15 +789,15 @@ impl ViewerUi {
             ui.weak("Действует в режиме PBR (меню «Вид»).");
         }
         ui.add_enabled_ui(pbr, |ui| {
-            ui.checkbox(&mut self.environment_light, "Свет окружения").on_hover_text("С показанной панорамой (скайбокс PNG/JPEG или HDR) модель освещается ею целиком: рассеянный свет и отражения с учётом шероховатости (IBL). Без панорамы — приближение цветами выбранного окружения (небо сверху, земля снизу).");
+            ui.checkbox(&mut self.environment_light, "Свет окружения").hint("С показанной панорамой (скайбокс PNG/JPEG или HDR) модель освещается ею целиком: рассеянный свет и отражения с учётом шероховатости (IBL). Без панорамы — приближение цветами выбранного окружения (небо сверху, земля снизу).");
             let range = 0.0..=ad_render_vulkan::sky::EnvironmentLight::MAX_STRENGTH;
             let strength = ui.add_enabled(self.environment_light, egui::Slider::new(&mut self.environment_strength, range.clone()).text("Сила"));
             crate::accent::wheel_value(ui, &strength, &mut self.environment_strength, 0.1, range);
         });
         ui.separator();
-        let reset = ui.button("Сбросить освещение").on_hover_text(
-            "Лампа, экспозиция, основной свет и заполнение — по умолчанию, режим PBR.",
-        );
+        let reset = ui
+            .button("Сбросить освещение")
+            .hint("Лампа, экспозиция, основной свет и заполнение — по умолчанию, режим PBR.");
         #[cfg(test)]
         {
             self.reset_lighting_rect = reset.rect;
@@ -742,10 +812,10 @@ impl ViewerUi {
 
     fn lamp_menu(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
         ui.checkbox(&mut self.lighting.enabled, "Лампа включена")
-            .on_hover_text("Выключенная лампа не светит; остаются заполнение и свет окружения.");
+            .hint("Выключенная лампа не светит; остаются заполнение и свет окружения.");
         let kelvin = ui
             .add(egui::Slider::new(&mut self.lamp_kelvin, 1500.0..=10000.0).text("Температура, K"))
-            .on_hover_text("Цветовая температура лампы: меньше — теплее, больше — холоднее · колёсико — шаг 100 K.");
+            .hint("Цветовая температура лампы: меньше — теплее, больше — холоднее · колёсико — шаг 100 K.");
         if kelvin.changed()
             | crate::accent::wheel_value(ui, &kelvin, &mut self.lamp_kelvin, 100., 1500.0..=10000.0)
         {
@@ -754,13 +824,13 @@ impl ViewerUi {
         ui.horizontal(|ui| {
             ui.label("Цвет лампы");
             ui.color_edit_button_rgb(&mut self.lighting.color);
-            ui.checkbox(&mut self.lamp_icon, "Значок лампы").on_hover_text("Значок лампы во вьюпорте: тяните его или его стрелки, чтобы повернуть свет; правая кнопка — меню.");
+            ui.checkbox(&mut self.lamp_icon, "Значок лампы").hint("Значок лампы во вьюпорте: тяните его или его стрелки, чтобы повернуть свет; правая кнопка — меню.");
         });
         let distance = ui.add(
             egui::Slider::new(&mut self.lighting.distance, ad_render_vulkan::lighting::LAMP_DISTANCES)
                 .text("Расстояние"),
         )
-        .on_hover_text("Расстояние от центра модели в её размерах (радиусах). Ближе — ярче и с более резким перепадом света; тень расходится от лампы. 2,5 — как прежняя лампа.");
+        .hint("Расстояние от центра модели в её размерах (радиусах). Ближе — ярче и с более резким перепадом света; тень расходится от лампы. 2,5 — как прежняя лампа.");
         crate::accent::wheel_value(
             ui,
             &distance,
@@ -803,7 +873,7 @@ impl ViewerUi {
                         preset.apply(&mut self.lighting);
                     }
                 }
-            }).response.on_hover_text("Задаёт лампу, основной свет, заполнение и экспозицию одним выбором. Окружение и режим не меняются.");
+            }).response.hint("Задаёт лампу, основной свет, заполнение и экспозицию одним выбором. Окружение и режим не меняются.");
             let l = &mut self.lighting;
             let r = ui.add(egui::Slider::new(&mut l.exposure_ev, -6.0..=6.0).text("Экспозиция · EV"));
             crate::accent::wheel_value(ui, &r, &mut l.exposure_ev, 0.25, -6.0..=6.0);
@@ -837,9 +907,7 @@ impl ViewerUi {
                 }
             })
             .response
-            .on_hover_text(
-                "Фон-небо за моделью. Только вид: лампы, экспозиция и подсветка не меняются.",
-            );
+            .hint("Фон-небо за моделью. Только вид: лампы, экспозиция и подсветка не меняются.");
         if self.skybox_on && self.skybox_name.is_some() {
             ui.weak("Сейчас показан SkyBox; небо видно, когда SkyBox скрыт.");
         }
@@ -892,7 +960,7 @@ impl ViewerUi {
                 if let Some(name) = self.skybox_name.clone() {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.skybox_on, format!("Показать: {name}"))
-                            .on_hover_text("Показать панораму вместо неба «Окружения». Со «Светом окружения» она освещает модель.");
+                            .hint("Показать панораму вместо неба «Окружения». Со «Светом окружения» она освещает модель.");
                         if ui.button("Убрать").clicked() {
                             actions.skybox_remove = true;
                         }
@@ -916,7 +984,7 @@ impl ViewerUi {
                         .folder
                         .as_ref()
                         .map_or_else(|| "Папка не выбрана".to_string(), |f| f.display().to_string());
-                    if ui.button("Папка…").on_hover_text("Выбрать папку с панорамами: укажите любой файл в ней.").clicked() {
+                    if ui.button("Папка…").hint("Выбрать папку с панорамами: укажите любой файл в ней.").clicked() {
                         actions.skybox_folder_choose = true;
                     }
                     if ui.add_enabled(self.skybox_library.folder.is_some(), egui::Button::new("Обновить")).clicked()
@@ -926,7 +994,7 @@ impl ViewerUi {
                     }
                     actions.skybox_load |= ui
                         .button("Другой файл…")
-                        .on_hover_text("Открыть одну панораму PNG/JPEG/HDR из любого места.")
+                        .hint("Открыть одну панораму PNG/JPEG/HDR из любого места.")
                         .clicked();
                     ui.add(egui::Label::new(egui::RichText::new(folder).weak()).truncate());
                 });
@@ -984,7 +1052,7 @@ impl ViewerUi {
                                     crate::skybox_library::Thumb::Failed(error) => error.clone(),
                                     _ => format!("{} · {:.1} МБ · нажмите, чтобы показать", entry.name, entry.bytes as f64 / 1048576.),
                                 };
-                                let response = response.on_hover_text(hint);
+                                let response = response.hint(hint);
                                 if response.hovered() {
                                     self.skybox_hover = Some(i);
                                 }
@@ -1013,7 +1081,7 @@ impl ViewerUi {
             }
         })
         .response
-        .on_hover_text("Ширина панорамы на видеокарте. 4K — чёткий фон при умеренной памяти (около 90 МБ видеопамяти); 8K — самый чёткий, около 360 МБ видеопамяти и до 0,7 ГБ памяти во время подготовки. Освещение от этого почти не меняется.");
+        .hint("Ширина панорамы на видеокарте. 4K — чёткий фон при умеренной памяти (около 90 МБ видеопамяти); 8K — самый чёткий, около 360 МБ видеопамяти и до 0,7 ГБ памяти во время подготовки. Освещение от этого почти не меняется.");
         if self.skybox_width != before
             && let Some(path) = self.skybox_path.clone()
         {
@@ -1036,7 +1104,7 @@ impl ViewerUi {
             return;
         }
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.model_gizmo_on, "Гизмо модели").on_hover_text("Стрелки X/Y/Z сдвигают модель, кольца поворачивают её вокруг Y и X, квадрат масштабирует равномерно — всё от нижней точки центра. Каждое отпускание — одна правка: Ctrl+Z отменит, «Сохранить» запишет в файл.");
+            ui.checkbox(&mut self.model_gizmo_on, "Гизмо модели").hint("Стрелки X/Y/Z сдвигают модель, кольца поворачивают её вокруг Y и X, квадрат масштабирует равномерно — всё от нижней точки центра. Каждое отпускание — одна правка: Ctrl+Z отменит, «Сохранить» запишет в файл.");
             if ui.add_enabled(!self.placement.is_identity(), egui::Button::new("Сбросить положение")).clicked() {
                 actions.model_reset = true;
             }
@@ -1070,7 +1138,7 @@ impl ViewerUi {
                         (Tab::Params, Icon::CommandTerminal, "Параметры"),
                     ] {
                         let open = self.tab == tab;
-                        let button = match self.icons.image(icon, ICON) {
+                        let button = match self.icons.image(icon, TAB_ICON) {
                             Some(image) if open => {
                                 egui::Button::image_and_text(image, RichText::new(label).size(15.))
                             }
@@ -1079,7 +1147,7 @@ impl ViewerUi {
                         };
                         let response = ui
                             .add(button.selected(open).min_size(egui::vec2(0., 30.)))
-                            .on_hover_text(label);
+                            .hint(label);
                         #[cfg(test)]
                         {
                             self.tab_rects.push((tab, response.rect));
@@ -1092,7 +1160,7 @@ impl ViewerUi {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("Скрыть")
-                            .on_hover_text("Скрыть правую панель")
+                            .hint("Скрыть правую панель")
                             .clicked()
                         {
                             self.show_summary = false;
@@ -1153,7 +1221,7 @@ impl ViewerUi {
                 let response = match self.icons.image(icon, 28.) {
                     Some(image) => ui
                         .add(egui::Button::image(image).selected(selected))
-                        .on_hover_text(label),
+                        .hint(label),
                     None => ui.selectable_label(selected, label),
                 };
                 #[cfg(test)]
@@ -1173,6 +1241,7 @@ impl ViewerUi {
             HealthPage::Analysis => crate::diagnostic_ui::analysis(
                 ui,
                 asset,
+                &self.icons,
                 &mut self.carousel,
                 can_preview,
                 &mut buttons,
@@ -1182,7 +1251,7 @@ impl ViewerUi {
                 ui.separator();
                 let queue = ui
                     .add_enabled(!read_only && !loading, egui::Button::new("Очередь ремонтов…"))
-                    .on_hover_text("Выполнить все доступные ремонты по очереди с проверкой после каждого шага.");
+                    .hint("Выполнить все доступные ремонты по очереди с проверкой после каждого шага.");
                 #[cfg(test)]
                 {
                     self.queue_rect = queue.rect;
@@ -1192,7 +1261,7 @@ impl ViewerUi {
                 }
                 actions.history_open |= ui
                     .button("История ремонта…")
-                    .on_hover_text("Прошлые ремонты и сохранения из всех запусков программы. Это не проверка текущей модели.")
+                    .hint("Прошлые ремонты и сохранения из всех запусков программы. Это не проверка текущей модели.")
                     .clicked();
                 ui.weak("Каждый ремонт сначала показывает предпросмотр; модель меняется только после «Применить». Undo/Redo — в правом нижнем углу вьюпорта.");
                 preview
@@ -1276,7 +1345,7 @@ impl ViewerUi {
             "вершин",
             pastel::ROSE,
         )
-        .on_hover_text("Авторская нормаль отсутствует, нулевая или преобразование вырождено. Источник не исправляется.");
+        .hint("Авторская нормаль отсутствует, нулевая или преобразование вырождено. Источник не исправляется.");
         if asset.snapshot().fallback_tangent_vertices > 0 {
             stat(
                 ui,
@@ -1285,7 +1354,7 @@ impl ViewerUi {
                 "вершин",
                 pastel::ROSE,
             )
-            .on_hover_text("Нет пригодных авторских касательных. Используется основа по производным геометрии/UV; на сложных швах возможно отличие от MikkTSpace.");
+            .hint("Нет пригодных авторских касательных. Используется основа по производным геометрии/UV; на сложных швах возможно отличие от MikkTSpace.");
         }
         ui.weak("С учётом экземпляров в сцене");
         let b = asset.snapshot().bounds;
@@ -1424,7 +1493,7 @@ impl ViewerUi {
                         }
                         if ui
                             .button("Скрыть")
-                            .on_hover_text("Только вид; вернуть — глазом в Work-Tree")
+                            .hint("Только вид; вернуть — глазом в Work-Tree")
                             .clicked()
                         {
                             self.tree.hidden.insert(node.0);
@@ -1520,34 +1589,49 @@ impl ViewerUi {
         } else {
             ui.visuals().weak_text_color()
         };
-        let painter = ui.painter();
-        let c = rect.center() + egui::vec2(0., 1.);
-        let stroke = egui::Stroke::new(1.3, color);
-        for dy in [-3.5f32, 0., 3.5] {
+        // ADR-0068 §7: the owner's bug icon; orange with fresh warnings.
+        if let Some(image) = self.icons.image(Icon::Log, 20.) {
+            let tint = if fresh {
+                Color32::from_rgb(255, 200, 120)
+            } else if response.hovered() || self.show_log {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(200, 200, 200, 210)
+            };
+            image.tint(tint).paint_at(
+                ui,
+                egui::Rect::from_center_size(rect.center(), egui::vec2(20., 20.)),
+            );
+        } else {
+            let painter = ui.painter();
+            let c = rect.center() + egui::vec2(0., 1.);
+            let stroke = egui::Stroke::new(1.3, color);
+            for dy in [-3.5f32, 0., 3.5] {
+                painter.line_segment(
+                    [c + egui::vec2(-3., dy), c + egui::vec2(-8., dy - 2.)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [c + egui::vec2(3., dy), c + egui::vec2(8., dy - 2.)],
+                    stroke,
+                );
+            }
+            painter.add(egui::Shape::ellipse_filled(
+                c + egui::vec2(0., 1.),
+                egui::vec2(4.5, 6.),
+                color,
+            ));
+            painter.circle_filled(c + egui::vec2(0., -6.), 2.8, color);
             painter.line_segment(
-                [c + egui::vec2(-3., dy), c + egui::vec2(-8., dy - 2.)],
+                [c + egui::vec2(-1.5, -8.), c + egui::vec2(-4., -10.5)],
                 stroke,
             );
             painter.line_segment(
-                [c + egui::vec2(3., dy), c + egui::vec2(8., dy - 2.)],
+                [c + egui::vec2(1.5, -8.), c + egui::vec2(4., -10.5)],
                 stroke,
             );
         }
-        painter.add(egui::Shape::ellipse_filled(
-            c + egui::vec2(0., 1.),
-            egui::vec2(4.5, 6.),
-            color,
-        ));
-        painter.circle_filled(c + egui::vec2(0., -6.), 2.8, color);
-        painter.line_segment(
-            [c + egui::vec2(-1.5, -8.), c + egui::vec2(-4., -10.5)],
-            stroke,
-        );
-        painter.line_segment(
-            [c + egui::vec2(1.5, -8.), c + egui::vec2(4., -10.5)],
-            stroke,
-        );
-        let response = response.on_hover_text(if fresh {
+        let response = response.hint(if fresh {
             "Журнал работы программы: есть новые предупреждения"
         } else {
             "Журнал работы программы"
@@ -1581,7 +1665,7 @@ impl ViewerUi {
                 ui.horizontal(|ui| {
                     let before = self.log_to_file;
                     ui.checkbox(&mut self.log_to_file, "Писать в файл")
-                        .on_hover_text("Каждый запуск — новый файл в %LOCALAPPDATA%\\AssetDoctorRTPT\\logs. Включение запоминается.");
+                        .hint("Каждый запуск — новый файл в %LOCALAPPDATA%\\AssetDoctorRTPT\\logs. Включение запоминается.");
                     if self.log_to_file != before {
                         let target = self.log_to_file.then(crate::log::default_folder).flatten();
                         if let Err(error) = crate::log::write_to(target) {
@@ -1600,11 +1684,11 @@ impl ViewerUi {
                     .filter(|l| filter.is_empty() || l.text.to_lowercase().contains(&filter))
                     .collect();
                 ui.horizontal(|ui| {
-                    if ui.button("Копировать").on_hover_text("Показанные строки — в буфер обмена").clicked() {
+                    if ui.button("Копировать").hint("Показанные строки — в буфер обмена").clicked() {
                         let text: Vec<String> = shown.iter().map(|l| format!("{:10.3} {}", l.at, l.text)).collect();
                         ui.ctx().copy_text(text.join("\n"));
                     }
-                    if ui.button("Очистить").on_hover_text("Убрать строки из окна (файл не меняется)").clicked() {
+                    if ui.button("Очистить").hint("Убрать строки из окна (файл не меняется)").clicked() {
                         crate::log::clear();
                     }
                 });
@@ -1629,7 +1713,7 @@ impl ViewerUi {
     /// camera ignores the pointer over it (`camera_at`).
     pub(super) fn work_tree_strip(&mut self, root: &mut egui::Ui, width: f32) {
         let strip = egui::Rect::from_min_size(
-            egui::pos2(0., 48.),
+            egui::pos2(0., TOP_BAR),
             egui::vec2((width * 0.405).max(160.), STRIP_HEIGHT),
         );
         self.strip_rect = strip;
@@ -1674,7 +1758,7 @@ impl ViewerUi {
                             self.tree_rect = response.rect;
                         }
                         if response
-                            .on_hover_text("Work-Tree: структура сцены — узлы, порядок, вложенность; скрыть объект или пометить его цветом (только вид)")
+                            .hint("Work-Tree: структура сцены — узлы, порядок, вложенность; скрыть объект или пометить его цветом (только вид)")
                             .clicked()
                         {
                             self.show_tree = !self.show_tree;
@@ -1700,7 +1784,7 @@ impl ViewerUi {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(!self.tree.hidden.is_empty() || !self.tree.tints.is_empty(), egui::Button::new("Сбросить").small())
-                            .on_hover_text("Показать всё и снять цветные пометки")
+                            .hint("Показать всё и снять цветные пометки")
                             .clicked()
                         {
                             self.tree.hidden.clear();
@@ -1726,8 +1810,12 @@ impl ViewerUi {
                             ui.add_space((depth.min(12) * 12) as f32);
                             let hidden = self.tree.hidden.contains(&id.0);
                             let (eye, response) = ui.allocate_exact_size(egui::vec2(20., 20.), egui::Sense::click());
-                            paint_eye(ui.painter(), eye.center(), !hidden, if response.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() });
-                            if response.on_hover_text(if hidden { "Показать" } else { "Скрыть" }).clicked() {
+                            // ADR-0068 §7: a hidden node shows the owner's crossed eye.
+                            match self.icons.image(crate::icons::Icon::Hide, 18.).filter(|_| hidden) {
+                                Some(image) => image.paint_at(ui, egui::Rect::from_center_size(eye.center(), egui::vec2(18., 18.))),
+                                None => paint_eye(ui.painter(), eye.center(), !hidden, if response.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() }),
+                            }
+                            if response.hint(if hidden { "Показать" } else { "Скрыть" }).clicked() {
                                 if hidden {
                                     self.tree.hidden.remove(&id.0);
                                 } else {
@@ -1741,7 +1829,7 @@ impl ViewerUi {
                                 Some([r, g, b]) => ui.painter().rect_filled(square.shrink(2.), 3., Color32::from_rgb(r, g, b)),
                                 None => ui.painter().rect_stroke(square.shrink(3.), 3., egui::Stroke::new(1., ui.visuals().weak_text_color()), egui::StrokeKind::Inside),
                             };
-                            let response = response.on_hover_text("Цветная пометка");
+                            let response = response.hint("Цветная пометка");
                             egui::Popup::menu(&response).show(|ui| {
                                 ui.horizontal(|ui| {
                                     for color in MARK_COLORS {
@@ -1764,7 +1852,7 @@ impl ViewerUi {
                                 [ui.available_width(), 22.],
                                 egui::Button::selectable(self.tree.is_selected(id), text).truncate(),
                             );
-                            if response.on_hover_text(&name).clicked() {
+                            if response.hint(&name).clicked() {
                                 // Shift adds, Ctrl removes, a plain click selects only this node.
                                 let mods = ui.input(|i| i.modifiers);
                                 if mods.ctrl {
@@ -1803,13 +1891,17 @@ impl ViewerUi {
                 ui.horizontal(|ui| {
                     #[cfg(test)]
                     self.view_rects.clear();
+                    // ADR-0068 §7: the fixed views under the owner's icon.
+                    if let Some(image) = self.icons.image(Icon::Views, 24.) {
+                        ui.add(image).hint("Фиксированные виды");
+                    }
                     for view in crate::camera::View::ALL {
                         let response = ui
                             .add(
                                 egui::Button::new(egui::RichText::new(view.label()).size(13.))
                                     .min_size(egui::vec2(0., 32.)),
                             )
-                            .on_hover_text(view.hint());
+                            .hint(view.hint());
                         #[cfg(test)]
                         self.view_rects.push((view, response.rect));
                         if response.clicked() {
@@ -1817,11 +1909,11 @@ impl ViewerUi {
                         }
                     }
                     ui.add_space(8.);
-                    let undo = history_button(ui, idle && self.edit.can_undo, false).on_hover_text(
+                    let undo = history_button(ui, idle && self.edit.can_undo, false).hint(
                         "Undo: отменить последнюю правку · Ctrl+Z. Ревизия всё равно увеличится.",
                     );
                     let redo = history_button(ui, idle && self.edit.can_redo, true)
-                        .on_hover_text("Redo: повторить отменённую правку · Ctrl+Y");
+                        .hint("Redo: повторить отменённую правку · Ctrl+Y");
                     #[cfg(test)]
                     {
                         self.undo_rect = undo.rect;
@@ -1838,10 +1930,7 @@ impl ViewerUi {
                 .pivot(egui::Align2::RIGHT_TOP)
                 .fixed_pos(scene.right_top() + egui::vec2(-10., 10.))
                 .show(context, |ui| {
-                    if ui
-                        .button("Панель")
-                        .on_hover_text("Показать правую панель")
-                        .clicked()
+                    if ui.button("Панель").hint("Показать правую панель").clicked()
                     {
                         self.show_summary = true;
                     }

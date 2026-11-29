@@ -38,9 +38,11 @@ pub enum Action {
     Pan,
     /// ADR-0068: Basic / Multi Compare.
     ToggleCompare,
+    /// ADR-0068 step 6: floor highlight in the slot colours.
+    ToggleHighlight,
 }
 impl Action {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Open,
         Self::Save,
         Self::SaveCopy,
@@ -69,6 +71,7 @@ impl Action {
         Self::Orbit,
         Self::Pan,
         Self::ToggleCompare,
+        Self::ToggleHighlight,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -100,6 +103,7 @@ impl Action {
             Self::Orbit => "Камера: вращать (держать)",
             Self::Pan => "Камера: сдвигать (держать)",
             Self::ToggleCompare => "Режим: Basic / Multi Compare",
+            Self::ToggleHighlight => "Compare: подсветка пола цветом слота",
         }
     }
     /// Stable name in the bindings file.
@@ -133,6 +137,7 @@ impl Action {
             Self::Orbit => "orbit",
             Self::Pan => "pan",
             Self::ToggleCompare => "toggle_compare",
+            Self::ToggleHighlight => "toggle_highlight",
         }
     }
     /// Held mouse actions; everything else fires once on press.
@@ -430,6 +435,8 @@ pub fn default_slots(action: Action) -> Slots {
         Action::Help => [Some(Chord::plain(K::KeyH)), None],
         // Owner 2026-11-28: Enter switches Basic and Multi Compare.
         Action::ToggleCompare => [Some(Chord::plain(K::Enter)), None],
+        // Owner 2026-11-28: Ctrl + ` (the «ё» key, no Shift).
+        Action::ToggleHighlight => [Some(Chord::ctrl(K::Backquote)), None],
         Action::Cancel => [Some(Chord::plain(K::Escape)), None],
         // 2026-11-21: the left button selects and the right one opens the
         // context menu; the side buttons turn and move the camera, with

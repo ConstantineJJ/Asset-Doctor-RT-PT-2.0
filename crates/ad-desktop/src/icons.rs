@@ -5,12 +5,51 @@ use std::io::Cursor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
-    /// «Basic» mode (owner's `21_rig_controls`).
+    /// «Basic» mode (owner 2026-11-29: basic.png).
     Basic,
     Import,
+    /// «Сохранить копию…» (owner 2026-11-29: the floppy disk).
     Export,
+    /// «Multi Compare» mode (owner 2026-11-29: group-objects.png).
     Compare,
-    Lamp,
+    /// The lamp switch and the lamp in the scene (owner 2026-11-29).
+    Sun,
+    /// «Лампа» menu.
+    Lighting,
+    /// Program mark at the top-left (owner 2026-11-29: energy-shield.png).
+    Shield,
+    /// «Сохранить» (owner 2026-11-29: database.png).
+    Save,
+    /// «Очередь ремонтов…» (owner 2026-11-29: modifier-tools.png).
+    Queue,
+    /// «Окружение» menu (lighting and environment together).
+    Environment,
+    /// «Сцена» menu.
+    GridFloor,
+    /// «Экспозиция» menu.
+    Exposure,
+    /// «SkyBox» button.
+    Skybox,
+    /// «Шейдинг» menu.
+    Shading,
+    /// «Настройки» menu.
+    Settings,
+    /// «Модель» menu.
+    Model,
+    /// Object outline switch (formerly the amoeba).
+    Outline,
+    /// «Вид» menu.
+    View,
+    /// Fixed views (front, top…) in the viewport corner.
+    Views,
+    /// A hidden node in Work-Tree.
+    Hide,
+    /// Findings in «Здоровье».
+    Warning,
+    /// No findings in «Здоровье».
+    Ok,
+    /// Program log (status bar).
+    Log,
     Camera,
     Radar,
     Waypoint,
@@ -25,11 +64,11 @@ pub enum Icon {
     VersionControl,
 }
 
-const ALL: [(Icon, &str, &[u8]); 17] = [
+const ALL: [(Icon, &str, &[u8]); 35] = [
     (
         Icon::Basic,
-        "rig_controls",
-        include_bytes!("../../../assets/icons/rig_controls.png"),
+        "basic",
+        include_bytes!("../../../assets/icons/basic.png"),
     ),
     (
         Icon::Import,
@@ -43,13 +82,103 @@ const ALL: [(Icon, &str, &[u8]); 17] = [
     ),
     (
         Icon::Compare,
-        "compare",
-        include_bytes!("../../../assets/icons/compare.png"),
+        "group-objects",
+        include_bytes!("../../../assets/icons/group-objects.png"),
     ),
     (
-        Icon::Lamp,
-        "lamp",
-        include_bytes!("../../../assets/icons/lamp.png"),
+        Icon::Sun,
+        "sun",
+        include_bytes!("../../../assets/icons/sun.png"),
+    ),
+    (
+        Icon::Lighting,
+        "lighting",
+        include_bytes!("../../../assets/icons/lighting.png"),
+    ),
+    (
+        Icon::Shield,
+        "energy-shield",
+        include_bytes!("../../../assets/icons/energy-shield.png"),
+    ),
+    (
+        Icon::Save,
+        "database",
+        include_bytes!("../../../assets/icons/database.png"),
+    ),
+    (
+        Icon::Queue,
+        "modifier-tools",
+        include_bytes!("../../../assets/icons/modifier-tools.png"),
+    ),
+    (
+        Icon::Environment,
+        "environment",
+        include_bytes!("../../../assets/icons/environment.png"),
+    ),
+    (
+        Icon::GridFloor,
+        "grid-floor",
+        include_bytes!("../../../assets/icons/grid-floor.png"),
+    ),
+    (
+        Icon::Exposure,
+        "exposure",
+        include_bytes!("../../../assets/icons/exposure.png"),
+    ),
+    (
+        Icon::Skybox,
+        "skybox",
+        include_bytes!("../../../assets/icons/skybox.png"),
+    ),
+    (
+        Icon::Shading,
+        "shading",
+        include_bytes!("../../../assets/icons/shading.png"),
+    ),
+    (
+        Icon::Settings,
+        "settings",
+        include_bytes!("../../../assets/icons/settings.png"),
+    ),
+    (
+        Icon::Model,
+        "model",
+        include_bytes!("../../../assets/icons/model.png"),
+    ),
+    (
+        Icon::Outline,
+        "outline",
+        include_bytes!("../../../assets/icons/outline.png"),
+    ),
+    (
+        Icon::View,
+        "view",
+        include_bytes!("../../../assets/icons/view.png"),
+    ),
+    (
+        Icon::Views,
+        "views",
+        include_bytes!("../../../assets/icons/views.png"),
+    ),
+    (
+        Icon::Hide,
+        "hide",
+        include_bytes!("../../../assets/icons/hide.png"),
+    ),
+    (
+        Icon::Warning,
+        "warning",
+        include_bytes!("../../../assets/icons/warning.png"),
+    ),
+    (
+        Icon::Ok,
+        "ok",
+        include_bytes!("../../../assets/icons/ok.png"),
+    ),
+    (
+        Icon::Log,
+        "log",
+        include_bytes!("../../../assets/icons/log.png"),
     ),
     (
         Icon::Camera,

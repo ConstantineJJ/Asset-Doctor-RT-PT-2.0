@@ -185,12 +185,14 @@ pub enum AfterSave {
     Close,
     Choose,
     Open(PathBuf),
+    /// ADR-0068 step 6: a Compare slot's model opens in Basic.
+    Promote(usize),
 }
 impl AfterSave {
     pub fn verb(&self) -> &'static str {
         match self {
             Self::Close => "закрыть программу",
-            Self::Choose | Self::Open(_) => "открыть другую модель",
+            Self::Choose | Self::Open(_) | Self::Promote(_) => "открыть другую модель",
         }
     }
 }

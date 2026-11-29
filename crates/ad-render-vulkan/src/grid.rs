@@ -154,6 +154,16 @@ pub fn grid_for_bounds(min: [f32; 3], max: [f32; 3]) -> Option<GridSettings> {
     })
 }
 
+/// ADR-0068: a highlight under one Compare model (its slot colour, sRGB).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloorGlow {
+    pub document: ad_document::DocumentId,
+    pub center: [f32; 2],
+    pub floor_y: f32,
+    pub radius: f32,
+    pub color: [f32; 3],
+}
+
 #[repr(C)]
 pub(crate) struct GridPush {
     pub view_projection: [[f32; 4]; 4],
@@ -165,7 +175,20 @@ pub(crate) struct GridPush {
     pub color_a: [f32; 4],
     pub color_b: [f32; 4],
 }
+/// ADR-0068: the grid shader's pattern for a floor highlight.
+pub(crate) const GLOW_PATTERN: f32 = 10.;
 impl GridPush {
+    /// A soft disk of `color` (linear) on the floor (Compare highlight).
+    pub fn glow(view_projection: [[f32; 4]; 4], glow: &FloorGlow) -> Self {
+        let [r, g, b] = glow.color;
+        Self {
+            view_projection,
+            plane: [glow.center[0], glow.floor_y, glow.center[1], glow.radius],
+            style: [1., 5., GLOW_PATTERN, 1.],
+            color_a: [r, g, b, 0.],
+            color_b: [r, g, b, 0.],
+        }
+    }
     pub fn new(view_projection: [[f32; 4]; 4], grid: GridSettings) -> Self {
         let (pattern, a, b) = grid.theme.look();
         Self {

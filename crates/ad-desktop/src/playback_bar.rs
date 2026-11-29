@@ -2,6 +2,7 @@
 //! the clip, previous / play-pause / next, stop, loop, speed, the time and a
 //! timeline with the keys. Space plays and pauses too.
 use super::{Actions, ViewerUi, rig_ui};
+use crate::hint::Hint;
 use crate::{
     accent::{self, Accent},
     imports::PreparedAsset,
@@ -205,7 +206,7 @@ fn clip_combo(
                 ui.ctx().data_mut(|d| d.insert_temp(search_id, search));
             })
             .response
-            .on_hover_text("Клип анимации · колёсико — соседний");
+            .hint("Клип анимации · колёсико — соседний");
         // Index 0 is the authored pose, then the clips.
         let at = controls.clip.map_or(0, |clip| clip + 1);
         let next = accent::wheel_choice(ui, &response, at, clips.len() + 1);
@@ -230,7 +231,7 @@ fn transport(
         ui.spacing_mut().item_spacing.x = 6.;
         let many = clips.len() > 1;
         if icon_button(ui, Icon::Previous, Accent::Existing, 36., many)
-            .on_hover_text("Предыдущая анимация")
+            .hint("Предыдущая анимация")
             .clicked()
             && let Some(next) = controls.switched(clips.len(), -1)
         {
@@ -242,20 +243,19 @@ fn transport(
         } else {
             Icon::Play
         };
-        let button = icon_button(ui, icon, Accent::Main, 46., toggled.is_some()).on_hover_text(
-            if controls.playing {
+        let button =
+            icon_button(ui, icon, Accent::Main, 46., toggled.is_some()).hint(if controls.playing {
                 "Пауза · Пробел"
             } else {
                 "Воспроизвести · Пробел"
-            },
-        );
+            });
         if button.clicked()
             && let Some(next) = toggled
         {
             *controls = next;
         }
         if icon_button(ui, Icon::Next, Accent::Existing, 36., many)
-            .on_hover_text("Следующая анимация")
+            .hint("Следующая анимация")
             .clicked()
             && let Some(next) = controls.switched(clips.len(), 1)
         {
@@ -263,7 +263,7 @@ fn transport(
         }
         let can_stop = controls.playing || controls.time != 0.;
         if icon_button(ui, Icon::Stop, Accent::Existing, 36., can_stop)
-            .on_hover_text("Стоп: в начало клипа")
+            .hint("Стоп: в начало клипа")
             .clicked()
         {
             controls.playing = false;
@@ -303,7 +303,7 @@ fn extras(ui: &mut egui::Ui, controls: &mut Controls, durations: &[f32]) {
                     "⟲"
                 },
             )
-            .on_hover_text("Повторять клип по кругу");
+            .hint("Повторять клип по кругу");
         });
     });
 }
@@ -319,7 +319,7 @@ fn speed_field(ui: &mut egui::Ui, controls: &mut Controls) {
                     .fixed_decimals(1)
                     .suffix("×"),
             )
-            .on_hover_text("Скорость предпросмотра · колёсико — шаг 0.1");
+            .hint("Скорость предпросмотра · колёсико — шаг 0.1");
         accent::wheel_value(ui, &response, &mut controls.speed, 0.1, SPEEDS);
         // Typed or dragged values land on the 0.1 grid too.
         controls.speed = ((controls.speed * 10.).round() / 10.).clamp(0.1, 3.);
@@ -604,7 +604,7 @@ fn timeline(
         ),
         None => "Серые штрихи — ключи клипа. Клик или протяжка — перемотка, ПКМ — меню. Выберите сустав, чтобы видеть его ключи.".into(),
     };
-    let response = response.on_hover_text(hover);
+    let response = response.hint(hover);
     response.context_menu(|ui| timeline_menu(ui, document, clip, keys, channel, controls, actions));
 }
 
@@ -626,7 +626,7 @@ fn timeline_menu(
             let name = document.nodes().get(node.0).map_or("", |n| n.name.as_str());
             if ui
                 .button(format!("Ключ «{}» · {name}", rig_ui::kind_name(kind)))
-                .on_hover_text("Поставить или обновить ключ текущей позы сустава в этом времени")
+                .hint("Поставить или обновить ключ текущей позы сустава в этом времени")
                 .clicked()
             {
                 actions.animation_key = rig_ui::key_at(document, clip, node, kind, time, false);

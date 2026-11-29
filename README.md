@@ -5,7 +5,7 @@
 Native Windows application for diagnosing, repairing and preparing 3D assets,
 written from scratch in Rust with a Vulkan renderer. Engineering prototype.
 
-Current build: **AD RT-PT v2.15.0**. Versions are MAJOR.MINOR.PATCH by
+Current build: **AD RT-PT v2.16.0**. Versions are MAJOR.MINOR.PATCH by
 significance: major reworks, notable features or large sets of fixes, and
 hotfixes.
 
@@ -37,9 +37,10 @@ hotfixes.
 - **Layout (ADR-0045).**
   - Top bar: «Настройки» (help, keys and mouse, outline colour, window
     mode, updates, Exit) and the file buttons on the left. On the right, the drop-down menus «Вид»,
-    «Сетка и помощники», «Освещение», «Лампа», «Экспозиция и сила света»,
-    «Сцена», «Окружение», the «SkyBox» button and «Модель», then the outline
-    («амёба») and lamp switches.
+    «Шейдинг», «Сетка и помощники», «Лампа», «Экспозиция и сила света»,
+    «Сцена», «Окружение» (with lighting and shadows), the «SkyBox» button and
+    «Модель», then the outline and lamp switches. Menus and buttons show the
+    owner's icons; the name appears on hover.
   - Right block, with tabs:
     - «Здоровье»: finding cards, repair list, queue, history;
     - «Инфо»;
@@ -69,7 +70,29 @@ hotfixes.
     line, a square or a circle; «Одна высота» scales every model (view
     only) to the same height. Light, shadows and the SkyBox apply to all.
     A click on a slot turns the camera to that model; **F** frames them all.
-  - The «Вьюпорты» and «Свободный» sub-modes come next.
+  - «Вьюпорты» (viewports): each model in its own part of the window (two
+    side by side, four in quarters, up to 5 × 2), each with its own camera;
+    «Синхронная камера» repeats a turn, move or zoom in every viewport. The
+    panorama background and shadows are off there.
+  - «Свободный» (free): one scene where every model is placed by hand —
+    choose a model in its slot, then the gizmo's ring turns it about its own
+    axis, the floor square moves it, the up arrow (or the centre) sizes it.
+    View only; «В линию» puts them back in a line.
+  - Animations: a model with clips has ◀ ▶/❚❚ ▶ on its slot (previous clip,
+    play or pause, next clip); every model plays on its own, «▶ Все» starts
+    them all. Clips play on the GPU (CPU for morph targets).
+  - Slot menu (right button): turn the camera to the model, open it in
+    Basic, hide / show it, «solo», show all, remove. A double click on a
+    slot opens that model alone in Basic (after the usual question about
+    unsaved edits of the previous Basic model).
+  - **Ctrl+`** (the «ё» key) or «Подсветка»: the floor under each model
+    glows in its slot colour.
+  - The ruler icon at the right edge of the viewport opens a black curtain
+    (drag it up to 3/4 of the window): a table comparing the models (file
+    size, vertices, triangles, draw calls, primitives, nodes, materials,
+    textures and their memory, size, joints, clips, morph targets, BLEND
+    parts, health) with the largest value of each row marked, and bar charts
+    of draw calls, triangles and texture memory in the slot colours.
 - **Mouse (ADR-0043, defaults).**
   - Left button selects and drags objects; right button opens the context
     menu.

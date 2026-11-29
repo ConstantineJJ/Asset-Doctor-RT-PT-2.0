@@ -3,6 +3,7 @@
 //! A joint is picked with the left button (the click does not reach object
 //! picking); the selection is shared with the Rigging tab's joint tree.
 use super::{Actions, ViewerUi};
+use crate::hint::Hint;
 use ad_document::NodeId;
 use egui::{Color32, Stroke};
 
@@ -139,7 +140,7 @@ impl ViewerUi {
                     .circle(rect.center(), radius, fill, Stroke::new(1.5, OUTLINE));
                 response
             });
-            let response = area.inner.on_hover_text(if joint.animatable {
+            let response = area.inner.hint(if joint.animatable {
                 joint.name.clone()
             } else {
                 format!("{} · без TRS-каналов", joint.name)
@@ -531,7 +532,7 @@ impl ViewerUi {
                     remove: false,
                 });
             }
-            response.on_hover_text(match handle {
+            response.hint(match handle {
                 JointHandle::Ring(0) => "Тяните по красному кольцу — поворот сустава вокруг X. Чем дальше мышь от центра, тем точнее; угол виден у курсора. Отпускание — ключ в текущем времени",
                 JointHandle::Ring(1) => "Тяните по зелёному кольцу — поворот вокруг Y; чем дальше мышь, тем точнее. Отпускание — ключ",
                 JointHandle::Ring(_) => "Тяните по синему кольцу — поворот вокруг Z; чем дальше мышь, тем точнее. Отпускание — ключ",

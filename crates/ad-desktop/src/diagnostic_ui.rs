@@ -1,4 +1,5 @@
 //! «Здоровье» tab: analysis as swipeable finding cards and the repair list.
+use crate::hint::Hint;
 use crate::imports::PreparedAsset;
 use egui::Color32;
 
@@ -179,7 +180,7 @@ fn arrow_button(ui: &mut egui::Ui, enabled: bool, dir: egui::Vec2, hint: &str) -
             enabled,
             egui::Button::new("").min_size(egui::vec2(34., 28.)),
         )
-        .on_hover_text(hint);
+        .hint(hint);
     let color = if enabled {
         ui.visuals().strong_text_color()
     } else {
@@ -195,6 +196,7 @@ fn arrow_button(ui: &mut egui::Ui, enabled: bool, dir: egui::Vec2, hint: &str) -
 pub fn analysis(
     ui: &mut egui::Ui,
     asset: Option<&PreparedAsset>,
+    icons: &crate::icons::Icons,
     carousel: &mut Carousel,
     can_preview: bool,
     buttons: &mut PreviewButtons,
@@ -234,12 +236,24 @@ pub fn analysis(
                         c.excluded_triangles,
                         reason
                     );
-                    ui.add(egui::Label::new(label).truncate()).on_hover_text(detail);
+                    ui.add(egui::Label::new(label).truncate()).hint(detail);
                 }
             });
             let count = report.findings.len();
             if count == 0 {
-                ui.label(empty_result_text(report));
+                // ADR-0068 §7: a check when every check ran, a warning sign
+                // when some did not finish.
+                ui.horizontal(|ui| {
+                    let icon = if report.is_complete() {
+                        crate::icons::Icon::Ok
+                    } else {
+                        crate::icons::Icon::Warning
+                    };
+                    if let Some(image) = icons.image(icon, 24.) {
+                        ui.add(image);
+                    }
+                    ui.label(empty_result_text(report));
+                });
                 return None;
             }
             carousel.index = carousel.index.min(count - 1);
@@ -262,6 +276,9 @@ pub fn analysis(
                 }
                 if prev.clicked() {
                     carousel.index -= 1;
+                }
+                if let Some(image) = icons.image(crate::icons::Icon::Warning, 20.) {
+                    ui.add(image).hint(format!("Замечаний: {count}"));
                 }
                 ui.label(format!("Карточка {} из {}", carousel.index + 1, count));
                 let next = arrow_button(
@@ -320,7 +337,7 @@ pub fn analysis(
                     ui.add_space(6.);
                     let button = ui
                         .add_enabled(can_preview, egui::Button::new("Предпросмотр ремонта…"))
-                        .on_hover_text(hint);
+                        .hint(hint);
                     buttons.push((kind, button.rect));
                     if button.clicked() {
                         preview = Some((finding.mesh, kind));
@@ -424,7 +441,7 @@ pub fn repairs(
                                         can_preview,
                                         egui::Button::new("Предпросмотр…").small(),
                                     )
-                                    .on_hover_text(hint);
+                                    .hint(hint);
                                 buttons.push((kind, button.rect));
                                 if button.clicked() {
                                     preview = Some((finding.mesh, kind));

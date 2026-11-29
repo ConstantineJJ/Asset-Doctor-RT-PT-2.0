@@ -18,6 +18,7 @@ mod diagnostic_ui;
 mod edits;
 mod gizmo_paint;
 mod helpers;
+mod hint;
 mod history;
 mod icons;
 mod imports;
@@ -268,9 +269,50 @@ struct App {
     compare_arrangement: Option<compare::Arrangement>,
     compare_same_height: Option<bool>,
     compare_fit: bool,
+    /// ADR-0068 «Вьюпорты»: a camera per slot, requests from the interface,
+    /// the slot a camera drag started in and the cells of the last frame
+    /// (window pixels).
+    compare_cameras: Vec<Camera>,
+    compare_submode: Option<compare::SubMode>,
+    compare_sync: Option<bool>,
+    compare_drag_slot: Option<usize>,
+    compare_cells: Vec<(usize, [f32; 4])>,
+    /// «Свободный»: the gizmo drag of the chosen model (view only) and the
+    /// ring being turned; a reset back to a line.
+    free_preview: Option<model_gizmo::Delta>,
+    free_turning: Option<usize>,
+    compare_free_reset: bool,
+    /// ADR-0068: picking data of the Compare models (a click chooses one).
+    compare_picks: std::collections::HashMap<u64, picking::PickData>,
+    /// ADR-0068 step 5: each slot's clip, requests from the slots and the
+    /// block, and whether the Basic scene was posed in Compare (its rest
+    /// pose comes back on leaving).
+    compare_clips: Vec<CompareClip>,
+    compare_clip: Option<(usize, i8)>,
+    compare_play_all: Option<bool>,
+    /// ADR-0068 step 6 requests: hide / show, solo, show all, open in Basic,
+    /// floor highlight.
+    compare_hide: Option<(usize, bool)>,
+    compare_solo: Option<usize>,
+    compare_show_all: bool,
+    compare_open_basic: Option<usize>,
+    compare_highlight: Option<bool>,
+    basic_posed: bool,
+    /// Smoke: the last pose shown per slot (clip, time).
+    compare_shown_pose: Vec<Option<(usize, f32)>>,
     /// Smoke: files added to Compare after the Basic import, and its stage.
     smoke_compare: Vec<PathBuf>,
     compare_smoke: Option<u8>,
+}
+
+/// ADR-0068 step 5: a Compare model's clip: controls, the moment playback
+/// started (and from which time) and its GPU skinning layout (outer None:
+/// not built yet; inner None: CPU pose, e.g. morph targets).
+#[derive(Default)]
+struct CompareClip {
+    controls: rig_playback::Controls,
+    anchor: Option<(Instant, f32)>,
+    layout: Option<Option<std::sync::Arc<ad_document::SkinLayout>>>,
 }
 
 /// ADR-0068: the Basic state put aside while Compare is open. The Basic
@@ -283,6 +325,8 @@ struct Parked {
     overwrite_confirmed: Option<PathBuf>,
     tree: ui_model::SceneTree,
     camera: Camera,
+    /// The Basic clip controls (a playing clip plays on after Compare).
+    playback: rig_playback::Controls,
 }
 
 impl App {
@@ -532,6 +576,7 @@ impl App {
             );
             return false;
         }
+        let basic_playback = self.playback.controls;
         self.playback.reset();
         self.ui.playback = self.playback.controls;
         self.fit_worker.cancel();
@@ -555,6 +600,7 @@ impl App {
             overwrite_confirmed: self.overwrite_confirmed.take(),
             tree: std::mem::take(&mut self.ui.tree),
             camera: self.camera.clone(),
+            playback: basic_playback,
         });
         self.compare.shown = None;
         if let Some(asset) = self.current.as_ref() {
@@ -598,6 +644,11 @@ impl App {
     /// Makes a slot the chosen model (title, camera focus). Every Compare
     /// model is drawn; choosing one moves no GPU data.
     fn show_slot(&mut self, slot: usize) -> GpuResult<()> {
+        self.choose_slot(slot, true)
+    }
+    /// Makes a slot the chosen model; `focus` turns the camera to it (a
+    /// slot click), a click in the scene leaves the camera where it is.
+    fn choose_slot(&mut self, slot: usize, focus: bool) -> GpuResult<()> {
         if self.parked.is_none() || self.compare.shown == Some(slot) {
             return Ok(());
         }
@@ -622,7 +673,7 @@ impl App {
         if let Some((_, _, bounds, _, _)) = self
             .compare_layout()
             .into_iter()
-            .find(|entry| entry.0 == slot)
+            .find(|entry| entry.0 == slot && focus)
         {
             self.camera.fit(bounds);
         }
@@ -648,9 +699,24 @@ impl App {
         ad_render_vulkan::renderer::ScenePlace,
         bool,
     )> {
+        self.compare_layout_with(true)
+    }
+    /// The layout; `preview`: the chosen model follows its gizmo drag.
+    fn compare_layout_with(
+        &self,
+        preview: bool,
+    ) -> Vec<(
+        usize,
+        ad_document::DocumentId,
+        ad_document::Bounds,
+        ad_render_vulkan::renderer::ScenePlace,
+        bool,
+    )> {
         let mut models = Vec::new();
         for (slot, entry) in self.compare.slots.iter().enumerate() {
-            let Some(entry) = entry else { continue };
+            let Some(entry) = entry.as_ref().filter(|e| !e.hidden) else {
+                continue;
+            };
             let (asset, basic) = match &entry.holder {
                 compare::Holder::Basic => (self.basic_asset(), true),
                 compare::Holder::Loaded(Some(asset)) => (Some(asset.as_ref()), false),
@@ -661,7 +727,32 @@ impl App {
             }
         }
         let bounds: Vec<ad_document::Bounds> = models.iter().map(|m| m.2).collect();
-        let places = compare::arrange(&bounds, self.compare.arrangement, self.compare.same_height);
+        let places = match self.compare.submode {
+            compare::SubMode::Viewports => {
+                compare::arrange_apart(&bounds, self.compare.same_height)
+            }
+            compare::SubMode::Lineup => {
+                compare::arrange(&bounds, self.compare.arrangement, self.compare.same_height)
+            }
+            // Owner 2026-11-28: placed by hand; a model without a place yet
+            // starts where a line would put it.
+            compare::SubMode::Free => {
+                let seeds = compare::arrange(&bounds, compare::Arrangement::Line, false);
+                models
+                    .iter()
+                    .zip(seeds)
+                    .map(|(model, seed)| {
+                        let base = self.compare.free[model.0].unwrap_or(seed);
+                        match self.free_preview.filter(|_| preview) {
+                            Some(d) if self.compare.shown == Some(model.0) => {
+                                compare::compose(base, d.pivot, d.factor, d.turned, d.offset)
+                            }
+                            _ => base,
+                        }
+                    })
+                    .collect()
+            }
+        };
         models
             .into_iter()
             .zip(places)
@@ -675,6 +766,364 @@ impl App {
                 )
             })
             .collect()
+    }
+    /// The model of a slot, wherever it is kept.
+    fn slot_asset(&self, slot: usize) -> Option<&PreparedAsset> {
+        match &self.compare.slots.get(slot)?.as_ref()?.holder {
+            compare::Holder::Basic => self.basic_asset(),
+            compare::Holder::Loaded(Some(asset)) => Some(asset.as_ref()),
+            compare::Holder::Loaded(None) => self.current.as_ref(),
+        }
+    }
+    /// The interface view of Compare with each model's clips.
+    fn compare_view(&self) -> compare::View {
+        let mut view = self.compare.view();
+        // ADR-0068 step 7: the table only when its curtain is open.
+        if self.ui.curtain_open() {
+            view.stats = (0..compare::SLOTS)
+                .filter_map(|slot| self.slot_asset(slot).map(|a| compare::stats(slot, a)))
+                .collect();
+        }
+        for (slot, entry) in view.slots.iter_mut().enumerate() {
+            let (Some(entry), Some(asset)) = (entry.as_mut(), self.slot_asset(slot)) else {
+                continue;
+            };
+            let clips = asset.document().animation_clips();
+            let controls = self.compare_clips[slot].controls;
+            entry.clips = clips.len();
+            entry.playing = controls.playing;
+            entry.clip = controls
+                .clip
+                .and_then(|c| clips.get(c))
+                .map(|c| c.name.clone());
+        }
+        view
+    }
+    /// A slot's clip button: -1 previous, 0 play / pause, +1 next.
+    fn compare_clip_command(&mut self, slot: usize, step: i8) {
+        let Some(asset) = self.slot_asset(slot) else {
+            return;
+        };
+        let durations: Vec<f32> = asset
+            .document()
+            .animation_clips()
+            .iter()
+            .map(|clip| clip.duration)
+            .collect();
+        let state = &mut self.compare_clips[slot];
+        let next = if step == 0 {
+            state.controls.toggled(&durations)
+        } else {
+            state.controls.switched(durations.len(), isize::from(step))
+        };
+        let Some(next) = next else {
+            return;
+        };
+        state.controls = next;
+        state.anchor = next.playing.then(|| (Instant::now(), next.time));
+        eprintln!(
+            "compare_clip slot={slot} clip={:?} playing={}",
+            next.clip, next.playing
+        );
+    }
+    /// ADR-0068 step 5: every playing Compare model gets this moment's pose
+    /// — on the GPU (skinning matrices) or, without a GPU layout (morph
+    /// targets), as a CPU pose.
+    fn advance_compare_clips(&mut self) -> GpuResult<()> {
+        if self.parked.is_none() || self.suspended {
+            return Ok(());
+        }
+        let gpu = self.renderer.as_ref().is_some_and(Renderer::gpu_skinning);
+        let limits = ad_document::ImportLimits::default();
+        let cancel = ad_document::Cancellation::default();
+        let basic = self.basic_asset().map(|a| a.document().id());
+        for slot in 0..compare::SLOTS {
+            if !self.compare_clips[slot].controls.playing {
+                continue;
+            }
+            let Some(asset) = self.slot_asset(slot) else {
+                continue;
+            };
+            let document = asset.document();
+            let state = &self.compare_clips[slot];
+            let Some(clip) = state
+                .controls
+                .clip
+                .filter(|&c| c < document.animation_clips().len())
+            else {
+                continue;
+            };
+            let duration = document.animation_clips()[clip].duration;
+            let time = match state.anchor {
+                Some((start, from)) if duration > 0. => {
+                    (from + start.elapsed().as_secs_f32()) % duration
+                }
+                _ => state.controls.time,
+            };
+            let layout = match &state.layout {
+                Some(layout) => layout.clone(),
+                None if gpu => document
+                    .view()
+                    .skin_layout(limits, &cancel)
+                    .ok()
+                    .flatten()
+                    .map(std::sync::Arc::new),
+                None => None,
+            };
+            enum Pose {
+                Gpu(std::sync::Arc<ad_document::SkinLayout>, Vec<[[f32; 4]; 4]>),
+                Cpu(Box<ad_document::GeometrySnapshot>),
+            }
+            let pose = match &layout {
+                Some(layout) => document
+                    .view()
+                    .pose_matrices(layout, Some((clip, time, None)), &cancel)
+                    .map(|m| Pose::Gpu(layout.clone(), m)),
+                None => document
+                    .view()
+                    .animated_snapshot(clip, time, None, limits, &cancel)
+                    .map(|snapshot| Pose::Cpu(Box::new(snapshot))),
+            };
+            let (id, revision) = (document.id(), document.revision());
+            let state = &mut self.compare_clips[slot];
+            state.layout = Some(layout);
+            state.controls.time = time;
+            let pose = match pose {
+                Ok(pose) => pose,
+                Err(error) => {
+                    state.controls.playing = false;
+                    state.anchor = None;
+                    self.ui.set_status(format!("Анимация: {error}"), true);
+                    continue;
+                }
+            };
+            let Some(renderer) = self.renderer.as_mut() else {
+                continue;
+            };
+            match pose {
+                Pose::Gpu(layout, matrices) => {
+                    renderer.set_scene_skin(&layout)?;
+                    renderer.set_skin_pose(id, revision, &matrices)?;
+                }
+                Pose::Cpu(snapshot) => renderer.set_scene_pose(&snapshot)?,
+            }
+            self.compare_shown_pose[slot] = Some((clip, time));
+            if Some(id) == basic {
+                self.basic_posed = true;
+            }
+        }
+        Ok(())
+    }
+    /// ADR-0068: a click in Compare chooses the model under the pointer —
+    /// its viewport in «Вьюпорты», otherwise the nearest triangle hit.
+    fn compare_click(&mut self, x: f64, y: f64) {
+        let slot = if self.in_viewports() {
+            self.viewport_slot_at(x, y)
+        } else {
+            self.compare_pick(x, y)
+        };
+        if let Some(slot) = slot {
+            eprintln!("compare_click slot={slot}");
+            self.free_preview = None;
+            if let Err(error) = self.choose_slot(slot, false) {
+                self.ui.set_status(format!("Compare: {error}"), true);
+            }
+        }
+    }
+    /// The Compare model hit first by the pointer's ray (each model's own
+    /// triangles, seen where it stands).
+    fn compare_pick(&mut self, x: f64, y: f64) -> Option<usize> {
+        let uv = self.ui.viewport_uv(x, y)?;
+        let (w, h) = self.last_view;
+        let (origin, direction) = picking::ray(&self.camera, uv, w, h)?;
+        let models: Vec<(
+            usize,
+            ad_document::DocumentId,
+            std::sync::Arc<ad_document::GeometrySnapshot>,
+            ad_render_vulkan::renderer::ScenePlace,
+        )> = self
+            .compare_layout()
+            .into_iter()
+            .filter_map(|(slot, id, _, place, _)| {
+                self.slot_snapshot(slot)
+                    .map(|snapshot| (slot, id, snapshot, place))
+            })
+            .collect();
+        let mut best: Option<(usize, f32)> = None;
+        for (slot, id, snapshot, place) in models {
+            let data = self
+                .compare_picks
+                .entry(id.0)
+                .or_insert_with(|| picking::PickData::new(&snapshot));
+            // The ray in the model's own frame (same t as in the scene).
+            let (s, c) = place.yaw.sin_cos();
+            let back = |v: glam::Vec3| glam::Vec3::new(c * v.x - s * v.z, v.y, s * v.x + c * v.z);
+            let local_origin = back((origin - glam::Vec3::from_array(place.offset)) / place.scale);
+            let local_direction = back(direction / place.scale);
+            if let Some((_, t)) =
+                picking::pick(&snapshot, data, local_origin, local_direction, |_| false)
+                && best.is_none_or(|b| t < b.1)
+            {
+                best = Some((slot, t));
+            }
+        }
+        best.map(|b| b.0)
+    }
+    /// The snapshot of a slot's model, wherever it is kept.
+    fn slot_snapshot(&self, slot: usize) -> Option<std::sync::Arc<ad_document::GeometrySnapshot>> {
+        let asset = match &self.compare.slots.get(slot)?.as_ref()?.holder {
+            compare::Holder::Basic => self.basic_asset(),
+            compare::Holder::Loaded(Some(asset)) => Some(asset.as_ref()),
+            compare::Holder::Loaded(None) => self.current.as_ref(),
+        }?;
+        Some(asset.snapshot().clone())
+    }
+    fn in_free(&self) -> bool {
+        self.parked.is_some() && self.compare.submode == compare::SubMode::Free
+    }
+    /// «Свободный»: the chosen model's bounds where it stands (no drag) and
+    /// its place.
+    fn free_base(&self) -> Option<(ad_document::Bounds, ad_render_vulkan::renderer::ScenePlace)> {
+        let shown = self.compare.shown?;
+        self.compare_layout_with(false)
+            .into_iter()
+            .find(|m| m.0 == shown)
+            .map(|m| (m.2, m.3))
+    }
+    /// «Свободный» gizmo: the Y ring turns the model about its own axis, the
+    /// floor square moves it, the Y arrow and the centre size it (view only).
+    fn free_gizmo_actions(&mut self, actions: &viewer_ui::Actions, width: u32, height: u32) {
+        let Some((bounds, _)) = self.free_base() else {
+            self.free_preview = None;
+            return;
+        };
+        if let Some((handle, [nx, ny])) = actions.model_drag {
+            let delta = self
+                .free_preview
+                .get_or_insert_with(|| model_gizmo::Delta::new(model_gizmo::pivot(bounds)));
+            let drag = [nx * width as f32, ny * height as f32];
+            match handle {
+                model_gizmo::Handle::Plane(2) => {
+                    if let Some(g) =
+                        model_gizmo::screen(&self.camera, bounds, None, None, width, height)
+                    {
+                        let axis_px = |axis: usize| {
+                            g.ends[axis].map(|end| {
+                                [
+                                    (end[0] - g.pivot[0]) * width as f32,
+                                    (end[1] - g.pivot[1]) * height as f32,
+                                ]
+                            })
+                        };
+                        if let (Some(u_px), Some(v_px)) = (axis_px(0), axis_px(2)) {
+                            let len = model_gizmo::handle_length(bounds);
+                            model_gizmo::drag_plane(delta, 2, len, drag, u_px, v_px);
+                        }
+                    }
+                }
+                model_gizmo::Handle::Axis(1) | model_gizmo::Handle::Scale => {
+                    model_gizmo::drag_scale(delta, ad_document::Placement::IDENTITY, drag[1]);
+                }
+                _ => {}
+            }
+        }
+        if let Some((1, step)) = actions.model_ring_drag {
+            self.free_turning = Some(1);
+            let delta = self
+                .free_preview
+                .get_or_insert_with(|| model_gizmo::Delta::new(model_gizmo::pivot(bounds)));
+            let origin = delta
+                .matrix()
+                .transform_point3(glam::Vec3::from_array(delta.pivot));
+            let eye = glam::Vec3::from_array(self.camera.eye(width, height)) - origin;
+            model_gizmo::drag_ring(delta, 1, step, glam::Vec3::Y.dot(eye.normalize_or_zero()));
+        }
+        if actions.model_drag_end {
+            self.finish_free_drag();
+        }
+    }
+    /// The drag becomes the chosen model's new place (view only).
+    fn finish_free_drag(&mut self) {
+        self.free_turning = None;
+        let Some(delta) = self.free_preview.take().filter(|d| !d.is_noop()) else {
+            return;
+        };
+        if let (Some(shown), Some((_, place))) = (self.compare.shown, self.free_base()) {
+            let placed =
+                compare::compose(place, delta.pivot, delta.factor, delta.turned, delta.offset);
+            self.compare.free[shown] = Some(placed);
+            eprintln!(
+                "compare_free_place slot={shown} offset={:?} scale={:.3} yaw={:.3}",
+                placed.offset, placed.scale, placed.yaw
+            );
+        }
+    }
+    fn in_viewports(&self) -> bool {
+        self.parked.is_some() && self.compare.submode == compare::SubMode::Viewports
+    }
+    /// The model whose viewport is under a window position (pixels).
+    fn viewport_slot_at(&self, x: f64, y: f64) -> Option<usize> {
+        let (x, y) = (x as f32, y as f32);
+        self.compare_cells
+            .iter()
+            .find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3])
+            .map(|(slot, _)| *slot)
+    }
+    /// A camera gesture in «Вьюпорты»: every camera when they are
+    /// synchronous, otherwise the one of the viewport the gesture started in.
+    fn move_viewport_cameras(&mut self, gesture: impl Fn(&mut Camera, f32)) {
+        for (slot, cell) in &self.compare_cells {
+            if self.compare.sync_cameras || self.compare_drag_slot == Some(*slot) {
+                gesture(&mut self.compare_cameras[*slot], cell[3]);
+            }
+        }
+    }
+    /// «Вьюпорты»: a viewport per model for this frame (window pixels).
+    fn compare_viewports(
+        &mut self,
+        scene: Option<ad_render_vulkan::ui::ViewportRect>,
+    ) -> Vec<ad_render_vulkan::renderer::CompareViewport> {
+        self.compare_cells.clear();
+        let Some(scene) = scene.filter(|_| self.in_viewports()) else {
+            return Vec::new();
+        };
+        let layout = self.compare_layout();
+        let cells = compare::viewport_grid(
+            layout.len(),
+            [
+                scene.x as f32,
+                scene.y as f32,
+                scene.width as f32,
+                scene.height as f32,
+            ],
+            compare::VIEWPORT_GAP * self.ui.context.pixels_per_point(),
+        );
+        let mut viewports = Vec::new();
+        for ((slot, document, bounds, _, _), cell) in layout.into_iter().zip(cells) {
+            self.compare_cells.push((slot, cell));
+            let rect = ad_render_vulkan::ui::ViewportRect {
+                x: cell[0].max(0.).round() as u32,
+                y: cell[1].max(0.).round() as u32,
+                width: cell[2].max(1.).round() as u32,
+                height: cell[3].max(1.).round() as u32,
+            };
+            let camera = &self.compare_cameras[slot];
+            let view_projection = camera.matrix(rect.width, rect.height);
+            viewports.push(ad_render_vulkan::renderer::CompareViewport {
+                rect,
+                document,
+                view_projection,
+                inverse_view_projection: glam::Mat4::from_cols_array_2d(&view_projection)
+                    .inverse()
+                    .to_cols_array_2d(),
+                eye: camera.eye(rect.width, rect.height),
+                grid: self.ui.floor.and_then(|theme| {
+                    ad_render_vulkan::grid::grid_for_bounds(bounds.min, bounds.max)
+                        .map(|grid| ad_render_vulkan::grid::GridSettings { theme, ..grid })
+                }),
+            });
+        }
+        viewports
     }
     /// All Compare models where they stand.
     fn compare_bounds(&self) -> Option<ad_document::Bounds> {
@@ -717,18 +1166,55 @@ impl App {
         for slot in failed {
             self.remove_slot(slot)?;
         }
+        // «Свободный»: a model keeps the place it got (also when others come).
+        if self.compare.submode == compare::SubMode::Free {
+            for (slot, _, _, place, _) in self.compare_layout_with(false) {
+                self.compare.free[slot].get_or_insert(place);
+            }
+        }
         let layout = self.compare_layout();
         let primary = layout.iter().find(|m| m.4).map(|m| m.3);
         let extras: Vec<_> = layout.iter().filter(|m| !m.4).map(|m| (m.1, m.3)).collect();
+        // ADR-0068 step 6: the floor under each model in its slot colour.
+        let glows: Vec<ad_render_vulkan::grid::FloorGlow> = if self.compare.highlight {
+            layout
+                .iter()
+                .map(|(slot, document, b, _, _)| {
+                    let [r, g, bl] = compare::SLOT_COLORS[*slot % compare::SLOTS];
+                    let footprint = (b.max[0] - b.min[0]).max(b.max[2] - b.min[2]);
+                    ad_render_vulkan::grid::FloorGlow {
+                        document: *document,
+                        center: [(b.min[0] + b.max[0]) / 2., (b.min[2] + b.max[2]) / 2.],
+                        floor_y: b.min[1],
+                        radius: (footprint * 0.75).max(1e-3),
+                        color: [r, g, bl].map(|c| f32::from(c) / 255.),
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_floor_glows(glows);
             renderer.set_scene_places(primary, &extras);
             // Work-Tree marks belong to Basic.
             renderer.set_draw_overrides(Vec::new());
         }
-        if std::mem::take(&mut self.compare_fit)
-            && let Some(bounds) = self.compare_bounds()
-        {
-            self.camera.fit(bounds);
+        if std::mem::take(&mut self.compare_fit) {
+            if let Some(bounds) = self.compare_bounds() {
+                self.camera.fit(bounds);
+            }
+            for (slot, _, bounds, _, _) in self.compare_layout() {
+                self.compare_cameras[slot].fit(bounds);
+            }
+            if self.compare.sync_cameras
+                && let Some(first) = self.first_slot()
+            {
+                let lead = self.compare_cameras[first].clone();
+                for camera in &mut self.compare_cameras {
+                    camera.copy_orientation(&lead);
+                }
+            }
         }
         Ok(())
     }
@@ -746,6 +1232,11 @@ impl App {
             .find(|m| m.0 == slot)
             .map(|m| m.1);
         if self.compare.remove(slot) {
+            if let Some(document) = document {
+                self.compare_picks.remove(&document.0);
+            }
+            self.compare_clips[slot] = CompareClip::default();
+            self.compare_shown_pose[slot] = None;
             if let (Some(document), Some(renderer)) = (document, self.renderer.as_mut()) {
                 renderer.remove_extra_scene(document)?;
             }
@@ -773,16 +1264,26 @@ impl App {
             return Ok(());
         }
         self.put_back_shown();
+        for clip in &mut self.compare_clips {
+            clip.controls.playing = false;
+            clip.anchor = None;
+        }
         let parked = self.parked.take().expect("Compare is open");
         self.current = parked.current;
         let renderer = self.renderer.as_mut().ok_or("No renderer for Basic")?;
         renderer.set_scene_places(Some(Default::default()), &[]);
+        renderer.set_floor_glows(Vec::new());
         renderer.clear_extra_scenes()?;
+        self.compare_picks.clear();
+        self.camera.reach_bounds(None);
         match self.current.as_ref() {
             Some(asset) => {
                 let tag = (asset.document().id(), asset.document().revision());
                 if renderer.scene_tag() != Some(tag) {
                     renderer.set_scene(asset.snapshot())?;
+                } else if std::mem::take(&mut self.basic_posed) {
+                    // Its clip played in Compare: back to the rest pose.
+                    renderer.set_scene_pose(asset.snapshot())?;
                 }
             }
             None => renderer.clear_scene()?,
@@ -793,6 +1294,9 @@ impl App {
         self.ui.tree = parked.tree;
         self.camera = parked.camera;
         self.playback.reset();
+        if parked.playback.clip.is_some() {
+            self.playback.apply(parked.playback);
+        }
         self.ui.playback = self.playback.controls;
         self.pick_cache = None;
         self.overrides_key = None;
@@ -834,6 +1338,77 @@ impl App {
             self.compare.arrangement = arrangement;
             self.compare_fit = true;
             eprintln!("compare_arrangement {arrangement:?}");
+        }
+        if let Some(submode) = self.compare_submode.take() {
+            if submode == compare::SubMode::Free && self.compare.submode == compare::SubMode::Lineup
+            {
+                for (slot, _, _, place, _) in self.compare_layout() {
+                    self.compare.free[slot].get_or_insert(place);
+                }
+            }
+            self.free_preview = None;
+            self.free_turning = None;
+            self.compare.submode = submode;
+            self.compare_fit = true;
+            eprintln!("compare_submode {submode:?}");
+        }
+        if let Some(sync) = self.compare_sync.take() {
+            self.compare.sync_cameras = sync;
+            // The cameras take the turn of the first model's camera.
+            if sync && let Some(first) = self.first_slot() {
+                let lead = self.compare_cameras[first].clone();
+                for camera in &mut self.compare_cameras {
+                    camera.copy_orientation(&lead);
+                }
+            }
+            eprintln!("compare_sync_cameras {sync}");
+        }
+        if let Some((slot, hidden)) = self.compare_hide.take() {
+            self.compare.set_hidden(slot, hidden);
+            self.compare_fit = true;
+            eprintln!("compare_hidden slot={slot} hidden={hidden}");
+        }
+        if let Some(slot) = self.compare_solo.take() {
+            self.compare.solo(slot);
+            self.compare_fit = true;
+            eprintln!("compare_solo slot={slot}");
+        }
+        if std::mem::take(&mut self.compare_show_all) {
+            self.compare.show_all();
+            self.compare_fit = true;
+            eprintln!("compare_show_all");
+        }
+        if let Some(on) = self.compare_highlight.take() {
+            self.compare.highlight = on;
+            eprintln!("compare_highlight {on}");
+        }
+        // A double click or «Открыть в Basic»: the Basic slot just goes back;
+        // another model replaces the Basic one after the unsaved guard.
+        if let Some(slot) = self.compare_open_basic.take()
+            && self.parked.is_some()
+        {
+            if self.compare.basic_slot() == Some(slot) {
+                self.leave_compare()?;
+            } else if self.compare.slots.get(slot).is_some_and(Option::is_some) {
+                self.pending_guard = Some(AfterSave::Promote(slot));
+            }
+        }
+        if let Some((slot, step)) = self.compare_clip.take() {
+            self.compare_clip_command(slot, step);
+        }
+        if let Some(play) = self.compare_play_all.take() {
+            for slot in 0..compare::SLOTS {
+                if self.compare_clips[slot].controls.playing != play {
+                    self.compare_clip_command(slot, 0);
+                }
+            }
+            eprintln!("compare_play_all {play}");
+        }
+        if std::mem::take(&mut self.compare_free_reset) {
+            self.compare.free = vec![None; compare::SLOTS];
+            self.free_preview = None;
+            self.compare_fit = true;
+            eprintln!("compare_free_reset");
         }
         if let Some(same) = self.compare_same_height.take() {
             self.compare.same_height = same;
@@ -911,7 +1486,174 @@ impl App {
                 }
                 self.compare_smoke = Some(step + 1);
             }
+            // «Вьюпорты» with synchronous cameras: a viewport per model.
             Some(4) if frames.is_multiple_of(4) => {
+                self.compare_submode = Some(compare::SubMode::Viewports);
+                self.compare_sync = Some(true);
+                self.compare_smoke = Some(6);
+            }
+            Some(6) if frames.is_multiple_of(4) => {
+                let viewports = self
+                    .renderer
+                    .as_ref()
+                    .map_or(0, Renderer::compare_viewports);
+                eprintln!(
+                    "compare_smoke viewports={viewports} cells={} sync={}",
+                    self.compare_cells.len(),
+                    self.compare.sync_cameras
+                );
+                if viewports != self.compare.count() {
+                    return Err("Compare smoke: not one viewport per model".into());
+                }
+                self.compare_submode = Some(compare::SubMode::Free);
+                self.compare_smoke = Some(10);
+            }
+            // «Свободный»: the chosen model doubled, turned and moved on the
+            // floor through the same path as a gizmo drag.
+            Some(10) if frames.is_multiple_of(4) => {
+                let Some((bounds, _)) = self.free_base() else {
+                    return Err("Compare smoke: no model chosen in «Свободный»".into());
+                };
+                let mut delta = model_gizmo::Delta::new(model_gizmo::pivot(bounds));
+                delta.factor = 2.;
+                delta.turned = 0.5;
+                delta.offset = [1., 0., 0.5];
+                self.free_preview = Some(delta);
+                self.finish_free_drag();
+                let (placed, place) = self.free_base().expect("Model still chosen");
+                let height = (bounds.max[1] - bounds.min[1]) * 2.;
+                let ok = placed.min[1].abs() < 1e-3
+                    && ((placed.max[1] - placed.min[1]) - height).abs() < 1e-3 * height.max(1.)
+                    && (place.yaw - 0.5).abs() < 1e-4;
+                eprintln!(
+                    "compare_smoke free ok={ok} floor={:.4} yaw={:.3}",
+                    placed.min[1], place.yaw
+                );
+                if !ok {
+                    return Err("Compare smoke: the free gizmo drag was not applied".into());
+                }
+                // A click on another model in the scene chooses it, the
+                // camera stays where it is.
+                let (w, h) = self.last_view;
+                // Aimed at the middle of the model's first triangle (a box
+                // centre can be empty space or the edge of a triangle).
+                let target = self
+                    .compare_layout()
+                    .into_iter()
+                    .find(|m| Some(m.0) != self.compare.shown)
+                    .and_then(|(slot, _, _, place, _)| {
+                        let snapshot = self.slot_snapshot(slot)?;
+                        let corner = |k: usize| {
+                            let i = *snapshot.indices.get(k)? as usize;
+                            snapshot
+                                .positions
+                                .get(i)
+                                .map(|p| glam::Vec3::from_array(*p))
+                        };
+                        let middle = (corner(0)? + corner(1)? + corner(2)?) / 3.;
+                        let centre = place.apply(middle.to_array());
+                        Some((slot, self.camera.project(centre, w, h)?))
+                    });
+                if let Some((slot, uv)) = target {
+                    let (x, y) = self.ui.viewport_pixel(uv);
+                    let picked = self.compare_pick(x, y);
+                    self.compare_click(x, y);
+                    eprintln!(
+                        "compare_smoke click expected={slot} picked={picked:?} chosen={:?}",
+                        self.compare.shown
+                    );
+                    if picked != Some(slot) || self.compare.shown != Some(slot) {
+                        return Err("Compare smoke: a click did not choose the model".into());
+                    }
+                }
+                self.compare_submode = Some(compare::SubMode::Lineup);
+                self.compare_smoke = Some(20);
+            }
+            // ADR-0068 step 5: the clip of the first model with clips plays
+            // (its slot's ▶), then pauses; the GPU pose read back must match
+            // the CPU pose of the same moment.
+            Some(20) if frames.is_multiple_of(4) => {
+                let slot = (0..compare::SLOTS).find(|&s| {
+                    self.slot_asset(s)
+                        .is_some_and(|a| !a.document().animation_clips().is_empty())
+                });
+                match slot {
+                    Some(slot) => {
+                        self.compare_clip = Some((slot, 0));
+                        self.compare_smoke = Some(21);
+                    }
+                    None => self.compare_smoke = Some(7),
+                }
+            }
+            Some(21) if frames.is_multiple_of(8) => {
+                let slot = (0..compare::SLOTS)
+                    .find(|&s| self.compare_clips[s].controls.playing)
+                    .ok_or("Compare smoke: no clip is playing")?;
+                self.compare_clip = Some((slot, 0));
+                self.compare_smoke = Some(22);
+            }
+            Some(22) => {
+                let Some((slot, (clip, time))) =
+                    (0..compare::SLOTS).find_map(|s| self.compare_shown_pose[s].map(|p| (s, p)))
+                else {
+                    return Err("Compare smoke: no clip pose was shown".into());
+                };
+                let document = self
+                    .slot_asset(slot)
+                    .map(|a| a.document().id())
+                    .ok_or("Compare smoke: the clip's model is gone")?;
+                let Some(renderer) = self.renderer.as_mut() else {
+                    return Ok(());
+                };
+                if renderer.skin_pending_of(document) {
+                    return Ok(());
+                }
+                let got = renderer.scene_positions_of(document)?;
+                let expected = self
+                    .slot_asset(slot)
+                    .expect("Model checked above")
+                    .document()
+                    .view()
+                    .animated_snapshot(
+                        clip,
+                        time,
+                        None,
+                        ad_document::ImportLimits::default(),
+                        &ad_document::Cancellation::default(),
+                    )?;
+                let error = got
+                    .iter()
+                    .zip(&expected.positions)
+                    .flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs() / (1. + b.abs())))
+                    .fold(0f32, f32::max);
+                let ok = got.len() == expected.positions.len() && error <= 1e-3;
+                eprintln!(
+                    "compare_smoke anim slot={slot} clip={clip} time={time:.3} vertices={} max_error={error:.2e} ok={ok}",
+                    got.len()
+                );
+                if !ok {
+                    return Err(
+                        "Compare smoke: the clip pose on the GPU differs from the CPU".into(),
+                    );
+                }
+                self.compare_play_all = Some(true);
+                self.compare_smoke = Some(23);
+            }
+            // «▶ Все» starts every model with clips; then «❚❚ Все».
+            Some(23) if frames.is_multiple_of(4) => {
+                let playing = self
+                    .compare_clips
+                    .iter()
+                    .filter(|c| c.controls.playing)
+                    .count();
+                eprintln!("compare_smoke play_all playing={playing}");
+                if playing == 0 {
+                    return Err("Compare smoke: «play all» started nothing".into());
+                }
+                self.compare_play_all = Some(false);
+                self.compare_smoke = Some(7);
+            }
+            Some(7) if frames.is_multiple_of(4) => {
                 // Edits and saving are refused in Compare.
                 if self.request_edit(EditKind::Undo) {
                     return Err("Compare smoke: an edit started in Compare".into());
@@ -955,6 +1697,81 @@ impl App {
                 );
                 if !preserved {
                     return Err("Compare smoke: the Basic model or its scene changed".into());
+                }
+                // ADR-0068 step 6: back to Compare for the slot menu and the
+                // highlight, then a model opened in Basic.
+                self.compare_toggle = true;
+                self.compare_smoke = Some(30);
+            }
+            Some(30) if self.parked.is_some() && frames.is_multiple_of(4) => {
+                // ADR-0068 step 7: the curtain with the table and charts.
+                self.ui.set_curtain(600.);
+                self.compare_smoke = Some(29);
+            }
+            Some(29) if frames.is_multiple_of(4) => {
+                let rows = self.compare_view().stats.len();
+                eprintln!(
+                    "compare_smoke table models={rows} slots={}",
+                    self.compare.count()
+                );
+                if rows != self.compare.count() {
+                    return Err("Compare smoke: the table does not list every model".into());
+                }
+                self.ui.set_curtain(0.);
+                self.compare_smoke = Some(34);
+            }
+            Some(34) if frames.is_multiple_of(4) => {
+                self.compare_highlight = Some(true);
+                let other = (0..compare::SLOTS)
+                    .find(|&s| {
+                        self.compare.slots[s].is_some() && Some(s) != self.compare.basic_slot()
+                    })
+                    .ok_or("Compare smoke: no Compare model left")?;
+                self.compare_hide = Some((other, true));
+                self.compare_smoke = Some(31);
+            }
+            Some(31) if frames.is_multiple_of(4) => {
+                let glows = self.renderer.as_ref().map_or(0, Renderer::floor_glows);
+                let drawn = self.compare_layout().len();
+                eprintln!(
+                    "compare_smoke highlight glows={glows} drawn={drawn} models={}",
+                    self.compare.count()
+                );
+                if glows != drawn || drawn + 1 != self.compare.count() {
+                    return Err("Compare smoke: highlight or hide did not apply".into());
+                }
+                self.compare_show_all = true;
+                self.compare_smoke = Some(32);
+            }
+            Some(32) if frames.is_multiple_of(4) => {
+                let other = (0..compare::SLOTS)
+                    .find(|&s| {
+                        self.compare.slots[s].is_some() && Some(s) != self.compare.basic_slot()
+                    })
+                    .ok_or("Compare smoke: no Compare model left")?;
+                if self.compare_layout().len() != self.compare.count() {
+                    return Err("Compare smoke: «Показать все» did not show every model".into());
+                }
+                self.expected_tag = self
+                    .slot_asset(other)
+                    .map(|a| (a.document().id(), a.document().revision()));
+                self.compare_open_basic = Some(other);
+                self.compare_smoke = Some(33);
+            }
+            Some(33) if self.parked.is_none() && !self.importing => {
+                let basic = self
+                    .current
+                    .as_ref()
+                    .map(|a| (a.document().id(), a.document().revision()));
+                let tag = self.renderer.as_ref().and_then(Renderer::scene_tag);
+                let ok = basic.is_some() && basic == self.expected_tag && tag == basic;
+                eprintln!(
+                    "compare_smoke promoted ok={ok} working_file={} dirty={}",
+                    self.working_path.is_some(),
+                    self.is_dirty()
+                );
+                if !ok {
+                    return Err("Compare smoke: the model did not open in Basic".into());
                 }
                 self.compare_smoke = Some(9);
             }
@@ -2258,7 +3075,69 @@ impl App {
             }
             AfterSave::Choose => self.choose_model(),
             AfterSave::Open(path) => self.start_import(path),
+            AfterSave::Promote(slot) => {
+                if let Err(error) = self.promote_to_basic(slot) {
+                    self.ui
+                        .set_status(format!("Модель не открыта в Basic: {error}"), true);
+                }
+            }
         }
+    }
+    /// ADR-0068 step 6: a Compare model becomes the Basic model (Compare
+    /// has been left and the unsaved guard has run). The previous Basic
+    /// model leaves; the new one gets its file as the working file.
+    fn promote_to_basic(&mut self, slot: usize) -> GpuResult<()> {
+        let Some(snapshot) = self.slot_snapshot(slot) else {
+            return Ok(());
+        };
+        // The scene first: if the upload fails, nothing changes.
+        self.renderer
+            .as_mut()
+            .ok_or("No renderer")?
+            .set_scene(&snapshot)?;
+        let Some((asset, path)) = self.compare.promote(slot) else {
+            return Ok(());
+        };
+        self.compare_clips[slot] = CompareClip::default();
+        self.compare_picks.clear();
+        self.playback.reset();
+        self.ui.playback = self.playback.controls;
+        self.reset_gizmo_state();
+        self.pending_preview = None;
+        self.queue = None;
+        self.confirmed = Some(Confirmed::imported(&asset));
+        self.working_path = path;
+        self.overwrite_confirmed = None;
+        self.camera.fit(asset.snapshot().bounds);
+        self.ui.tree.replace(asset.document());
+        self.pick_cache = None;
+        self.overrides_key = None;
+        self.basic_posed = false;
+        // ANIM-01, as when a file opens: a model with clips starts its first.
+        if self.ui.autoplay {
+            let durations: Vec<f32> = asset
+                .document()
+                .animation_clips()
+                .iter()
+                .map(|clip| clip.duration)
+                .collect();
+            if let Some(controls) = self.playback.controls.toggled(&durations) {
+                self.playback.apply(controls);
+                self.ui.playback = controls;
+                eprintln!("autoplay clip=0 clips={}", durations.len());
+            }
+        }
+        eprintln!(
+            "compare_promoted slot={slot} document={}",
+            asset.document().id().0
+        );
+        self.ui.set_status(
+            format!("Открыта в Basic: {}", asset.document().name()),
+            false,
+        );
+        self.current = Some(asset);
+        self.title();
+        Ok(())
     }
     fn choose_model(&mut self) {
         if let Some(window) = self.window.as_ref() {
@@ -2415,12 +3294,18 @@ impl App {
                     | A::Orbit
                     | A::Pan
                     | A::ToggleCompare
+                    | A::ToggleHighlight
             )
         {
             return;
         }
         match action {
             A::ToggleCompare => self.compare_toggle = true,
+            A::ToggleHighlight => {
+                if self.parked.is_some() {
+                    self.compare_highlight = Some(!self.compare.highlight);
+                }
+            }
             A::Open => self.open_requested(),
             A::Save => self.pending_overwrite = true,
             A::SaveCopy => self.pending_save = true,
@@ -3586,6 +4471,23 @@ impl App {
                 view_h,
             )
         });
+        if self.parked.is_some() {
+            self.ui.model_gizmo = if self.in_free() {
+                self.free_base().and_then(|(bounds, _)| {
+                    model_gizmo::screen(
+                        &self.camera,
+                        bounds,
+                        self.free_preview.as_ref(),
+                        self.free_turning,
+                        view_w,
+                        view_h,
+                    )
+                    .map(compare::free_handles)
+                })
+            } else {
+                None
+            };
+        }
         self.ui.helper_overlay = self
             .current
             .as_ref()
@@ -3634,7 +4536,7 @@ impl App {
                 guides: Some(std::sync::Arc::new(guides)),
             })
         });
-        self.ui.compare = self.parked.is_some().then(|| self.compare.view());
+        self.ui.compare = self.parked.is_some().then(|| self.compare_view());
         let (mut frame, mut actions) =
             self.ui
                 .frame(&window, self.current.as_ref(), self.importing);
@@ -3650,7 +4552,11 @@ impl App {
         }
         {
             let (width, height) = frame.scene.map_or((1, 1), |r| (r.width, r.height));
-            self.model_gizmo_actions(&actions, width, height);
+            if self.in_free() {
+                self.free_gizmo_actions(&actions, width, height);
+            } else {
+                self.model_gizmo_actions(&actions, width, height);
+            }
         }
         self.update_hover();
         let outline = self.outline_settings();
@@ -3675,12 +4581,19 @@ impl App {
             draws.dedup();
             (m.to_cols_array_2d(), draws)
         });
+        // ADR-0068 «Вьюпорты»: one viewport per model (none otherwise).
+        let compare_viewports = self.compare_viewports(frame.scene);
+        let viewports_on = !compare_viewports.is_empty();
         // ADR-0068: in Compare the floor and the shadow cover every model.
         let compare_bounds = if self.parked.is_some() {
             self.compare_bounds()
         } else {
             None
         };
+        // The far plane reaches every model and the floor, also when the
+        // camera is focused on one of them (owner 2026-11-29: the cut line).
+        self.camera
+            .reach_bounds(compare_bounds.filter(|_| !viewports_on));
         let renderer = self.renderer.as_mut().expect("Drawable renderer checked");
         renderer.set_outline(outline);
         let (width, height) = frame.scene.map_or((1, 1), |r| (r.width, r.height));
@@ -3727,10 +4640,12 @@ impl App {
         });
         renderer.set_grid(floor_grid);
         // ADR-0044: lamp shadow fitted to the model and its shadow on the floor.
+        renderer.set_compare_viewports(compare_viewports);
+        // Owner 2026-11-28: no shadows in «Вьюпорты» for now.
         renderer.set_shadow(
             self.current
                 .as_ref()
-                .filter(|_| self.ui.shadows)
+                .filter(|_| self.ui.shadows && !viewports_on)
                 .and_then(|asset| {
                     // Point lamp: a perspective shadow from the lamp itself.
                     let (centre, radius) = lamp_frame?;
@@ -3984,6 +4899,32 @@ impl App {
         if actions.compare_same_height.is_some() {
             self.compare_same_height = actions.compare_same_height;
         }
+        if actions.compare_submode.is_some() {
+            self.compare_submode = actions.compare_submode;
+        }
+        if actions.compare_sync.is_some() {
+            self.compare_sync = actions.compare_sync;
+        }
+        if actions.compare_clip.is_some() {
+            self.compare_clip = actions.compare_clip;
+        }
+        if actions.compare_play_all.is_some() {
+            self.compare_play_all = actions.compare_play_all;
+        }
+        if actions.compare_hide.is_some() {
+            self.compare_hide = actions.compare_hide;
+        }
+        if actions.compare_solo.is_some() {
+            self.compare_solo = actions.compare_solo;
+        }
+        self.compare_show_all |= actions.compare_show_all;
+        if actions.compare_open_basic.is_some() {
+            self.compare_open_basic = actions.compare_open_basic;
+        }
+        if actions.compare_highlight.is_some() {
+            self.compare_highlight = actions.compare_highlight;
+        }
+        self.compare_free_reset |= actions.compare_free_reset;
         if actions.save {
             self.pending_overwrite = true;
         }
@@ -4200,6 +5141,7 @@ impl App {
             }
         }
         self.process_compare()?;
+        self.advance_compare_clips()?;
         self.advance_compare_smoke()?;
         self.advance_edit_smoke()?;
         if self.smoke_queue
@@ -4445,6 +5387,8 @@ impl ApplicationHandler for App {
                     } else if inside && let Some(drag) = self.ui.bindings.drag(button, chord.mods) {
                         self.mouse = Some(button);
                         self.mouse_drag = Some(drag);
+                        self.compare_drag_slot =
+                            self.cursor.and_then(|(x, y)| self.viewport_slot_at(x, y));
                     } else if inside && button == MouseButton::Left && !on_gizmo {
                         // The left button is the cursor: a click selects, a
                         // drag on an object moves it (the whole selection
@@ -4475,7 +5419,7 @@ impl ApplicationHandler for App {
                             // Ctrl on an object or anything on empty space: a
                             // click changes the selection, a drag draws a box.
                             _ => {
-                                if let Some(start) = self.cursor {
+                                if let Some(start) = self.cursor.filter(|_| self.parked.is_none()) {
                                     self.marquee = Some(Marquee {
                                         start,
                                         now: start,
@@ -4521,7 +5465,10 @@ impl ApplicationHandler for App {
                     } else if let (Some((px, py)), Some((x, y))) = (self.press.take(), self.cursor)
                         && (px - x).hypot(py - y) < 5.
                     {
-                        if self.press_mods.ctrl || self.press_mods.shift {
+                        if self.parked.is_some() {
+                            // ADR-0068: a click on a model chooses it.
+                            self.compare_click(x, y);
+                        } else if self.press_mods.ctrl || self.press_mods.shift {
                             self.modified_click(x, y);
                         } else {
                             let picked = self.pick_at(x, y);
@@ -4549,6 +5496,12 @@ impl ApplicationHandler for App {
                     let dx = (position.x - x) as f32;
                     let dy = (position.y - y) as f32;
                     match self.mouse_drag {
+                        Some(input::Action::Orbit) if self.in_viewports() => {
+                            self.move_viewport_cameras(|camera, _| camera.orbit(dx, dy));
+                        }
+                        Some(input::Action::Pan) if self.in_viewports() => {
+                            self.move_viewport_cameras(|camera, height| camera.pan(dx, dy, height));
+                        }
                         Some(input::Action::Orbit) => self.camera.orbit(dx, dy),
                         Some(input::Action::Pan) => {
                             self.camera.pan(dx, dy, self.ui.camera_height())
@@ -4605,12 +5558,18 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 80.0,
                 };
                 let inside = self.cursor.is_some_and(|(x, y)| self.ui.camera_at(x, y));
-                if !consumed && inside {
-                    self.camera.zoom(if self.ui.bindings.invert_zoom {
-                        -steps
-                    } else {
-                        steps
-                    });
+                let steps = if self.ui.bindings.invert_zoom {
+                    -steps
+                } else {
+                    steps
+                };
+                if !consumed && inside && self.in_viewports() {
+                    self.compare_drag_slot =
+                        self.cursor.and_then(|(x, y)| self.viewport_slot_at(x, y));
+                    self.move_viewport_cameras(|camera, _| camera.zoom(steps));
+                    self.compare_drag_slot = None;
+                } else if !consumed && inside {
+                    self.camera.zoom(steps);
                 }
                 Ok(())
             }
@@ -5159,6 +6118,27 @@ fn run() -> GpuResult<()> {
         compare_arrangement: None,
         compare_same_height: None,
         compare_fit: false,
+        compare_cameras: (0..compare::SLOTS).map(|_| Camera::default()).collect(),
+        compare_submode: None,
+        compare_sync: None,
+        compare_drag_slot: None,
+        compare_cells: Vec::new(),
+        free_preview: None,
+        free_turning: None,
+        compare_free_reset: false,
+        compare_picks: std::collections::HashMap::new(),
+        compare_clips: (0..compare::SLOTS)
+            .map(|_| CompareClip::default())
+            .collect(),
+        compare_clip: None,
+        compare_play_all: None,
+        compare_hide: None,
+        compare_solo: None,
+        compare_show_all: false,
+        compare_open_basic: None,
+        compare_highlight: None,
+        basic_posed: false,
+        compare_shown_pose: vec![None; compare::SLOTS],
         smoke_compare,
         compare_smoke: None,
         failed_replacement_preserved: false,

@@ -69,6 +69,9 @@ pub struct Camera {
     pitch: f32,
     /// Orthographic projection (fixed side views); orbiting turns it off.
     ortho: bool,
+    /// ADR-0068: how far beyond the centre the view must still reach (all
+    /// Compare models and their floor); 0 = the fitted model only.
+    reach: f32,
 }
 impl Default for Camera {
     fn default() -> Self {
@@ -79,6 +82,7 @@ impl Default for Camera {
             yaw: 0.7,
             pitch: 0.35,
             ortho: false,
+            reach: 0.,
         }
     }
 }
@@ -96,6 +100,13 @@ impl Camera {
         self.ortho = false;
         self.yaw = (self.yaw - dx * 0.005) % std::f32::consts::TAU;
         self.pitch = (self.pitch + dy * 0.005).clamp(-1.5, 1.5);
+    }
+    /// ADR-0068 synchronous cameras: the same turn as another camera (its
+    /// own centre and zoom stay).
+    pub fn copy_orientation(&mut self, other: &Camera) {
+        self.yaw = other.yaw;
+        self.pitch = other.pitch;
+        self.ortho = other.ortho;
     }
     /// A fixed view around the current centre and zoom.
     pub fn set_view(&mut self, view: View) {
@@ -131,6 +142,18 @@ impl Camera {
         };
         self.center += (-right * dx + up * dy) * (self.distance * 0.828 / height.max(1.0));
     }
+    /// ADR-0068: the far plane also reaches every point of `scene` and its
+    /// floor (four scene radii around it), so focusing one model of many
+    /// does not cut the others or the floor; None: only the fitted model.
+    pub fn reach_bounds(&mut self, scene: Option<Bounds>) {
+        self.reach = scene.map_or(0., |b| {
+            let min = Vec3::from_array(b.min);
+            let max = Vec3::from_array(b.max);
+            let radius = (max - min).length() * 0.5;
+            let reach = (min * 0.5 + max * 0.5 - self.center).length() + radius * 4.5;
+            if reach.is_finite() { reach } else { 0. }
+        });
+    }
     pub fn zoom(&mut self, steps: f32) {
         self.distance =
             (self.distance * (-steps * 0.15).exp()).clamp(self.radius * 0.05, self.radius * 1000.0);
@@ -144,6 +167,7 @@ impl Camera {
         let near = (self.radius * 0.0001).max(distance / 500.).max(0.000001);
         let far = (distance + self.radius * 4.0)
             .max(self.radius * 10.0)
+            .max(distance + self.reach)
             .max(near * 100.0);
         let projection = if self.ortho {
             // Same size at the centre as the perspective view would show.
@@ -155,8 +179,8 @@ impl Camera {
                 half_w,
                 -half_h,
                 half_h,
-                (depth - self.radius * 4.).max(near),
-                depth + self.radius * 4.,
+                (depth - (self.radius * 4.).max(self.reach)).max(near),
+                depth + (self.radius * 4.).max(self.reach),
             )
         } else {
             rh::proj::vulkan::perspective(45f32.to_radians(), aspect, near, far)
@@ -245,6 +269,31 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// ADR-0068 (owner 2026-11-29): focused on one small model of many,
+    /// the far plane still reaches the farthest model and the floor.
+    #[test]
+    fn reach_keeps_far_models_and_the_floor_in_view() {
+        let mut camera = Camera::default();
+        camera.fit(Bounds {
+            min: [-0.5, 0., -0.5],
+            max: [0.5, 1., 0.5],
+        });
+        let far_point = [30., 0.5, -40.];
+        let depth = |camera: &Camera| {
+            let m = glam::Mat4::from_cols_array_2d(&camera.matrix(1200, 760));
+            let c = m * glam::Vec4::new(far_point[0], far_point[1], far_point[2], 1.);
+            c.z / c.w
+        };
+        // Reversed-Z: beyond the far plane the depth drops below 0.
+        assert!(depth(&camera) < 0., "cut without reach");
+        camera.reach_bounds(Some(Bounds {
+            min: [-0.5, 0., -45.],
+            max: [35., 2., 0.5],
+        }));
+        assert!((0.0..=1.0).contains(&depth(&camera)), "kept with reach");
+        camera.reach_bounds(None);
+        assert!(depth(&camera) < 0.);
+    }
     /// Owner report 2026-11-19: layered surfaces (eye/blush/apron decals)
     /// flickered when zoomed out. With reversed-Z on the D32 float buffer,
     /// surfaces 1e-4 radius apart far from the camera keep distinct depths,

@@ -1,3 +1,4 @@
+use crate::hint::Hint;
 use crate::{imports::PreparedAsset, ui_model::SceneTree};
 use ad_render_vulkan::{
     SurfaceSize,
@@ -58,7 +59,6 @@ pub enum TopMenu {
     View,
     Shading,
     Grid,
-    Light,
     Lamp,
     Exposure,
     Scene,
@@ -103,6 +103,20 @@ pub struct Actions {
     pub compare_remove: Option<usize>,
     pub compare_arrangement: Option<crate::compare::Arrangement>,
     pub compare_same_height: Option<bool>,
+    pub compare_submode: Option<crate::compare::SubMode>,
+    pub compare_sync: Option<bool>,
+    pub compare_free_reset: bool,
+    /// ADR-0068 step 5: a slot's clip (-1 previous, 0 play/pause, +1 next)
+    /// and play / pause every model.
+    pub compare_clip: Option<(usize, i8)>,
+    /// ADR-0068 step 6: hide / show a slot, solo, show all, open in Basic,
+    /// floor highlight.
+    pub compare_hide: Option<(usize, bool)>,
+    pub compare_solo: Option<usize>,
+    pub compare_show_all: bool,
+    pub compare_open_basic: Option<usize>,
+    pub compare_highlight: Option<bool>,
+    pub compare_play_all: Option<bool>,
     pub fit: bool,
     pub cancel: bool,
     /// Start a read-only repair preview for this source primitive.
@@ -308,6 +322,12 @@ pub struct ViewerUi {
     pub icons: crate::icons::Icons,
     /// ADR-0068: Multi Compare is open (slots shown), set by the app each frame.
     pub compare: Option<crate::compare::View>,
+    /// ADR-0068 step 7: width of the comparison curtain (points; 0 = closed).
+    curtain: f32,
+    #[cfg(test)]
+    ruler_rect: egui::Rect,
+    #[cfg(test)]
+    curtain_rows: usize,
     #[cfg(test)]
     mode_rects: Vec<(bool, egui::Rect)>,
     #[cfg(test)]
@@ -318,6 +338,14 @@ pub struct ViewerUi {
     arrangement_rects: Vec<(crate::compare::Arrangement, egui::Rect)>,
     #[cfg(test)]
     same_height_rect: egui::Rect,
+    #[cfg(test)]
+    submode_rects: Vec<(crate::compare::SubMode, egui::Rect)>,
+    #[cfg(test)]
+    sync_rect: egui::Rect,
+    #[cfg(test)]
+    clip_rects: Vec<(usize, i8, egui::Rect)>,
+    #[cfg(test)]
+    highlight_rect: egui::Rect,
     pub context: egui::Context,
     input: Option<egui_winit::State>,
     pub show_tree: bool,
@@ -562,10 +590,17 @@ impl Default for ViewerUi {
         visuals.selection.bg_fill = Color32::from_rgb(100, 42, 49);
         visuals.selection.stroke = egui::Stroke::new(1., Color32::from_rgb(255, 205, 208));
         context.set_visuals(visuals);
+        // Owner 2026-11-29: bolder hints after half a second.
+        crate::hint::install(&context);
         let icons = crate::icons::Icons::load(&context);
         Self {
             icons,
             compare: None,
+            curtain: 0.,
+            #[cfg(test)]
+            ruler_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            curtain_rows: 0,
             #[cfg(test)]
             mode_rects: Vec::new(),
             #[cfg(test)]
@@ -576,6 +611,14 @@ impl Default for ViewerUi {
             arrangement_rects: Vec::new(),
             #[cfg(test)]
             same_height_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            submode_rects: Vec::new(),
+            #[cfg(test)]
+            sync_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            clip_rects: Vec::new(),
+            #[cfg(test)]
+            highlight_rect: egui::Rect::NOTHING,
             context,
             input: None,
             show_tree: false,
@@ -825,7 +868,7 @@ impl ViewerUi {
                         .range(range.clone())
                         .max_decimals(4),
                 )
-                .on_hover_text("Куда сдвинута нижняя точка центра модели от исходного положения, в единицах файла. Тяните или введите число и нажмите Enter; отпускание — одна правка. Колёсико — шаг 1 % размера модели.");
+                .hint("Куда сдвинута нижняя точка центра модели от исходного положения, в единицах файла. Тяните или введите число и нажмите Enter; отпускание — одна правка. Колёсико — шаг 1 % размера модели.");
                 track(ui, r, &mut fields.offset[axis], extent * 0.01, range);
             }
         });
@@ -840,7 +883,7 @@ impl ViewerUi {
                         .range(-180.0..=180.0)
                         .max_decimals(2),
                 )
-                .on_hover_text(
+                .hint(
                     "Поворот вокруг вертикальной оси (по горизонтали) от нижней точки центра. Колёсико — шаг 1°.",
                 );
             track(ui, r, &mut fields.yaw, 1., -180.0..=180.0);
@@ -853,7 +896,7 @@ impl ViewerUi {
                         .range(-89.9..=89.9)
                         .max_decimals(2),
                 )
-                .on_hover_text(
+                .hint(
                     "Наклон вокруг горизонтальной оси X (по вертикали) от нижней точки центра. Колёсико — шаг 1°.",
                 );
             track(ui, r, &mut fields.pitch, 1., -89.9..=89.9);
@@ -868,7 +911,7 @@ impl ViewerUi {
                         .range(Placement::MIN_SCALE..=Placement::MAX_SCALE)
                         .max_decimals(4),
                 )
-                .on_hover_text(
+                .hint(
                     "Равномерный масштаб относительно исходного размера, от нижней точки центра. Колёсико — шаг 0.01.",
                 );
             track(
@@ -880,14 +923,14 @@ impl ViewerUi {
             );
             if ui
                 .button("На пол")
-                .on_hover_text("Поставить нижнюю точку модели на Y = 0")
+                .hint("Поставить нижнюю точку модели на Y = 0")
                 .clicked()
             {
                 actions.place = Some(crate::model_gizmo::on_floor(self.placement, bounds));
             }
             if ui
                 .button("В центр")
-                .on_hover_text("Нижнюю точку центра модели — над началом координат (X = Z = 0)")
+                .hint("Нижнюю точку центра модели — над началом координат (X = Z = 0)")
                 .clicked()
             {
                 actions.place = Some(crate::model_gizmo::centred(self.placement, bounds));
@@ -991,7 +1034,7 @@ impl ViewerUi {
                             }
                             if ui
                                 .small_button("Сброс")
-                                .on_hover_text("Вернуть значения по умолчанию для этого действия")
+                                .hint("Вернуть значения по умолчанию для этого действия")
                                 .clicked()
                             {
                                 self.bindings.reset(action);
@@ -1241,7 +1284,7 @@ impl ViewerUi {
                         self.model_turn = None;
                         self.model_free_drag = None;
                     }
-                    response.on_hover_text(match handle {
+                    response.hint(match handle {
                         Handle::Plane(0) => "Тяните квадрат — сдвиг в плоскости XY (вровень со стеной, смотрящей вдоль Z). Отпускание — одна правка (Ctrl+Z отменит).",
                         Handle::Plane(1) => "Тяните квадрат — сдвиг в плоскости YZ (вровень со стеной, смотрящей вдоль X). Отпускание — одна правка (Ctrl+Z отменит).",
                         Handle::Plane(_) => "Тяните квадрат — сдвиг по полу (X и Z, высота не меняется). Отпускание — одна правка (Ctrl+Z отменит).",
@@ -1316,7 +1359,7 @@ impl ViewerUi {
                         Handle::Rotate(_) => "Тяните по кругу вокруг центра — повернуть модель вокруг оси Y. Чем дальше мышь, тем точнее. Отпускание — одна правка (Ctrl+Z отменит).",
                         Handle::Scale | Handle::Plane(_) => "Тяните вверх — крупнее, вниз — мельче (от нижней точки центра). ПКМ — меню.",
                     };
-                    let response = response.on_hover_text(hint);
+                    let response = response.hint(hint);
                     if handle == Handle::Scale {
                         response.context_menu(|ui| {
                             if ui
@@ -1494,7 +1537,7 @@ impl ViewerUi {
                                 }
                             }
                         }
-                        response.on_hover_text(hint);
+                        response.hint(hint);
                     });
             }
         }
@@ -1518,21 +1561,30 @@ impl ViewerUi {
                 if hot && self.lamp_hot.is_none() {
                     self.lamp_hot = Some(LampPart::Icon);
                 }
-                let radius = if hot { 8. } else { 6. };
-                let painter = ui.painter();
-                let dark = egui::Stroke::new(1.5, Color32::from_rgb(40, 36, 24));
-                painter.circle_filled(rect.center(), radius, color);
-                painter.circle_stroke(rect.center(), radius, dark);
-                for i in 0..8 {
-                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                    let v = egui::vec2(a.cos(), a.sin());
-                    painter.line_segment(
-                        [
-                            rect.center() + v * (radius + 2.),
-                            rect.center() + v * (radius + 5.),
-                        ],
-                        egui::Stroke::new(2., color),
+                // ADR-0068 §7: the same sun as the lamp switch.
+                if let Some(image) = self.icons.image(crate::icons::Icon::Sun, 28.) {
+                    let side = if hot { 28. } else { 24. };
+                    image.paint_at(
+                        ui,
+                        egui::Rect::from_center_size(rect.center(), egui::vec2(side, side)),
                     );
+                } else {
+                    let radius = if hot { 8. } else { 6. };
+                    let painter = ui.painter();
+                    let dark = egui::Stroke::new(1.5, Color32::from_rgb(40, 36, 24));
+                    painter.circle_filled(rect.center(), radius, color);
+                    painter.circle_stroke(rect.center(), radius, dark);
+                    for i in 0..8 {
+                        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                        let v = egui::vec2(a.cos(), a.sin());
+                        painter.line_segment(
+                            [
+                                rect.center() + v * (radius + 2.),
+                                rect.center() + v * (radius + 5.),
+                            ],
+                            egui::Stroke::new(2., color),
+                        );
+                    }
                 }
                 if response.dragged_by(egui::PointerButton::Primary) {
                     let d = response.drag_delta();
@@ -1540,7 +1592,7 @@ impl ViewerUi {
                         actions.lamp_drag = Some([d.x, d.y]);
                     }
                 }
-                let response = response.on_hover_text(
+                let response = response.hint(
                     "Лампа. Тяните — повернуть свет вокруг модели; голубые стрелки — только по горизонтали, оранжевые — только по высоте; правая кнопка — меню.",
                 );
                 response.context_menu(|ui| {
@@ -1592,6 +1644,23 @@ impl ViewerUi {
         self.menu = None;
     }
     /// Viewport coordinates (0..1, y down) of a window position in pixels.
+    /// Window pixel of a viewport position (0..1): the inverse of
+    /// `viewport_uv` (smoke clicks).
+    pub fn viewport_pixel(&self, uv: [f32; 2]) -> (f64, f64) {
+        let scale = self.context.pixels_per_point() as f64;
+        (
+            (self.scene.min.x + uv[0] * self.scene.width()) as f64 * scale,
+            (self.scene.min.y + uv[1] * self.scene.height()) as f64 * scale,
+        )
+    }
+    /// ADR-0068 step 7: the comparison curtain is open (Compare only).
+    pub fn curtain_open(&self) -> bool {
+        self.curtain > 0.
+    }
+    /// Smoke: open or close the curtain (points).
+    pub fn set_curtain(&mut self, width: f32) {
+        self.curtain = width.max(0.);
+    }
     pub fn viewport_uv(&self, x: f64, y: f64) -> Option<[f32; 2]> {
         let scale = self.context.pixels_per_point() as f64;
         let p = egui::pos2((x / scale) as f32, (y / scale) as f32);
@@ -1735,20 +1804,20 @@ impl ViewerUi {
             }
             egui::Panel::bottom("status").exact_size(if self.error.is_some(){64.}else{32.}).resizable(false).show(root,|ui| {
                 if let Some(error)=&self.error {
-                    ui.add(egui::Label::new(RichText::new(error).color(Color32::from_rgb(255,173,173))).truncate()).on_hover_text(error);
+                    ui.add(egui::Label::new(RichText::new(error).color(Color32::from_rgb(255,173,173))).truncate()).hint(error);
                 }
                 ui.horizontal(|ui| {
                     if loading {
                         ui.spinner();
                         if width>=430. {ui.label("Загрузка GLB…");}
-                        actions.cancel|=ui.button(if width>=430. {"Отменить · Esc"} else {"Отменить"}).on_hover_text("Отменить загрузку · Esc").clicked();
+                        actions.cancel|=ui.button(if width>=430. {"Отменить · Esc"} else {"Отменить"}).hint("Отменить загрузку · Esc").clicked();
                     }
                     else if let Some(busy)=&self.edit.busy {
                         ui.spinner();
                         if width>=430. {ui.label(busy);}
-                        actions.cancel_edit|=ui.button("Отменить подготовку").on_hover_text("Модель не изменится · Esc").clicked();
+                        actions.cancel_edit|=ui.button("Отменить подготовку").hint("Модель не изменится · Esc").clicked();
                     }
-                    else if self.status_warning {ui.add(egui::Label::new(RichText::new(&self.status).color(Color32::from_rgb(255,190,120))).truncate()).on_hover_text(&self.status);}
+                    else if self.status_warning {ui.add(egui::Label::new(RichText::new(&self.status).color(Color32::from_rgb(255,190,120))).truncate()).hint(&self.status);}
                     else {ui.label(&self.status);}
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
                         self.bug_button(ui);
@@ -1797,7 +1866,9 @@ impl ViewerUi {
                 } else {
                     self.joint_drag=None;
                 }
-                if basic && asset.is_some() && !read_only && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
+                // ADR-0068: the simplified gizmo of «Свободный» too.
+                let free=compare.as_ref().is_some_and(|v| v.submode==crate::compare::SubMode::Free);
+                if ((basic && !read_only) || free) && asset.is_some() && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
                     self.model_gizmo_ui(&context,root,gizmo,&mut actions);
                 } else {
                     self.model_turn=None;
@@ -1816,6 +1887,10 @@ impl ViewerUi {
                     self.playback_bar(&context,asset,&mut actions);
                     self.compare_button(&context,&mut actions);
                 } else {
+                    if let Some(view)=compare.as_ref() {
+                        self.viewport_labels(root,view);
+                        self.comparison_curtain(&context,view,width);
+                    }
                     self.strip_rect=egui::Rect::NOTHING;
                     self.corner_rect=egui::Rect::NOTHING;
                     self.bar_rect=egui::Rect::NOTHING;
@@ -1872,8 +1947,8 @@ impl ViewerUi {
                     ui.weak(format!("Новая сцена на GPU: {:.1} МиБ геометрии; текстуры загружаются заново. Новые G006 после удаления треугольников — не обязательно новые дыры.",info.geometry_bytes as f64/1048576.));
                     ui.separator();
                     ui.horizontal(|ui| {
-                        let apply=ui.add_enabled(ready,egui::Button::new("Применить")).on_hover_text("Опубликовать правку целиком: индексы, история, анализ и сцена. Отменяется через «Отменить правку».");
-                        let discard=ui.button("Отмена").on_hover_text("Закрыть предпросмотр; модель не изменится.");
+                        let apply=ui.add_enabled(ready,egui::Button::new("Применить")).hint("Опубликовать правку целиком: индексы, история, анализ и сцена. Отменяется через «Отменить правку».");
+                        let discard=ui.button("Отмена").hint("Закрыть предпросмотр; модель не изменится.");
                         #[cfg(test)]
                         {self.apply_rect=apply.rect;self.discard_rect=discard.rect;}
                         actions.apply|=apply.clicked();
@@ -1889,7 +1964,7 @@ impl ViewerUi {
                         Some(q) if q.running => {
                             ui.label(format!("Выполнено: {} · пропущено: {}",q.done.len(),q.skipped.len()));
                             if let Some(current)=&q.current {ui.label(format!("Сейчас: {current}"));}
-                            actions.queue_stop|=ui.button("Остановить").on_hover_text("Текущий шаг отменяется; уже применённые ремонты остаются и отменяются через «Отменить правку».").clicked();
+                            actions.queue_stop|=ui.button("Остановить").hint("Текущий шаг отменяется; уже применённые ремонты остаются и отменяются через «Отменить правку».").clicked();
                         }
                         _ => {
                             if let Some(q)=&self.edit.queue {
@@ -1915,7 +1990,7 @@ impl ViewerUi {
                         }
                     }
                     ui.separator();
-                    actions.history_open|=ui.button("История ремонта…").on_hover_text("Прошлые ремонты и сохранения из всех запусков программы. Это не проверка текущей модели.").clicked();
+                    actions.history_open|=ui.button("История ремонта…").hint("Прошлые ремонты и сохранения из всех запусков программы. Это не проверка текущей модели.").clicked();
                 });
                 self.show_queue&=open;
             }
@@ -2061,7 +2136,7 @@ mod tests {
             normal_maps: false,
             ao_maps: false,
             emission: false,
-            menu: Some(TopMenu::Light),
+            menu: Some(TopMenu::Sky),
             ..Default::default()
         };
         let source = std::sync::Arc::<[u8]>::from(
@@ -2307,16 +2382,25 @@ mod tests {
             slots: (0..crate::compare::SLOTS).map(|_| None).collect(),
             shown: Some(0),
             queued: 1,
+            submode: crate::compare::SubMode::Lineup,
+            sync_cameras: false,
             arrangement: crate::compare::Arrangement::Line,
             same_height: false,
+            highlight: false,
+            stats: Vec::new(),
         };
         view.slots[0] = Some(crate::compare::SlotView {
             name: "Basic.glb".into(),
             basic: true,
+            ..Default::default()
         });
         view.slots[3] = Some(crate::compare::SlotView {
             name: "Other.glb".into(),
             basic: false,
+            clips: 2,
+            clip: Some("Walk".into()),
+            playing: false,
+            hidden: false,
         });
         ui.compare = Some(view);
         ui.tab_rects.clear();
@@ -2335,6 +2419,23 @@ mod tests {
         let slot = ui.slot_rects[3];
         let actions = click(&mut ui, None, slot, size);
         assert_eq!(actions.compare_show, Some(3));
+        // ADR-0068 step 5: the clip buttons of a model with clips, on top of
+        // its slot (they do not choose the slot).
+        let buttons: Vec<_> = ui
+            .clip_rects
+            .iter()
+            .filter(|(s, _, _)| *s == 3)
+            .map(|(_, step, rect)| (*step, *rect))
+            .collect();
+        assert_eq!(buttons.iter().map(|b| b.0).collect::<Vec<_>>(), [-1, 0, 1]);
+        assert!(buttons.iter().all(|b| slot.contains_rect(b.1)));
+        let actions = click(&mut ui, None, buttons[1].1, size);
+        assert_eq!(actions.compare_clip, Some((3, 0)));
+        assert_eq!(actions.compare_show, None);
+        assert!(
+            ui.clip_rects.iter().all(|(s, _, _)| *s == 3),
+            "no buttons without clips"
+        );
         // An empty slot does nothing.
         let empty = ui.slot_rects[5];
         let actions = click(&mut ui, None, empty, size);
@@ -2354,6 +2455,57 @@ mod tests {
         let height = ui.same_height_rect;
         let actions = click(&mut ui, None, height, size);
         assert_eq!(actions.compare_same_height, Some(true));
+        let glow = ui.highlight_rect;
+        let actions = click(&mut ui, None, glow, size);
+        assert_eq!(actions.compare_highlight, Some(true));
+        // «Вьюпорты»: chosen from the block; there, «Синхронная камера»
+        // takes the place of the arrangements.
+        let viewports = ui
+            .submode_rects
+            .iter()
+            .find(|(m, _)| *m == crate::compare::SubMode::Viewports)
+            .unwrap()
+            .1;
+        let actions = click(&mut ui, None, viewports, size);
+        assert_eq!(
+            actions.compare_submode,
+            Some(crate::compare::SubMode::Viewports)
+        );
+        if let Some(view) = ui.compare.as_mut() {
+            view.submode = crate::compare::SubMode::Viewports;
+        }
+        warm(&mut ui, None, size);
+        assert!(ui.arrangement_rects.is_empty());
+        let sync = ui.sync_rect;
+        let actions = click(&mut ui, None, sync, size);
+        assert_eq!(actions.compare_sync, Some(true));
+        // «Свободный» is chosen the same way.
+        let free = ui
+            .submode_rects
+            .iter()
+            .find(|(m, _)| *m == crate::compare::SubMode::Free)
+            .unwrap()
+            .1;
+        let actions = click(&mut ui, None, free, size);
+        assert_eq!(actions.compare_submode, Some(crate::compare::SubMode::Free));
+        // ADR-0068 step 7: the ruler opens the curtain with the table.
+        assert!(!ui.curtain_open());
+        let ruler = ui.ruler_rect;
+        click(&mut ui, None, ruler, size);
+        assert!(ui.curtain_open());
+        if let Some(view) = ui.compare.as_mut() {
+            view.stats = vec![crate::compare::ModelStats {
+                slot: 3,
+                name: "Other.glb".into(),
+                draw_calls: 5,
+                ..Default::default()
+            }];
+        }
+        warm(&mut ui, None, size);
+        assert_eq!(ui.curtain_rows, 16);
+        let ruler = ui.ruler_rect;
+        click(&mut ui, None, ruler, size);
+        assert!(!ui.curtain_open(), "a second click closes it");
         // The Basic mode button asks to go back.
         let basic = ui.mode_rects.iter().find(|(c, _)| !c).unwrap().1;
         let actions = click(&mut ui, None, basic, size);
@@ -2399,7 +2551,6 @@ mod tests {
                 TopMenu::View,
                 TopMenu::Shading,
                 TopMenu::Grid,
-                TopMenu::Light,
                 TopMenu::Lamp,
                 TopMenu::Exposure,
                 TopMenu::Scene,
@@ -2605,7 +2756,6 @@ FORMAT=32-bit_rle_rgbe
                 TopMenu::Settings,
                 TopMenu::View,
                 TopMenu::Grid,
-                TopMenu::Light,
                 TopMenu::Lamp,
                 TopMenu::Exposure,
                 TopMenu::Scene,
@@ -3004,7 +3154,7 @@ FORMAT=32-bit_rle_rgbe
         let size = (1400., 900.);
         warm(&mut ui, None, size);
         let strip = ui.strip_rect;
-        assert!(strip.is_positive() && strip.top() >= 48.);
+        assert!(strip.is_positive() && strip.top() >= super::panels::TOP_BAR);
         // The strip is part of the background layer.
         let empty = egui::pos2(strip.right() - 8., strip.center().y);
         let layer = ui.context.layer_id_at(empty);

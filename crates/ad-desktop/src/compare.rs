@@ -24,6 +24,8 @@ pub const SLOT_COLORS: [[u8; 3]; SLOTS] = [
 /// Starting CPU budget of all Compare models together (ADR-0068 §2), to be
 /// tuned after measuring the owner's models.
 pub const CPU_BUDGET: u64 = 16 << 30;
+/// Gap between «Вьюпорты» cells, in interface points.
+pub const VIEWPORT_GAP: f32 = 4.;
 /// Compare documents get ids far above Basic import tickets, so a Compare
 /// model never shares a document id (picking, Work-Tree, GPU scene tag)
 /// with a Basic one.
@@ -43,6 +45,22 @@ pub struct Entry {
     pub bytes: u64,
     pub gpu_bytes: u64,
     pub holder: Holder,
+    /// The file it was opened from (it becomes the working file in Basic).
+    pub path: Option<PathBuf>,
+    /// ADR-0068 step 6: not drawn (hidden, or solo of another model).
+    pub hidden: bool,
+}
+
+/// Compare sub-modes (owner 2026-11-28); «Свободный» comes later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubMode {
+    /// Every model in its own viewport with its own camera.
+    Viewports,
+    /// Every model in one scene on a shared floor.
+    #[default]
+    Lineup,
+    /// One scene; each model turned, moved on the floor and sized by hand.
+    Free,
 }
 
 /// «В линейку» arrangements (owner 2026-11-28).
@@ -57,11 +75,18 @@ pub enum Arrangement {
 pub struct Compare {
     pub slots: Vec<Option<Entry>>,
     pub shown: Option<usize>,
+    pub submode: SubMode,
+    /// Viewports: every camera follows the same gestures.
+    pub sync_cameras: bool,
     pub arrangement: Arrangement,
     /// Auto-height: every model scaled (view only) to the same height.
     pub same_height: bool,
     /// GPU budget of the Compare scenes (set from the device on entry).
     pub gpu_budget: u64,
+    /// ADR-0068 step 6: each model's floor lit in its slot colour (Ctrl+`).
+    pub highlight: bool,
+    /// «Свободный»: where each slot's model stands (view only).
+    pub free: Vec<Option<ScenePlace>>,
     pending: VecDeque<PathBuf>,
     loading: Option<PathBuf>,
     imports: Worker<PathBuf, PreparedAsset>,
@@ -100,9 +125,13 @@ impl Compare {
         Self {
             slots: (0..SLOTS).map(|_| None).collect(),
             shown: None,
+            submode: SubMode::Lineup,
+            sync_cameras: false,
             arrangement: Arrangement::Line,
             same_height: false,
             gpu_budget: u64::MAX,
+            highlight: false,
+            free: vec![None; SLOTS],
             pending: VecDeque::new(),
             loading: None,
             imports: Worker::new(prepare, "Importer could not safely decode this model"),
@@ -143,6 +172,8 @@ impl Compare {
             bytes: 0,
             gpu_bytes: 0,
             holder: Holder::Basic,
+            path: None,
+            hidden: false,
         });
         Some(slot)
     }
@@ -182,12 +213,12 @@ impl Compare {
         let name = file_name(&path);
         Some(match completion.result {
             Err(error) => Polled::Refused(format!("{name}: {error}")),
-            Ok(asset) => self.admit(name, asset),
+            Ok(asset) => self.admit(name, asset, path),
         })
     }
     /// ADR-0068 §2: a model is kept only if all Compare models together stay
     /// within the CPU budget and a slot is free.
-    fn admit(&mut self, name: String, asset: PreparedAsset) -> Polled {
+    fn admit(&mut self, name: String, asset: PreparedAsset, path: PathBuf) -> Polled {
         let bytes = accounted_bytes(&asset);
         if self.total_bytes().saturating_add(bytes) > CPU_BUDGET {
             return Polled::Refused(format!(
@@ -218,6 +249,8 @@ impl Compare {
             bytes,
             gpu_bytes,
             holder: Holder::Loaded(Some(Box::new(asset))),
+            path: Some(path),
+            hidden: false,
         });
         Polled::Added(slot)
     }
@@ -231,11 +264,47 @@ impl Compare {
             .is_some_and(|e| matches!(e.holder, Holder::Loaded(Some(_))));
         if removable {
             self.slots[slot] = None;
+            self.free[slot] = None;
             if self.shown == Some(slot) {
                 self.shown = None;
             }
         }
         removable
+    }
+    /// ADR-0068 step 6: «Открыть в Basic» — the slot's model becomes the
+    /// Basic model (its slot is the Basic slot now) and the previous Basic
+    /// model leaves Compare. Returns the model and its file.
+    pub fn promote(&mut self, slot: usize) -> Option<(PreparedAsset, Option<PathBuf>)> {
+        let asset = self.take(slot)?;
+        if let Some(old) = self.basic_slot() {
+            self.slots[old] = None;
+            self.free[old] = None;
+        }
+        let entry = self.slots[slot].as_mut()?;
+        entry.holder = Holder::Basic;
+        entry.bytes = 0;
+        entry.gpu_bytes = 0;
+        entry.hidden = false;
+        self.shown = Some(slot);
+        Some((asset, entry.path.clone()))
+    }
+    /// Hide or show one model; `solo` shows only it; `all` shows every one.
+    pub fn set_hidden(&mut self, slot: usize, hidden: bool) {
+        if let Some(Some(entry)) = self.slots.get_mut(slot) {
+            entry.hidden = hidden;
+        }
+    }
+    pub fn solo(&mut self, slot: usize) {
+        for (s, entry) in self.slots.iter_mut().enumerate() {
+            if let Some(entry) = entry {
+                entry.hidden = s != slot;
+            }
+        }
+    }
+    pub fn show_all(&mut self) {
+        for entry in self.slots.iter_mut().flatten() {
+            entry.hidden = false;
+        }
     }
     /// Takes a Compare model out of its slot to show it.
     pub fn take(&mut self, slot: usize) -> Option<PreparedAsset> {
@@ -270,27 +339,7 @@ pub fn gpu_accounted_bytes(asset: &PreparedAsset) -> u64 {
 /// is put with its bottom centre on the floor point of its place; with
 /// `same_height` all get the mean height. Input order is kept.
 pub fn arrange(bounds: &[Bounds], arrangement: Arrangement, same_height: bool) -> Vec<ScenePlace> {
-    let heights: Vec<f32> = bounds.iter().map(|b| b.max[1] - b.min[1]).collect();
-    let usable: Vec<f32> = heights
-        .iter()
-        .copied()
-        .filter(|h| h.is_finite() && *h > 1e-6)
-        .collect();
-    let target = if usable.is_empty() {
-        1.
-    } else {
-        usable.iter().sum::<f32>() / usable.len() as f32
-    };
-    let scales: Vec<f32> = heights
-        .iter()
-        .map(|&h| {
-            if same_height && h.is_finite() && h > 1e-6 {
-                target / h
-            } else {
-                1.
-            }
-        })
-        .collect();
+    let scales = scales(bounds, same_height);
     // Footprint after scaling (X width, Z depth) and a gap between models.
     let sizes: Vec<(f32, f32)> = bounds
         .iter()
@@ -355,11 +404,23 @@ pub fn arrange(bounds: &[Bounds], arrangement: Arrangement, same_height: bool) -
             }
         }
     };
+    stand(bounds, &scales, &spots)
+}
+
+/// ADR-0068 «Вьюпорты»: every model alone, its bottom centre at the origin
+/// (with «Одна высота» the same scale as in the lineup).
+pub fn arrange_apart(bounds: &[Bounds], same_height: bool) -> Vec<ScenePlace> {
+    let scales = scales(bounds, same_height);
+    stand(bounds, &scales, &vec![[0., 0.]; bounds.len()])
+}
+
+/// Each model's bottom centre on its floor spot, scaled.
+fn stand(bounds: &[Bounds], scales: &[f32], spots: &[[f32; 2]]) -> Vec<ScenePlace> {
     bounds
         .iter()
-        .zip(&scales)
+        .zip(scales)
         .zip(spots)
-        .map(|((b, &s), [x, z])| {
+        .map(|((b, &s), &[x, z])| {
             let bottom = [
                 (b.min[0] + b.max[0]) / 2.,
                 b.min[1],
@@ -377,6 +438,103 @@ pub fn arrange(bounds: &[Bounds], arrangement: Arrangement, same_height: bool) -
             }
         })
         .collect()
+}
+
+/// «Одна высота»: every model scaled to the mean height (flat ones keep 1).
+fn scales(bounds: &[Bounds], same_height: bool) -> Vec<f32> {
+    let heights: Vec<f32> = bounds.iter().map(|b| b.max[1] - b.min[1]).collect();
+    let usable: Vec<f32> = heights
+        .iter()
+        .copied()
+        .filter(|h| h.is_finite() && *h > 1e-6)
+        .collect();
+    let target = if usable.is_empty() {
+        1.
+    } else {
+        usable.iter().sum::<f32>() / usable.len() as f32
+    };
+    heights
+        .iter()
+        .map(|&h| {
+            if same_height && h.is_finite() && h > 1e-6 {
+                target / h
+            } else {
+                1.
+            }
+        })
+        .collect()
+}
+
+/// ADR-0068 «Вьюпорты»: cells for `n` models in `rect` (x, y, width,
+/// height): one row up to three models, then two rows (2 → halves,
+/// 4 → quarters, 6 → 3 × 2, 10 → 5 × 2); a short last row is centred.
+pub fn viewport_grid(n: usize, rect: [f32; 4], gap: f32) -> Vec<[f32; 4]> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let rows = if n <= 3 { 1 } else { 2 };
+    let columns = n.div_ceil(rows);
+    let width = ((rect[2] - gap * (columns - 1) as f32) / columns as f32).max(1.);
+    let height = ((rect[3] - gap * (rows - 1) as f32) / rows as f32).max(1.);
+    (0..n)
+        .map(|i| {
+            let (row, column) = (i / columns, i % columns);
+            let in_row = (n - row * columns).min(columns);
+            let shift = (columns - in_row) as f32 * (width + gap) / 2.;
+            [
+                rect[0] + shift + column as f32 * (width + gap),
+                rect[1] + row as f32 * (height + gap),
+                width,
+                height,
+            ]
+        })
+        .collect()
+}
+
+/// Smallest and largest size a model can be given in «Свободный».
+pub const FREE_SCALE: std::ops::RangeInclusive<f32> = 1e-3..=1e3;
+
+/// ADR-0068 «Свободный»: a model's place after a gizmo drag — scaled by
+/// `factor` and turned by `turn` radians about +Y around `pivot` (its bottom
+/// centre where it stands), then moved by `offset` along the floor. The
+/// height above the floor never changes.
+pub fn compose(
+    place: ScenePlace,
+    pivot: [f32; 3],
+    factor: f32,
+    turn: f32,
+    offset: [f32; 3],
+) -> ScenePlace {
+    let scale = (place.scale * factor).clamp(*FREE_SCALE.start(), *FREE_SCALE.end());
+    let factor = scale / place.scale;
+    let (s, c) = turn.sin_cos();
+    let v = [0, 1, 2].map(|k| place.offset[k] - pivot[k]);
+    let turned = [c * v[0] + s * v[2], v[1], -s * v[0] + c * v[2]];
+    let moved = [offset[0], 0., offset[2]];
+    let result = ScenePlace {
+        offset: [0, 1, 2].map(|k| factor * turned[k] + pivot[k] + moved[k]),
+        scale,
+        yaw: (place.yaw + turn) % std::f32::consts::TAU,
+    };
+    if result.offset.iter().all(|v| v.is_finite()) && result.yaw.is_finite() {
+        result
+    } else {
+        place
+    }
+}
+
+/// «Свободный» gizmo: only the Y arrow (size), the floor square (move) and
+/// the Y ring (turn about the model's own axis).
+pub fn free_handles(mut gizmo: crate::viewer_ui::ModelGizmo) -> crate::viewer_ui::ModelGizmo {
+    for axis in [0, 2] {
+        gizmo.ends[axis] = None;
+        gizmo.knobs[axis] = None;
+        gizmo.rings[axis] = [None; crate::model_gizmo::RING_POINTS];
+    }
+    for plane in [0, 1] {
+        gizmo.planes[plane] = [None; 4];
+    }
+    gizmo
 }
 
 /// Bounds of a model where it is drawn (its eight corners placed).
@@ -418,19 +576,121 @@ pub fn file_name(path: &std::path::Path) -> String {
         .collect()
 }
 
+/// ADR-0068 step 7: what the comparison table and charts show of a model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelStats {
+    pub slot: usize,
+    pub name: String,
+    pub file_bytes: u64,
+    pub vertices: usize,
+    pub triangles: usize,
+    pub draw_calls: usize,
+    pub primitives: usize,
+    pub nodes: usize,
+    /// Distinct materials among the draws (factors, textures, alpha).
+    pub materials: usize,
+    pub textures: usize,
+    pub texture_bytes: u64,
+    /// Width, height and depth of the model as imported.
+    pub size: [f32; 3],
+    pub joints: usize,
+    pub clips: usize,
+    pub morph_targets: usize,
+    /// Draws blended with alpha (glTF BLEND).
+    pub blended: usize,
+    /// Findings of «Здоровье» (None: the analysis did not run).
+    pub findings: Option<usize>,
+    pub complete: bool,
+}
+
+pub fn stats(slot: usize, asset: &PreparedAsset) -> ModelStats {
+    let document = asset.document();
+    let snapshot = asset.snapshot();
+    let texture = |t: &Option<std::sync::Arc<ad_document::Texture>>| {
+        t.as_ref().map_or(0, |t| std::sync::Arc::as_ptr(t) as usize)
+    };
+    let materials: std::collections::HashSet<_> = snapshot
+        .draws
+        .iter()
+        .map(|d| {
+            (
+                d.base_color.map(f32::to_bits),
+                d.metallic_roughness.map(f32::to_bits),
+                d.emissive_factor.map(f32::to_bits),
+                d.alpha_cutoff.map(f32::to_bits),
+                d.blend,
+                [
+                    texture(&d.color_texture),
+                    texture(&d.metallic_roughness_texture),
+                    texture(&d.normal_texture),
+                    texture(&d.occlusion_texture),
+                    texture(&d.emissive_texture),
+                ],
+            )
+        })
+        .collect();
+    let joints = document.rig().map_or(0, |rig| {
+        let mut joints: Vec<usize> = rig
+            .skins
+            .iter()
+            .flat_map(|s| s.joints.iter().map(|j| j.0))
+            .collect();
+        joints.sort_unstable();
+        joints.dedup();
+        joints.len()
+    });
+    let morph_targets = document.morphs().map_or(0, |m| {
+        m.primitives.iter().flatten().map(|p| p.targets.len()).sum()
+    });
+    let textures = document.texture_stats();
+    let b = snapshot.bounds;
+    let report = asset.diagnostics().as_ref().ok();
+    ModelStats {
+        slot,
+        name: document.name().to_owned(),
+        file_bytes: document.source().len() as u64,
+        vertices: snapshot.positions.len(),
+        triangles: snapshot.indices.len() / 3,
+        draw_calls: snapshot.draws.len(),
+        primitives: document.primitives().len(),
+        nodes: document.nodes().len(),
+        materials: materials.len(),
+        textures: textures.textures,
+        texture_bytes: textures.mip_bytes.max(textures.rgba_bytes) as u64,
+        size: [0, 1, 2].map(|k| (b.max[k] - b.min[k]).max(0.)),
+        joints,
+        clips: document.animation_clips().len(),
+        morph_targets,
+        blended: snapshot.draws.iter().filter(|d| d.blend).count(),
+        findings: report.map(|r| r.findings.len()),
+        complete: report.is_some_and(ad_analysis::Report::is_complete),
+    }
+}
+
 /// What the interface shows of Compare (built each frame).
 #[derive(Clone, Default)]
 pub struct View {
     pub slots: Vec<Option<SlotView>>,
     pub shown: Option<usize>,
     pub queued: usize,
+    pub submode: SubMode,
+    pub sync_cameras: bool,
     pub arrangement: Arrangement,
     pub same_height: bool,
+    pub highlight: bool,
+    /// ADR-0068 step 7: the table and charts (models in slot order).
+    pub stats: Vec<ModelStats>,
 }
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SlotView {
     pub name: String,
     pub basic: bool,
+    /// ADR-0068 step 6: not drawn now.
+    pub hidden: bool,
+    /// ADR-0068 step 5: the model's clips, the chosen one and whether it plays.
+    pub clips: usize,
+    pub clip: Option<String>,
+    pub playing: bool,
 }
 
 impl Compare {
@@ -443,13 +703,19 @@ impl Compare {
                     e.as_ref().map(|e| SlotView {
                         name: e.name.clone(),
                         basic: matches!(e.holder, Holder::Basic),
+                        hidden: e.hidden,
+                        ..SlotView::default()
                     })
                 })
                 .collect(),
             shown: self.shown,
             queued: self.queued(),
+            submode: self.submode,
+            sync_cameras: self.sync_cameras,
             arrangement: self.arrangement,
             same_height: self.same_height,
+            highlight: self.highlight,
+            stats: Vec::new(),
         }
     }
 }
@@ -549,6 +815,82 @@ mod tests {
     }
 
     #[test]
+    fn viewport_grid_splits_like_the_owner_described() {
+        let rect = [0., 0., 1000., 600.];
+        let shape = |n: usize| {
+            let cells = viewport_grid(n, rect, 0.);
+            let rows: std::collections::BTreeSet<i32> = cells.iter().map(|c| c[1] as i32).collect();
+            (rows.len(), cells.iter().filter(|c| c[1] == 0.).count())
+        };
+        assert_eq!(shape(1), (1, 1));
+        assert_eq!(shape(2), (1, 2), "two: side by side");
+        assert_eq!(shape(4), (2, 2), "four: quarters");
+        assert_eq!(shape(6), (2, 3));
+        assert_eq!(shape(10), (2, 5));
+        // Every cell inside the rectangle, none overlapping; a short last
+        // row is centred.
+        for n in 1..=10 {
+            let cells = viewport_grid(n, [10., 20., 1000., 600.], 4.);
+            assert_eq!(cells.len(), n);
+            for (i, a) in cells.iter().enumerate() {
+                assert!(a[0] >= 10. - 1e-3 && a[0] + a[2] <= 1010. + 1e-3);
+                assert!(a[1] >= 20. - 1e-3 && a[1] + a[3] <= 620. + 1e-3);
+                for b in &cells[i + 1..] {
+                    let apart = a[0] + a[2] <= b[0] + 1e-3
+                        || b[0] + b[2] <= a[0] + 1e-3
+                        || a[1] + a[3] <= b[1] + 1e-3
+                        || b[1] + b[3] <= a[1] + 1e-3;
+                    assert!(apart, "{n}: {a:?} {b:?}");
+                }
+            }
+        }
+        let five = viewport_grid(5, rect, 0.);
+        assert!((five[3][0] - 1000. / 6.).abs() < 1e-3, "{five:?}");
+    }
+
+    #[test]
+    fn apart_puts_every_model_on_the_origin() {
+        let boxes = [cube([5., 2., 5.], 1., 1.), cube([-3., -1., 0.], 2., 3.)];
+        for (b, p) in boxes.iter().zip(arrange_apart(&boxes, true)) {
+            let q = placed_bounds(b, &p);
+            assert!(q.min[1].abs() < 1e-5);
+            assert!(((q.min[0] + q.max[0]) / 2.).abs() < 1e-5);
+            assert!((q.max[1] - q.min[1] - 2.).abs() < 1e-5, "one height");
+        }
+    }
+
+    #[test]
+    fn free_drag_turns_moves_on_the_floor_and_sizes_about_the_base() {
+        let model = cube([-1., 0., -1.], 2., 2.);
+        let place = ScenePlace {
+            offset: [5., 0., 0.],
+            scale: 1.,
+            yaw: 0.,
+        };
+        let before = placed_bounds(&model, &place);
+        let pivot = [
+            (before.min[0] + before.max[0]) / 2.,
+            before.min[1],
+            (before.min[2] + before.max[2]) / 2.,
+        ];
+        // Twice the size, a quarter turn, moved along the floor; the
+        // requested height change is ignored.
+        let after = compose(place, pivot, 2., std::f32::consts::FRAC_PI_2, [1., 3., -2.]);
+        let q = placed_bounds(&model, &after);
+        assert!(q.min[1].abs() < 1e-4, "still on the floor: {q:?}");
+        assert!((q.max[1] - q.min[1] - 4.).abs() < 1e-4, "twice as tall");
+        let centre = [(q.min[0] + q.max[0]) / 2., (q.min[2] + q.max[2]) / 2.];
+        assert!(
+            (centre[0] - 6.).abs() < 1e-4 && (centre[1] + 2.).abs() < 1e-4,
+            "{centre:?}"
+        );
+        assert!((after.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        // Sizes stay within the limits.
+        let tiny = compose(place, pivot, 1e-9, 0., [0.; 3]);
+        assert_eq!(tiny.scale, *FREE_SCALE.start());
+    }
+
+    #[test]
     fn colours_are_unique() {
         for (i, a) in SLOT_COLORS.iter().enumerate() {
             assert!(SLOT_COLORS[i + 1..].iter().all(|b| a != b));
@@ -578,9 +920,60 @@ mod tests {
         // The Basic slot cannot be removed or taken; a Compare one can.
         assert!(compare.take(0).is_none());
         assert!(!compare.remove(0));
+        // Hidden, solo, all again.
+        compare.solo(1);
+        assert!(compare.slots[0].as_ref().unwrap().hidden);
+        assert!(!compare.slots[1].as_ref().unwrap().hidden);
+        compare.show_all();
+        assert!(compare.slots.iter().flatten().all(|e| !e.hidden));
         assert!(compare.remove(1));
         assert_eq!(compare.total_bytes(), 0);
         assert_eq!(compare.count(), 1);
+    }
+
+    #[test]
+    fn open_in_basic_moves_the_model_into_the_basic_slot() {
+        let mut compare = Compare::new();
+        assert_eq!(compare.place_basic("Old.glb"), Some(0));
+        compare.enqueue(vec![fixture("Twin_Cubes.glb")]);
+        assert!(matches!(wait(&mut compare), Polled::Added(1)));
+        let (asset, path) = compare.promote(1).expect("Model promoted");
+        assert!(asset.document().id().0 > ID_BASE);
+        assert!(path.is_some_and(|p| p.ends_with("Twin_Cubes.glb")));
+        // The old Basic model left; the slot is the Basic slot now and
+        // owns no Compare bytes.
+        assert!(compare.slots[0].is_none());
+        assert_eq!(compare.basic_slot(), Some(1));
+        assert_eq!(compare.total_bytes(), 0);
+        assert!(
+            compare.promote(1).is_none(),
+            "the Basic slot cannot be promoted"
+        );
+    }
+
+    #[test]
+    fn stats_count_what_the_table_shows() {
+        let mut compare = Compare::new();
+        compare.enqueue(vec![
+            fixture("Twin_Cubes.glb"),
+            fixture("Animation_Checker.glb"),
+        ]);
+        assert!(matches!(wait(&mut compare), Polled::Added(0)));
+        assert!(matches!(wait(&mut compare), Polled::Added(1)));
+        let cubes = compare.take(0).unwrap();
+        let s = stats(0, &cubes);
+        assert_eq!(s.slot, 0);
+        assert_eq!(s.name, "Twin_Cubes.glb");
+        assert_eq!(s.vertices, cubes.snapshot().positions.len());
+        assert_eq!(s.triangles * 3, cubes.snapshot().indices.len());
+        assert_eq!(s.draw_calls, cubes.snapshot().draws.len());
+        assert!(s.file_bytes > 0 && s.materials >= 1 && s.materials <= s.draw_calls);
+        assert!(s.size.iter().all(|v| *v > 0.));
+        assert_eq!((s.clips, s.joints, s.morph_targets), (0, 0, 0));
+        assert!(s.findings.is_some() && s.complete);
+        let animated = compare.take(1).unwrap();
+        let a = stats(1, &animated);
+        assert!(a.clips > 0, "the animated fixture has clips");
     }
 
     #[test]
