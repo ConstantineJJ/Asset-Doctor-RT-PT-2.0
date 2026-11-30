@@ -440,6 +440,10 @@ impl Renderer {
     pub fn extra_scenes(&self) -> usize {
         self.extras.len()
     }
+    /// R1: buffer bytes held now in (device-local, system) memory.
+    pub fn buffer_memory_bytes() -> (u64, u64) {
+        crate::resources::buffer_memory_bytes()
+    }
     /// Geometry bytes of the extra scenes (smoke evidence).
     pub fn extra_geometry_bytes(&self) -> usize {
         self.extras.iter().map(|(_, s, _)| s.geometry_bytes()).sum()

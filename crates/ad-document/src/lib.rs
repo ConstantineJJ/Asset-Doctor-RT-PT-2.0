@@ -3,6 +3,7 @@ mod color;
 mod indices;
 mod joint_edit;
 mod joint_fit;
+mod material;
 mod morph;
 mod node_edits;
 mod normals;
@@ -19,6 +20,7 @@ pub use indices::{
 };
 pub use joint_edit::JointEdit;
 pub use joint_fit::{FitConfidence, JointFit};
+pub use material::MaterialKey;
 pub use morph::{MorphPrimitive, MorphTarget, Morphs, WeightTrack};
 pub use node_edits::{NodeEdits, NodeOp};
 pub use placement::Placement;
@@ -227,6 +229,8 @@ pub struct DrawRange {
     pub alpha_cutoff: Option<f32>,
     /// glTF alpha mode BLEND.
     pub blend: bool,
+    /// The UV set each texture reads (part of the material, R4).
+    pub uv_bindings: UvBindings,
 }
 pub struct GeometrySnapshot {
     pub document_id: DocumentId,
@@ -781,6 +785,7 @@ impl DocumentView<'_> {
                 emissive_texture: mesh.emissive_texture.clone(),
                 alpha_cutoff: mesh.alpha_cutoff,
                 blend: mesh.blend,
+                uv_bindings: mesh.uv_bindings,
             });
             for (i, &index) in self.indices(mesh_id).iter().enumerate() {
                 if i % 4096 == 0 {

@@ -587,7 +587,9 @@ pub struct ModelStats {
     pub draw_calls: usize,
     pub primitives: usize,
     pub nodes: usize,
-    /// Distinct materials among the draws (factors, textures, alpha).
+    /// Distinct effective material sets among the draws (R4: everything the
+    /// renderer draws with — factors, normal scale, AO strength, alpha,
+    /// textures and their UV sets; `ad_document::MaterialKey`).
     pub materials: usize,
     pub textures: usize,
     pub texture_bytes: u64,
@@ -606,28 +608,10 @@ pub struct ModelStats {
 pub fn stats(slot: usize, asset: &PreparedAsset) -> ModelStats {
     let document = asset.document();
     let snapshot = asset.snapshot();
-    let texture = |t: &Option<std::sync::Arc<ad_document::Texture>>| {
-        t.as_ref().map_or(0, |t| std::sync::Arc::as_ptr(t) as usize)
-    };
     let materials: std::collections::HashSet<_> = snapshot
         .draws
         .iter()
-        .map(|d| {
-            (
-                d.base_color.map(f32::to_bits),
-                d.metallic_roughness.map(f32::to_bits),
-                d.emissive_factor.map(f32::to_bits),
-                d.alpha_cutoff.map(f32::to_bits),
-                d.blend,
-                [
-                    texture(&d.color_texture),
-                    texture(&d.metallic_roughness_texture),
-                    texture(&d.normal_texture),
-                    texture(&d.occlusion_texture),
-                    texture(&d.emissive_texture),
-                ],
-            )
-        })
+        .map(ad_document::MaterialKey::of_draw)
         .collect();
     let joints = document.rig().map_or(0, |rig| {
         let mut joints: Vec<usize> = rig
@@ -643,7 +627,6 @@ pub fn stats(slot: usize, asset: &PreparedAsset) -> ModelStats {
         m.primitives.iter().flatten().map(|p| p.targets.len()).sum()
     });
     let textures = document.texture_stats();
-    let b = snapshot.bounds;
     let report = asset.diagnostics().as_ref().ok();
     ModelStats {
         slot,
@@ -657,7 +640,7 @@ pub fn stats(slot: usize, asset: &PreparedAsset) -> ModelStats {
         materials: materials.len(),
         textures: textures.textures,
         texture_bytes: textures.mip_bytes.max(textures.rgba_bytes) as u64,
-        size: [0, 1, 2].map(|k| (b.max[k] - b.min[k]).max(0.)),
+        size: size(&snapshot.bounds),
         joints,
         clips: document.animation_clips().len(),
         morph_targets,
@@ -665,6 +648,54 @@ pub fn stats(slot: usize, asset: &PreparedAsset) -> ModelStats {
         findings: report.map(|r| r.findings.len()),
         complete: report.is_some_and(ad_analysis::Report::is_complete),
     }
+}
+
+/// R5 (review of v2.16.1): the table's statistics per slot, computed once
+/// per model state — its document, revision and diagnostics — instead of
+/// every frame. The size is read from the snapshot each time (a pose moves
+/// it); the slot number is the asking slot's.
+#[derive(Default)]
+pub struct StatsCache {
+    entries: Vec<Option<(StatsKey, ModelStats)>>,
+    /// Statistics computed (not taken from the cache), for tests and logs.
+    pub computed: usize,
+}
+type StatsKey = (ad_document::DocumentId, u64, Option<usize>, bool);
+
+fn stats_key(asset: &PreparedAsset) -> StatsKey {
+    let report = asset.diagnostics().as_ref().ok();
+    (
+        asset.document().id(),
+        asset.document().revision(),
+        report.map(|r| r.findings.len()),
+        report.is_some_and(ad_analysis::Report::is_complete),
+    )
+}
+
+impl StatsCache {
+    pub fn get(&mut self, slot: usize, asset: &PreparedAsset) -> ModelStats {
+        if self.entries.len() <= slot {
+            self.entries.resize_with(slot + 1, || None);
+        }
+        let key = stats_key(asset);
+        let entry = &mut self.entries[slot];
+        let mut stats = match entry {
+            Some((cached, stats)) if *cached == key => stats.clone(),
+            _ => {
+                self.computed += 1;
+                let stats = stats(slot, asset);
+                *entry = Some((key, stats.clone()));
+                stats
+            }
+        };
+        stats.slot = slot;
+        stats.size = size(&asset.snapshot().bounds);
+        stats
+    }
+}
+
+fn size(b: &Bounds) -> [f32; 3] {
+    [0, 1, 2].map(|k| (b.max[k] - b.min[k]).max(0.))
 }
 
 /// What the interface shows of Compare (built each frame).
@@ -974,6 +1005,35 @@ mod tests {
         let animated = compare.take(1).unwrap();
         let a = stats(1, &animated);
         assert!(a.clips > 0, "the animated fixture has clips");
+    }
+
+    #[test]
+    fn stats_are_computed_once_per_model_state() {
+        let mut compare = Compare::new();
+        compare.enqueue(vec![
+            fixture("Twin_Cubes.glb"),
+            fixture("Animation_Checker.glb"),
+        ]);
+        assert!(matches!(wait(&mut compare), Polled::Added(0)));
+        assert!(matches!(wait(&mut compare), Polled::Added(1)));
+        let cubes = compare.take(0).unwrap();
+        let animated = compare.take(1).unwrap();
+        let mut cache = StatsCache::default();
+        let first = cache.get(0, &cubes);
+        assert_eq!(first, stats(0, &cubes));
+        for _ in 0..5 {
+            assert_eq!(cache.get(0, &cubes), first);
+        }
+        assert_eq!(cache.computed, 1, "same model: taken from the cache");
+        // Another model in the slot (promote, reopen): computed again.
+        let other = cache.get(0, &animated);
+        assert_eq!(cache.computed, 2);
+        assert_eq!(
+            (other.slot, other.name.as_str()),
+            (0, "Animation_Checker.glb")
+        );
+        // The same model asked for another slot keeps that slot's number.
+        assert_eq!(cache.get(3, &cubes).slot, 3);
     }
 
     #[test]

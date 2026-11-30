@@ -1,33 +1,14 @@
 //! Rebuild verification data from source/candidate, not planner working records.
 use super::{VerificationLimits, budget, mismatch, reserve};
-use ad_document::{AssetResult, MeshPrimitive, Texture};
-use std::sync::Arc;
+use ad_document::{AssetResult, MaterialKey, MeshPrimitive};
 
 fn bits<const N: usize>(v: &[f32; N]) -> [u32; N] {
     v.map(f32::to_bits)
 }
-fn same_texture(a: &Option<Arc<Texture>>, b: &Option<Arc<Texture>>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        _ => false,
-    }
-}
 /// Everything except the vertex/index streams must be the source's own.
+/// The material itself compares by the one definition, `MaterialKey` (R4).
 fn same_material(a: &MeshPrimitive, b: &MeshPrimitive) -> bool {
-    a.uv_bindings == b.uv_bindings
-        && bits(&a.base_color) == bits(&b.base_color)
-        && bits(&a.metallic_roughness) == bits(&b.metallic_roughness)
-        && bits(&a.emissive_factor) == bits(&b.emissive_factor)
-        && a.normal_scale.to_bits() == b.normal_scale.to_bits()
-        && a.occlusion_strength.to_bits() == b.occlusion_strength.to_bits()
-        && a.alpha_cutoff.map(f32::to_bits) == b.alpha_cutoff.map(f32::to_bits)
-        && a.blend == b.blend
-        && same_texture(&a.color_texture, &b.color_texture)
-        && same_texture(&a.metallic_roughness_texture, &b.metallic_roughness_texture)
-        && same_texture(&a.normal_texture, &b.normal_texture)
-        && same_texture(&a.occlusion_texture, &b.occlusion_texture)
-        && same_texture(&a.emissive_texture, &b.emissive_texture)
+    MaterialKey::of_primitive(a) == MaterialKey::of_primitive(b)
         && a.normals.is_some() == b.normals.is_some()
         && a.tangents.is_some() == b.tangents.is_some()
         && a.colors.is_some() == b.colors.is_some()

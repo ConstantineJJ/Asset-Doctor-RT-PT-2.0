@@ -27,6 +27,7 @@ mod joint_fit;
 mod joint_gizmo;
 mod lamp;
 mod log;
+mod measure;
 mod model_gizmo;
 mod native;
 mod picking;
@@ -301,7 +302,11 @@ struct App {
     /// Smoke: the last pose shown per slot (clip, time).
     compare_shown_pose: Vec<Option<(usize, f32)>>,
     /// ADR-0068 step 8: the Compare measurement (models, stage, timings).
-    measure: Option<Measure>,
+    measure: Option<measure::Measure>,
+    /// R5: the curtain table's statistics, kept per model state.
+    stats_cache: std::cell::RefCell<compare::StatsCache>,
+    /// R3: the measurement's result once it ended (None: no measurement).
+    measure_status: Option<measure::Status>,
     /// Smoke: files added to Compare after the Basic import, and its stage.
     smoke_compare: Vec<PathBuf>,
     compare_smoke: Option<u8>,
@@ -316,50 +321,6 @@ struct CompareClip {
     anchor: Option<(Instant, f32)>,
     layout: Option<Option<std::sync::Arc<ad_document::SkinLayout>>>,
 }
-
-/// ADR-0068 step 8: measurements with the owner's models (read only): load,
-/// memory, frame times in each sub-mode with and without clips, and memory
-/// over repeated removes and adds.
-struct Measure {
-    paths: Vec<PathBuf>,
-    stage: usize,
-    started: Instant,
-    phase_started: Instant,
-    last_frame: Option<(u64, Instant)>,
-    durations: Vec<f32>,
-    round: u32,
-    removed: Vec<PathBuf>,
-    /// Milliseconds spent per tick on the Compare poses and per redraw (UI,
-    /// recording, submit and present).
-    pose_ms: Vec<f32>,
-    redraw_ms: Vec<f32>,
-}
-impl Measure {
-    fn new(paths: Vec<PathBuf>) -> Self {
-        Self {
-            paths,
-            stage: 0,
-            started: Instant::now(),
-            phase_started: Instant::now(),
-            last_frame: None,
-            durations: Vec::new(),
-            round: 0,
-            removed: Vec::new(),
-            pose_ms: Vec::new(),
-            redraw_ms: Vec::new(),
-        }
-    }
-}
-/// Frame phases: name, sub-mode, clips playing.
-const MEASURE_PHASES: [(&str, compare::SubMode, bool); 4] = [
-    ("lineup", compare::SubMode::Lineup, false),
-    ("lineup_clips", compare::SubMode::Lineup, true),
-    ("viewports_clips", compare::SubMode::Viewports, true),
-    ("free_clips", compare::SubMode::Free, true),
-];
-const MEASURE_WARMUP: usize = 30;
-const MEASURE_FRAMES: usize = 180;
-const MEASURE_ROUNDS: u32 = 3;
 
 /// ADR-0068: the Basic state put aside while Compare is open. The Basic
 /// model, its history and unsaved edits are not changed; Compare may show
@@ -826,8 +787,9 @@ impl App {
         let mut view = self.compare.view();
         // ADR-0068 step 7: the table only when its curtain is open.
         if self.ui.curtain_open() {
+            let mut cache = self.stats_cache.borrow_mut();
             view.stats = (0..compare::SLOTS)
-                .filter_map(|slot| self.slot_asset(slot).map(|a| compare::stats(slot, a)))
+                .filter_map(|slot| self.slot_asset(slot).map(|a| cache.get(slot, a)))
                 .collect();
         }
         for (slot, entry) in view.slots.iter_mut().enumerate() {
@@ -966,25 +928,41 @@ impl App {
             return false;
         };
         let done = self.measure_step(&mut m);
+        if done {
+            self.measure_status = Some(m.status);
+        }
         self.measure = Some(m);
         done
     }
     fn measure_memory(&self, label: &str) {
-        let (ws, private) = native::process_memory().unwrap_or((0, 0));
+        let process = native::process_memory();
+        let (device, host) = Renderer::buffer_memory_bytes();
         eprintln!(
-            "measure_memory at={label} working_set_mb={} private_mb={} compare_cpu_mb={} compare_gpu_mb={} gpu_geometry_mb={} models={}",
-            ws >> 20,
-            private >> 20,
+            "measure_memory at={label} working_set_mb={} private_mb={} compare_cpu_mb={} compare_gpu_mb={} gpu_geometry_mb={} buffers_device_mb={} buffers_host_mb={} models={}",
+            measure::megabytes(process.map(|(ws, _)| ws)),
+            measure::megabytes(process.map(|(_, private)| private)),
             self.compare.total_bytes() >> 20,
             self.compare.total_gpu_bytes() >> 20,
-            self.renderer
-                .as_ref()
-                .map_or(0, Renderer::extra_geometry_bytes)
-                >> 20,
+            measure::megabytes(
+                self.renderer
+                    .as_ref()
+                    .map(|r| r.extra_geometry_bytes() as u64)
+            ),
+            device >> 20,
+            host >> 20,
             self.compare.count()
         );
     }
-    fn measure_step(&mut self, m: &mut Measure) -> bool {
+    /// R3: the files of the models Compare holds now.
+    fn compare_paths(&self) -> Vec<PathBuf> {
+        self.compare
+            .slots
+            .iter()
+            .flatten()
+            .filter_map(|e| e.path.clone())
+            .collect()
+    }
+    fn measure_step(&mut self, m: &mut measure::Measure) -> bool {
         let frames = self.renderer.as_ref().map_or(0, |r| r.frames);
         // Time between frames shown (vsync caps it at the refresh rate).
         let now = Instant::now();
@@ -997,11 +975,19 @@ impl App {
         if m.last_frame.is_none_or(|(last, _)| frames > last) {
             m.last_frame = Some((frames, now));
         }
-        if m.started.elapsed().as_secs() > 900 {
-            eprintln!("measure_timeout stage={}", m.stage);
+        if m.has_failed() {
+            m.finish(false);
             return true;
         }
-        let phases = MEASURE_PHASES.len();
+        if m.started.elapsed().as_secs() > measure::TIMEOUT_SECONDS {
+            m.incomplete(
+                &format!("stage{}", m.stage),
+                format!("timeout after {} s", measure::TIMEOUT_SECONDS),
+            );
+            m.finish(false);
+            return true;
+        }
+        let phases = measure::PHASES.len();
         match m.stage {
             0 => {
                 self.measure_memory("start");
@@ -1016,6 +1002,15 @@ impl App {
                     self.compare.count(),
                     m.phase_started.elapsed().as_secs_f32()
                 );
+                let wanted = m.paths.clone();
+                m.check_models("load", &wanted, &self.compare_paths());
+                let started = Instant::now();
+                for slot in 0..compare::SLOTS {
+                    if let Some(asset) = self.slot_asset(slot) {
+                        std::hint::black_box(compare::stats(slot, asset));
+                    }
+                }
+                let uncached = started.elapsed().as_secs_f32() * 1000.;
                 for slot in 0..compare::SLOTS {
                     if let Some(asset) = self.slot_asset(slot) {
                         let s = compare::stats(slot, asset);
@@ -1033,22 +1028,44 @@ impl App {
                         );
                     }
                 }
+                // R5: what the curtain table cost each frame before the
+                // cache (all statistics) and costs with it (a filled cache).
+                {
+                    let mut cache = self.stats_cache.borrow_mut();
+                    for slot in 0..compare::SLOTS {
+                        if let Some(asset) = self.slot_asset(slot) {
+                            cache.get(slot, asset);
+                        }
+                    }
+                    let started = Instant::now();
+                    for slot in 0..compare::SLOTS {
+                        if let Some(asset) = self.slot_asset(slot) {
+                            cache.get(slot, asset);
+                        }
+                    }
+                    eprintln!(
+                        "measure_stats uncached_ms={uncached:.3} cached_ms={:.3}",
+                        started.elapsed().as_secs_f32() * 1000.
+                    );
+                }
                 self.measure_memory("loaded");
                 m.stage = 2;
             }
             // Each phase: set it up, warm up, then time the frames.
             stage @ 2.. if stage < 2 + phases * 2 => {
-                let (name, submode, clips) = MEASURE_PHASES[(stage - 2) / 2];
+                let (name, submode, clips, curtain) = measure::PHASES[(stage - 2) / 2];
                 if (stage - 2) % 2 == 0 {
                     self.compare_submode = Some(submode);
                     self.compare_play_all = Some(clips);
+                    self.ui.set_curtain(if curtain { 600. } else { 0. });
                     self.compare_fit = true;
                     m.durations.clear();
                     m.pose_ms.clear();
                     m.redraw_ms.clear();
+                    m.view_ms.clear();
                     m.stage += 1;
-                } else if m.durations.len() >= MEASURE_WARMUP + MEASURE_FRAMES {
-                    let mut times: Vec<f32> = m.durations[MEASURE_WARMUP..].to_vec();
+                } else if m.durations.len() >= measure::WARMUP + measure::FRAMES {
+                    let mut times: Vec<f32> = m.durations[measure::WARMUP..].to_vec();
                     let average = times.iter().sum::<f32>() / times.len() as f32;
                     times.sort_by(f32::total_cmp);
                     let p95 = times[times.len() * 95 / 100];
@@ -1065,9 +1082,10 @@ impl App {
                         .filter(|c| c.controls.playing && matches!(c.layout, Some(None)))
                         .count();
                     eprintln!(
-                        "measure_cost phase={name} pose_ms={:.2} redraw_ms={:.2} ticks={} redraws={} cpu_poses={cpu_poses}",
+                        "measure_cost phase={name} pose_ms={:.2} redraw_ms={:.2} view_ms={:.3} ticks={} redraws={} cpu_poses={cpu_poses} curtain={curtain}",
                         mean(&m.pose_ms),
                         mean(&m.redraw_ms),
+                        mean(&m.view_ms),
                         m.pose_ms.len(),
                         m.redraw_ms.len()
                     );
@@ -1080,22 +1098,22 @@ impl App {
                 }
             }
             // Remove five models and add them again, three times: memory
-            // must come back, not grow.
+            // must come back, not grow, and every model must come back.
             stage if stage == 2 + phases * 2 => {
                 self.compare_play_all = Some(false);
                 self.compare_submode = Some(compare::SubMode::Lineup);
+                self.ui.set_curtain(0.);
                 self.measure_memory("after_frames");
                 m.stage += 1;
             }
             stage if stage == 3 + phases * 2 => {
-                if m.round >= MEASURE_ROUNDS {
+                if m.round >= measure::ROUNDS {
                     self.measure_memory("end");
-                    eprintln!(
-                        "measure_done seconds={:.1}",
-                        m.started.elapsed().as_secs_f32()
-                    );
+                    m.finish(true);
                     return true;
                 }
+                let phase = format!("round{}", m.round + 1);
+                m.before = self.compare_paths();
                 let slots: Vec<usize> = (0..compare::SLOTS)
                     .filter(|&s| self.compare.slots[s].is_some())
                     .take(5)
@@ -1104,12 +1122,14 @@ impl App {
                     .iter()
                     .filter_map(|&s| self.compare.slots[s].as_ref().and_then(|e| e.path.clone()))
                     .collect();
-                for slot in slots {
+                for &slot in &slots {
                     if let Err(error) = self.remove_slot(slot) {
-                        eprintln!("measure_remove_failed {error}");
+                        m.fail(&phase, format!("slot {slot} not removed: {error}"));
+                    } else if self.compare.slots[slot].is_some() {
+                        m.fail(&phase, format!("slot {slot} still taken after remove"));
                     }
                 }
-                self.measure_memory(&format!("round{}_removed", m.round + 1));
+                self.measure_memory(&format!("{phase}_removed"));
                 self.pending_drops = std::mem::take(&mut m.removed);
                 m.stage += 1;
             }
@@ -1119,7 +1139,10 @@ impl App {
                     && self.pending_drops.is_empty() =>
             {
                 m.round += 1;
-                self.measure_memory(&format!("round{}_added", m.round));
+                let phase = format!("round{}", m.round);
+                let before = std::mem::take(&mut m.before);
+                m.check_models(&phase, &before, &self.compare_paths());
+                self.measure_memory(&format!("{phase}_added"));
                 m.stage -= 1;
             }
             _ => {}
@@ -1637,6 +1660,9 @@ impl App {
             }
             Some(compare::Polled::Refused(reason)) => {
                 eprintln!("compare_import_refused");
+                if let Some(m) = self.measure.as_mut() {
+                    m.refusals.push(reason.clone());
+                }
                 self.ui.set_status(reason, true);
             }
             None => {}
@@ -4748,7 +4774,11 @@ impl App {
                 guides: Some(std::sync::Arc::new(guides)),
             })
         });
+        let started = Instant::now();
         self.ui.compare = self.parked.is_some().then(|| self.compare_view());
+        if let Some(m) = self.measure.as_mut() {
+            m.view_ms.push(started.elapsed().as_secs_f32() * 1000.);
+        }
         let (mut frame, mut actions) =
             self.ui
                 .frame(&window, self.current.as_ref(), self.importing);
@@ -6372,7 +6402,9 @@ fn run() -> GpuResult<()> {
         compare_shown_pose: vec![None; compare::SLOTS],
         smoke_compare,
         compare_smoke: None,
-        measure: (!measure_paths.is_empty()).then(|| Measure::new(measure_paths)),
+        measure: (!measure_paths.is_empty()).then(|| measure::Measure::new(measure_paths)),
+        measure_status: None,
+        stats_cache: Default::default(),
         failed_replacement_preserved: false,
         smoke_gpu_fault,
         smoke_good,
@@ -6440,13 +6472,24 @@ fn run() -> GpuResult<()> {
     if let Some(error) = app.error {
         return Err(error.into());
     }
+    // R3: automation reads a measurement that did not pass as a failure.
+    if let Some(status) = app.measure_status
+        && status != measure::Status::Passed
+    {
+        return Err(format!("Compare measurement result: {status:?}").into());
+    }
     Ok(())
 }
 
 fn main() {
     if let Err(error) = run() {
         eprintln!("Asset Doctor startup/runtime error: {error}");
-        if !std::env::args().any(|arg| matches!(arg.as_str(), "--smoke" | "--smoke-import")) {
+        if !std::env::args().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--smoke" | "--smoke-import" | "--measure-compare-add"
+            )
+        }) {
             native::show_error(&error.to_string());
         }
         std::process::exit(1);
