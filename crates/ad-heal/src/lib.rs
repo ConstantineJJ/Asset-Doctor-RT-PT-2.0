@@ -439,14 +439,21 @@ pub fn plan_vertex_merge(
     let mut order = reserve::<u32>(count, limits.scratch_bytes)?;
     order.extend(0..count as u32);
     cancel.check()?;
-    order.sort_unstable_by(|&a, &b| ad_analysis::vertex_order(primitive, a, b).then(a.cmp(&b)));
+    // R2: the same streams as G012, deformation data included.
+    let streams = ad_analysis::VertexStreams::of(document, mesh).ok_or_else(|| {
+        AssetError::new(
+            ErrorCode::InvalidGeometry,
+            "Vertex-merge deformation data does not cover the primitive",
+        )
+    })?;
+    order.sort_unstable_by(|&a, &b| streams.order(a, b).then(a.cmp(&b)));
     cancel.check()?;
     let mut pairs = 0usize;
     for (i, w) in order.windows(2).enumerate() {
         if i % 4096 == 0 {
             cancel.check()?;
         }
-        pairs += usize::from(ad_analysis::same_vertex(primitive, w[0], w[1]));
+        pairs += usize::from(streams.same(w[0], w[1]));
     }
     let mut merged = reserve::<[u32; 2]>(pairs, limits.result_bytes)?;
     let mut first = order.first().copied().unwrap_or(0);
@@ -454,7 +461,7 @@ pub fn plan_vertex_merge(
         if i % 4096 == 0 {
             cancel.check()?;
         }
-        if ad_analysis::same_vertex(primitive, w[0], w[1]) {
+        if streams.same(w[0], w[1]) {
             merged.push([w[1], first]);
         } else {
             first = w[1];

@@ -1180,6 +1180,7 @@ impl ViewerUi {
                             &mut self.skeleton_on,
                             &mut self.root_path,
                             &mut self.fit,
+                            self.morph_preview.as_deref(),
                             actions,
                         );
                     });

@@ -94,6 +94,10 @@ pub struct Actions {
     pub(crate) fit_search: bool,
     pub(crate) fit_cancel: bool,
     pub(crate) animation_preview: Option<Option<ad_document::ChannelValue>>,
+    /// ADR-0070: a morph slider moved (primitive, target, weight; None
+    /// releases it), or every slider released.
+    pub(crate) morph_weight: Option<(usize, usize, Option<f32>)>,
+    pub(crate) morph_reset: bool,
     pub open: bool,
     /// ADR-0068: switch Basic / Multi Compare, or go to the given mode;
     /// show or remove a slot's model.
@@ -471,6 +475,8 @@ pub struct ViewerUi {
     /// ANIM-05: root motion card state and its projected path (points,
     /// the point at the current time).
     pub root_path: crate::root_motion::PathState,
+    /// ADR-0070: the morph sliders' weights shown now (set by the app).
+    pub morph_preview: Option<std::sync::Arc<ad_document::MorphPreview>>,
     #[allow(clippy::type_complexity)]
     pub root_path_uv: Option<(Vec<Option<[f32; 2]>>, Option<[f32; 2]>)>,
     /// Interface scale (egui zoom), 0.75–2; Ctrl + / Ctrl - change it too.
@@ -728,6 +734,7 @@ impl Default for ViewerUi {
             autoplay: true,
             fit: Default::default(),
             fit_uv: Vec::new(),
+            morph_preview: None,
             root_path: crate::root_motion::PathState {
                 show: true,
                 ..Default::default()
@@ -3693,6 +3700,15 @@ FORMAT=32-bit_rle_rgbe
             )
             .unwrap();
         assert_eq!(scene.positions[2][1], 2.);
+        // ADR-0070: a moved slider is marked and can be released.
+        assert!(!text.contains("Сбросить"), "nothing moved yet");
+        let mut preview = ad_document::MorphPreview::default();
+        preview.set(0, 0, Some(0.7));
+        ui.morph_preview = Some(std::sync::Arc::new(preview));
+        let (out, _, _) = ui.layout(raw(1600., 1000.), Some(&asset), false);
+        let text = format!("{:?}", out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(text.contains("Сдвинуто ползунков: 1") && text.contains("Сбросить"));
     }
     #[test]
     fn the_rigging_tab_measures_the_root_motion_of_the_clip() {

@@ -310,6 +310,8 @@ struct App {
     /// Smoke: files added to Compare after the Basic import, and its stage.
     smoke_compare: Vec<PathBuf>,
     compare_smoke: Option<u8>,
+    /// ADR-0070 smoke: the morph slider step (Some(2): done).
+    morph_smoke: Option<u8>,
 }
 
 /// ADR-0068 step 5: a Compare model's clip: controls, the moment playback
@@ -428,6 +430,17 @@ impl App {
                     || (emission_required && emission_frames < 15))
             {
                 self.error = Some("Import/rejected-replacement smoke did not complete".into());
+            }
+            if self.smoke.is_some()
+                && self.error.is_none()
+                && self.smoke_compare.is_empty()
+                && self
+                    .current
+                    .as_ref()
+                    .is_some_and(|a| a.document().morphs().is_some())
+                && self.morph_smoke != Some(2)
+            {
+                self.error = Some("Morph slider smoke did not complete".into());
             }
             if self.smoke.is_some() && self.error.is_none() {
                 if !self.saw_resize
@@ -4466,6 +4479,51 @@ impl App {
             self.ui.bindings.describe(input::Action::ToggleWireframe)
         );
     }
+    /// ADR-0070 smoke: with the clip playing, a slider at weight 1 lifts
+    /// the fixture's third vertex to 2 over the clip's weight; released, the
+    /// clip's pose comes back.
+    fn advance_morph_smoke(&mut self) -> GpuResult<()> {
+        if self.smoke.is_none()
+            || !self.smoke_compare.is_empty()
+            || self.parked.is_some()
+            || self.morph_smoke == Some(2)
+            || self.renderer.as_ref().is_none_or(|r| r.mesh_frames < 10)
+        {
+            return Ok(());
+        }
+        let Some(asset) = self.current.as_ref() else {
+            return Ok(());
+        };
+        if asset.document().morphs().is_none() || !self.playback.controls.playing {
+            return Ok(());
+        }
+        let lifted = asset.snapshot().positions.get(2).map(|p| p[1]);
+        match self.morph_smoke {
+            None => {
+                let mut preview = ad_document::MorphPreview::default();
+                preview.set(0, 0, Some(1.));
+                self.playback.set_morph(Some(preview));
+                self.morph_smoke = Some(0);
+            }
+            Some(0) if self.playback.morph_shown() => {
+                if lifted != Some(2.) {
+                    return Err(format!("Morph slider: vertex at {lifted:?}, expected 2").into());
+                }
+                eprintln!("morph_preview_smoke lifted=2 ok=true");
+                self.playback.set_morph(None);
+                self.morph_smoke = Some(1);
+            }
+            Some(1) if self.playback.morph_shown() => {
+                eprintln!(
+                    "morph_preview_smoke released lifted={:.3} ok=true",
+                    lifted.unwrap_or(f32::NAN)
+                );
+                self.morph_smoke = Some(2);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     /// ADR-0066 smoke: the opened model autoplays a clip that the GPU can
     /// skin (no morph targets), and its first GPU frame is not checked yet.
     fn gpu_skin_expected(&self) -> bool {
@@ -4648,6 +4706,7 @@ impl App {
         }
         self.refresh_edit_ui();
         self.ui.playback = self.playback.controls;
+        self.ui.morph_preview = self.playback.morph().cloned();
         if self.current.is_some()
             && let Some(view) = self.initial_view.take()
         {
@@ -5040,6 +5099,24 @@ impl App {
         if let Some(preview) = actions.animation_preview {
             self.playback.preview_live(preview);
         }
+        // ADR-0070: the morph sliders (preview, never saved).
+        if actions.morph_reset {
+            self.playback.set_morph(None);
+            eprintln!("morph_preview reset");
+        } else if let Some((primitive, target, weight)) = actions.morph_weight {
+            let mut preview = self
+                .playback
+                .morph()
+                .map(|p| (**p).clone())
+                .unwrap_or_default();
+            if preview.set(primitive, target, weight) {
+                eprintln!(
+                    "morph_preview primitive={primitive} target={target} weight={weight:?} moved={}",
+                    preview.len()
+                );
+                self.playback.set_morph(Some(preview));
+            }
+        }
         if let Some(clip_edit) = actions.clip_edit.take() {
             let controls = self.playback.controls;
             self.request_edit_with_clip(
@@ -5395,6 +5472,7 @@ impl App {
         }
         self.advance_compare_smoke()?;
         self.advance_edit_smoke()?;
+        self.advance_morph_smoke()?;
         if self.smoke_queue
             && self.queue.is_none()
             && self.failed_replacement_preserved
@@ -6402,6 +6480,7 @@ fn run() -> GpuResult<()> {
         compare_shown_pose: vec![None; compare::SLOTS],
         smoke_compare,
         compare_smoke: None,
+        morph_smoke: None,
         measure: (!measure_paths.is_empty()).then(|| measure::Measure::new(measure_paths)),
         measure_status: None,
         stats_cache: Default::default(),

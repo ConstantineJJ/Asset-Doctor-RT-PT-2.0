@@ -21,7 +21,7 @@ pub use indices::{
 pub use joint_edit::JointEdit;
 pub use joint_fit::{FitConfidence, JointFit};
 pub use material::MaterialKey;
-pub use morph::{MorphPrimitive, MorphTarget, Morphs, WeightTrack};
+pub use morph::{MorphPreview, MorphPrimitive, MorphTarget, Morphs, WeightTrack};
 pub use node_edits::{NodeEdits, NodeOp};
 pub use placement::Placement;
 pub use skin::{Influence, Rig, RigInspection, Skin, SkinReport};
@@ -492,15 +492,17 @@ impl DocumentView<'_> {
         limits: ImportLimits,
         cancel: &Cancellation,
     ) -> AssetResult<GeometrySnapshot> {
-        self.snapshot_with_pose(None, None, limits, cancel)
+        self.snapshot_with_pose(None, None, None, limits, cancel)
     }
 
     /// `locals`: posed node locals; `weights`: posed morph weights per node
-    /// (None: the node's or mesh's own).
+    /// (None: the node's or mesh's own); `morph_preview`: slider weights
+    /// over all of those (ADR-0070).
     pub(crate) fn snapshot_with_pose(
         &self,
         locals: Option<&[Option<glam::Mat4>]>,
         weights: Option<&[Option<Vec<f32>>]>,
+        morph_preview: Option<&MorphPreview>,
         limits: ImportLimits,
         cancel: &Cancellation,
     ) -> AssetResult<GeometrySnapshot> {
@@ -696,6 +698,10 @@ impl DocumentView<'_> {
                     .and_then(|w| w.get(node_id.0))
                     .and_then(|w| w.as_deref());
                 let w = morph::weights_for(morphs, primitive, node_id, animated);
+                let w = match morph_preview.and_then(|p| p.apply(mesh_id.0, w)) {
+                    Some(moved) => std::borrow::Cow::Owned(moved),
+                    None => std::borrow::Cow::Borrowed(w),
+                };
                 w.iter().any(|v| *v != 0.).then_some((primitive, w))
             });
             let normal_matrix = normals::normal_matrix(world);
@@ -717,7 +723,7 @@ impl DocumentView<'_> {
                 }
                 let transform =
                     skinning.map_or(world, |(palette, weights)| weights[i].transform(palette));
-                let (point, morphed_normal) = match morph {
+                let (point, morphed_normal) = match &morph {
                     Some((primitive, w)) => {
                         morph::blend(primitive, w, i, *point, mesh.normals.as_ref().map(|n| n[i]))
                     }

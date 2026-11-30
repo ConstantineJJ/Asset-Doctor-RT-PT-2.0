@@ -36,9 +36,10 @@ pub fn card(finding: &ad_analysis::Finding) -> Card {
         ad_analysis::Code::MissingUv0 => ("G009", "Исходный UV0 отсутствует"),
         ad_analysis::Code::ZeroUvArea => ("G010", "Нулевая UV-площадь"),
         ad_analysis::Code::OutsideUnitUv => ("G011", "UV вне 0…1 · могут быть намеренными"),
-        ad_analysis::Code::DuplicateVertex => {
-            ("G012", "Точные дубли вершин · все атрибуты совпадают")
-        }
+        ad_analysis::Code::DuplicateVertex => (
+            "G012",
+            "Точные дубли вершин · совпадают все атрибуты, веса костей и морфы",
+        ),
     };
     let severity = if finding.severity == ad_analysis::Severity::Information {
         "Сведения"
@@ -228,6 +229,9 @@ pub fn analysis(
                         Some(ad_analysis::LimitReason::Findings) => "лимит результатов",
                         Some(ad_analysis::LimitReason::Scratch) => "лимит памяти",
                         Some(ad_analysis::LimitReason::Allocation) => "недостаточно памяти",
+                        Some(ad_analysis::LimitReason::Unsupported) => {
+                            "данные деформации не покрывают вершины"
+                        }
                     };
                     let label = coverage_text(c, report.primitives);
                     let detail = format!(

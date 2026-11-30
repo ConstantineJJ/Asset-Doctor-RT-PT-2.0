@@ -93,6 +93,13 @@ fn invalid(message: &str) -> AssetError {
     AssetError::new(ErrorCode::InvalidScene, message)
 }
 
+impl RigInspection {
+    /// The skin influences of one primitive's vertices (None: not skinned).
+    pub fn influences(&self, mesh: MeshId) -> Option<&[Influence]> {
+        self.influences.get(mesh.0)?.as_deref()
+    }
+}
+
 impl AssetDocument {
     pub fn rig(&self) -> Option<&RigInspection> {
         self.rig.as_ref()

@@ -22,6 +22,7 @@ pub(super) fn show(
     skeleton_on: &mut bool,
     root_path: &mut PathState,
     fit: &mut crate::joint_fit::FitState,
+    morph: Option<&ad_document::MorphPreview>,
     actions: &mut Actions,
 ) {
     let Some(asset) = asset else {
@@ -51,7 +52,7 @@ pub(super) fn show(
                 });
             ui.separator();
             section_title(ui, icons, crate::icons::Icon::Skeleton, "Риг");
-            rig_section(ui, document, controls, fit, actions);
+            rig_section(ui, document, controls, fit, morph, actions);
         })
         .response;
     panel.context_menu(|ui| {
@@ -280,10 +281,16 @@ fn root_motion_card(
     );
 }
 
-/// ADR-0065: «Морф-цели» — what the file has, view only: targets per
-/// primitive with names and default weights, and the clips that animate
-/// them.
-fn morph_card(ui: &mut egui::Ui, document: &AssetDocument) {
+/// ADR-0065: «Морф-цели» — what the file has: targets per primitive with
+/// names and default weights, and the clips that animate them. ADR-0070: a
+/// slider per target previews its weight (never saved); a moved slider is
+/// marked and released with its «×» or all at once with «Сбросить».
+fn morph_card(
+    ui: &mut egui::Ui,
+    document: &AssetDocument,
+    preview: Option<&ad_document::MorphPreview>,
+    actions: &mut Actions,
+) {
     use accent::pastel;
     let Some(morphs) = document.morphs() else {
         return;
@@ -322,6 +329,7 @@ fn morph_card(ui: &mut egui::Ui, document: &AssetDocument) {
             .default_open(primitives <= 3)
             .show(ui, |ui| {
                 for (t, weight) in primitive.weights.iter().enumerate() {
+                    let moved = preview.and_then(|p| p.get(index, t));
                     ui.horizontal(|ui| {
                         let name = primitive
                             .names
@@ -330,13 +338,45 @@ fn morph_card(ui: &mut egui::Ui, document: &AssetDocument) {
                             .cloned()
                             .unwrap_or_else(|| format!("Цель {}", t + 1));
                         ui.label(name);
-                        ui.weak("вес по умолчанию");
-                        accent::bold(ui, format!("{weight:.3}"), accent::VALUE);
+                        let mut value = moved.unwrap_or(*weight);
+                        let slider = ui
+                            .add(egui::Slider::new(&mut value, 0.0..=1.0).fixed_decimals(2))
+                            .hint(format!(
+                                "Предпросмотр веса цели; в файле {weight:.3}. Не сохраняется."
+                            ));
+                        if slider.changed() {
+                            actions.morph_weight = Some((index, t, Some(value)));
+                        }
+                        if moved.is_some() {
+                            accent::bold(ui, "●", accent::VALUE);
+                            if ui
+                                .small_button("×")
+                                .hint("Вернуть вес из файла и клипа")
+                                .clicked()
+                            {
+                                actions.morph_weight = Some((index, t, None));
+                            }
+                        }
                     });
                 }
             });
         }
-        ui.weak("Веса из клипов играют вместе с анимацией. Геометрию таких моделей не правят; при сохранении цели остаются как в файле.");
+        if preview.is_some_and(|p| !p.is_empty()) {
+            ui.horizontal(|ui| {
+                ui.weak(format!(
+                    "Сдвинуто ползунков: {}",
+                    preview.map_or(0, ad_document::MorphPreview::len)
+                ));
+                if ui
+                    .button("Сбросить")
+                    .hint("Вернуть все веса из файла и клипов")
+                    .clicked()
+                {
+                    actions.morph_reset = true;
+                }
+            });
+        }
+        ui.weak("Ползунки показывают форму и перекрывают веса клипа и файла; в файл они не пишутся. Геометрию таких моделей не правят; при сохранении цели остаются как в файле.");
     });
     ui.add_space(6.);
 }
@@ -365,9 +405,10 @@ fn rig_section(
     document: &AssetDocument,
     controls: Controls,
     fit: &mut crate::joint_fit::FitState,
+    morph: Option<&ad_document::MorphPreview>,
     actions: &mut Actions,
 ) {
-    morph_card(ui, document);
+    morph_card(ui, document, morph, actions);
     let Some(rig) = document.rig() else {
         ui.label("У этой модели нет скина.");
         return;

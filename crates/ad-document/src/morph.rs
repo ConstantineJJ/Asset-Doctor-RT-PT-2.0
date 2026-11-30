@@ -105,6 +105,57 @@ impl AssetDocument {
     }
 }
 
+/// ADR-0070: weights set with the sliders of the Rigging tab — a preview,
+/// never saved. A moved target (primitive, target) shows its slider weight
+/// on every node that uses the primitive, over a clip's, the node's or the
+/// mesh's weight; targets not moved keep those.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MorphPreview {
+    weights: std::collections::BTreeMap<(usize, usize), f32>,
+}
+
+impl MorphPreview {
+    /// Sets (Some) or releases (None) one target's weight; a weight that is
+    /// not finite is refused (false).
+    pub fn set(&mut self, primitive: usize, target: usize, weight: Option<f32>) -> bool {
+        match weight {
+            Some(w) if !w.is_finite() => false,
+            Some(w) => {
+                self.weights.insert((primitive, target), w);
+                true
+            }
+            None => {
+                self.weights.remove(&(primitive, target));
+                true
+            }
+        }
+    }
+    pub fn get(&self, primitive: usize, target: usize) -> Option<f32> {
+        self.weights.get(&(primitive, target)).copied()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.weights.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.weights.len()
+    }
+    /// `weights` with this primitive's moved targets put in (None: none
+    /// moved, use `weights` as they are).
+    pub(crate) fn apply(&self, primitive: usize, weights: &[f32]) -> Option<Vec<f32>> {
+        let mut moved = self
+            .weights
+            .range((primitive, 0)..=(primitive, usize::MAX))
+            .filter(|((_, t), _)| *t < weights.len())
+            .peekable();
+        moved.peek()?;
+        let mut out = weights.to_vec();
+        for (&(_, t), &w) in moved {
+            out[t] = w;
+        }
+        Some(out)
+    }
+}
+
 /// The weights a node's primitive uses: animated, else the node's, else the
 /// mesh's defaults.
 pub(crate) fn weights_for<'a>(
@@ -320,6 +371,24 @@ impl WeightTrack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_weights_replace_only_moved_targets() {
+        let mut p = MorphPreview::default();
+        assert!(p.apply(0, &[0.2, 0.3]).is_none(), "nothing moved");
+        assert!(p.set(0, 1, Some(0.9)));
+        assert!(p.set(1, 0, Some(1.)));
+        assert!(!p.set(0, 0, Some(f32::NAN)), "not finite: refused");
+        assert_eq!(p.apply(0, &[0.2, 0.3]), Some(vec![0.2, 0.9]));
+        assert_eq!(p.apply(1, &[0.]), Some(vec![1.]));
+        assert!(p.apply(2, &[0.5]).is_none(), "another primitive");
+        // A target beyond the primitive's count is ignored.
+        assert!(p.set(2, 5, Some(1.)));
+        assert!(p.apply(2, &[0.5]).is_none());
+        assert!(p.set(0, 1, None));
+        assert!(p.apply(0, &[0.2, 0.3]).is_none(), "released");
+        assert_eq!(p.len(), 2);
+    }
 
     #[test]
     fn weights_sample_step_linear_and_cubic() {
