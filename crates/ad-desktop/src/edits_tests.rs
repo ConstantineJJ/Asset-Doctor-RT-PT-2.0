@@ -639,3 +639,52 @@ fn a_joint_edit_is_prepared_verified_published_and_undone() {
         .is_err()
     );
 }
+
+/// ADR-0070 §3a: on a model with a skin, a clip and a morph target the
+/// triangle repairs preview, publish, undo and pass the export preflight;
+/// a repair that changes vertices is still refused.
+#[test]
+fn triangle_repairs_publish_and_undo_on_a_deforming_model() {
+    let (mut asset, mut scene) = open("Deforming_Heal.glb");
+    let c = Cancellation::default();
+    assert!(asset.document().is_read_only());
+    let original = asset.document().primitives()[0].indices.clone();
+    let candidate = candidate(&asset, EditKind::RemoveDuplicates(MeshId(0)));
+    let info = candidate.info().unwrap();
+    assert_eq!((info.before, info.after), (4, 3));
+    publish_edit(&mut asset, &mut scene, candidate, &c).unwrap();
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::RemoveDegenerate(MeshId(0)),
+    );
+    assert!(asset.is_consistent());
+    assert_eq!(asset.document().primitives()[0].indices, [0, 1, 2, 1, 3, 2]);
+    let report = asset.diagnostics().as_ref().unwrap();
+    assert!(report.is_complete());
+    assert!(report.findings.iter().all(|f| !matches!(
+        f.code,
+        ad_analysis::Code::DuplicateTriangle | ad_analysis::Code::ZeroArea
+    )));
+    // A vertex repair stays closed, with the read-only reason.
+    let refused = prepare_edit(
+        &asset.session,
+        &asset.generation.stamp,
+        EditKind::CreateNormals(MeshId(0)),
+        &c,
+    );
+    assert!(matches!(refused, Err(e) if e.code == ErrorCode::Unsupported));
+    // Undo as the app sends it for this model (with the clip position).
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, Some((0, 0.5))),
+    );
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    assert_eq!(asset.document().primitives()[0].indices, original);
+    assert!(asset.is_consistent());
+}

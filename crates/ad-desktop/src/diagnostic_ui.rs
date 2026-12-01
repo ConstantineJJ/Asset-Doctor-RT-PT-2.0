@@ -339,9 +339,13 @@ pub fn analysis(
                 ui.add(egui::Label::new(egui::RichText::new(&text.samples).weak()).wrap());
                 if let Some((kind, hint)) = text.repair {
                     ui.add_space(6.);
+                    let allowed = kind.allowed_on(document);
                     let button = ui
-                        .add_enabled(can_preview, egui::Button::new("Предпросмотр ремонта…"))
-                        .hint(hint);
+                        .add_enabled(
+                            can_preview && allowed,
+                            egui::Button::new("Предпросмотр ремонта…"),
+                        )
+                        .hint(repair_hint(hint, allowed));
                     buttons.push((kind, button.rect));
                     if button.clicked() {
                         preview = Some((finding.mesh, kind));
@@ -409,6 +413,18 @@ pub fn analysis(
     preview
 }
 
+/// ADR-0070 §3a: why a repair is off on a model with a skin, clips or
+/// morph targets.
+fn repair_hint(hint: &str, allowed: bool) -> String {
+    if allowed {
+        hint.to_owned()
+    } else {
+        format!(
+            "{hint}\n\nУ модели со скином, клипами или морф-целями пока доступны только ремонты треугольников (G001, G002): они не меняют вершины, веса и морфы."
+        )
+    }
+}
+
 /// «Ремонт»: every finding that has a repair, with its preview button.
 pub fn repairs(
     ui: &mut egui::Ui,
@@ -440,12 +456,13 @@ pub fn repairs(
                             );
                             ui.horizontal(|ui| {
                                 ui.label(&text.metadata);
+                                let allowed = kind.allowed_on(document);
                                 let button = ui
                                     .add_enabled(
-                                        can_preview,
+                                        can_preview && allowed,
                                         egui::Button::new("Предпросмотр…").small(),
                                     )
-                                    .hint(hint);
+                                    .hint(repair_hint(hint, allowed));
                                 buttons.push((kind, button.rect));
                                 if button.clicked() {
                                     preview = Some((finding.mesh, kind));

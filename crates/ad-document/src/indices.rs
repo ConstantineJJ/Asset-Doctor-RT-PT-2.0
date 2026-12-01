@@ -280,7 +280,9 @@ impl AssetDocument {
         limits: ImportLimits,
         cancel: &Cancellation,
     ) -> AssetResult<PreparedRemoval> {
-        self.require_editable()?;
+        // ADR-0070 §3a: removing triangles keeps every vertex stream, skin
+        // influence and morph delta, so documents with a skin, clips or
+        // morph targets allow it too.
         self.verify_tag(expected, cancel)?;
         let current = self.parts.meshes.get(mesh.0).ok_or_else(invalid)?;
         let count = current.indices.len() / 3;
@@ -449,9 +451,10 @@ impl AssetDocument {
         limits: ImportLimits,
         cancel: &Cancellation,
     ) -> AssetResult<StagedExchange<'a>> {
+        // ADR-0070 §3a: index exchanges are open to deforming documents.
         if !matches!(
             change.alternate,
-            Alternate::Animation(..) | Alternate::Skeleton(_)
+            Alternate::Animation(..) | Alternate::Skeleton(_) | Alternate::Indices(_)
         ) {
             self.require_editable()?;
         }

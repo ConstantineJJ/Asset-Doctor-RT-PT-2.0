@@ -302,8 +302,9 @@ impl AssetDocument {
         Ok(self)
     }
 
-    /// Rigged, animated and morphing documents protect geometry and scene
-    /// transforms from edits.
+    /// Rigged, animated and morphing documents protect vertex streams and
+    /// scene transforms from edits; removing triangles (index-only edits) is
+    /// open to them (ADR-0070 §3a).
     pub fn is_read_only(&self) -> bool {
         self.rig().is_some() || self.source_clip_count != 0 || self.morphs.is_some()
     }

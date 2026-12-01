@@ -39,8 +39,19 @@ pub(super) fn verify(
     if source_bytes.len() > max {
         return Err(budget());
     }
-    let bytes = if view.animations_changed() || view.skeleton_changed() {
-        encode(view, source_bytes, max, limits, import, cancel)?
+    let parsed = source::parse(source_bytes, import, cancel)?;
+    let indices = changed_indices(&parsed, view, limits, cancel)?;
+    let bytes = if view.animations_changed() || view.skeleton_changed() || !indices.is_empty() {
+        encode(
+            view,
+            &parsed,
+            source_bytes,
+            &indices,
+            max,
+            limits,
+            import,
+            cancel,
+        )?
     } else {
         source_bytes.clone()
     };
@@ -55,6 +66,105 @@ pub(super) fn verify(
     Ok(bytes)
 }
 
+/// ADR-0070 §3a: a primitive whose triangles were removed — its place in
+/// the file (mesh, primitive) and the triangle list to write.
+struct ChangedIndices<'a> {
+    mesh: usize,
+    primitive: usize,
+    indices: &'a [u32],
+}
+
+fn unsupported_indices() -> AssetError {
+    AssetError::new(
+        ErrorCode::Unsupported,
+        "Export of a model with a skin, clips or morph targets supports only nonempty order-preserving triangle removal",
+    )
+}
+
+/// ADR-0070 §3a: the primitives whose triangle list differs from the file.
+/// For a model with a skin, clips or morph targets the only index edit is an
+/// order-preserving removal of whole triangles over unchanged vertex
+/// streams, so a list as long as the file's is the file's (the read-back
+/// comparison proves it); a shorter one must keep the file's triangles in
+/// order.
+fn changed_indices<'a>(
+    parsed: &source::Parsed<'_>,
+    view: &DocumentView<'a>,
+    limits: ExportLimits,
+    cancel: &Cancellation,
+) -> AssetResult<Vec<ChangedIndices<'a>>> {
+    let bin = parsed.glb.bin.as_deref();
+    let mut changed = Vec::new();
+    let mut ordinal = 0;
+    for mesh in parsed.document.meshes() {
+        for primitive in mesh.primitives() {
+            cancel.check()?;
+            if ordinal >= view.primitives().len() {
+                return Err(roundtrip::mismatch());
+            }
+            let id = MeshId(ordinal);
+            ordinal += 1;
+            let vertices = primitive
+                .get(&gltf::Semantic::Positions)
+                .map_or(0, |a| a.count());
+            let count = primitive.indices().map_or(vertices, |a| a.count());
+            let current = view.indices(id);
+            if current.len() == count {
+                continue;
+            }
+            if view.source_vertices(id).is_some()
+                || view.normals_changed(id)
+                || current.is_empty()
+                || !current.len().is_multiple_of(3)
+                || current.len() > count
+            {
+                return Err(unsupported_indices());
+            }
+            let reader = primitive.reader(|_| bin);
+            let mut read = reader.read_indices().map(|i| i.into_u32());
+            if primitive.indices().is_some() && read.is_none() {
+                return Err(invalid());
+            }
+            let mut implied = 0..vertices as u32;
+            let mut next = || match &mut read {
+                Some(i) => i.next(),
+                None => implied.next(),
+            };
+            let wanted = current.as_chunks::<3>().0;
+            let mut kept = 0;
+            for face in 0..count / 3 {
+                if face % 1024 == 0 {
+                    cancel.check()?;
+                }
+                let triangle = [
+                    next().ok_or_else(invalid)?,
+                    next().ok_or_else(invalid)?,
+                    next().ok_or_else(invalid)?,
+                ];
+                if wanted.get(kept) == Some(&triangle) {
+                    kept += 1;
+                }
+            }
+            if kept != wanted.len() {
+                return Err(unsupported_indices());
+            }
+            if changed.len() >= limits.changed_primitives {
+                return Err(budget());
+            }
+            changed.try_reserve(1).map_err(|_| budget())?;
+            changed.push(ChangedIndices {
+                mesh: mesh.index(),
+                primitive: primitive.index(),
+                indices: current,
+            });
+        }
+    }
+    if ordinal != view.primitives().len() {
+        return Err(roundtrip::mismatch());
+    }
+    Ok(changed)
+}
+
 #[derive(Clone, Copy)]
 enum TrackData<'a> {
     Times(&'a [f32]),
@@ -66,6 +176,8 @@ enum TrackData<'a> {
     Weights(&'a [Influence]),
     /// ADR-0065: morph weight keys (one float per target per key).
     Scalars(&'a [f32]),
+    /// ADR-0070 §3a: a primitive's triangle list (unsigned int).
+    Indices(&'a [u32]),
 }
 impl TrackData<'_> {
     /// (count, components, accessor type, component type, bytes per component)
@@ -78,6 +190,7 @@ impl TrackData<'_> {
             Self::Joints(influences) => (influences.len(), 4, "VEC4", 5123, 2),
             Self::Weights(influences) => (influences.len(), 4, "VEC4", 5126, 4),
             Self::Scalars(values) => (values.len(), 1, "SCALAR", 5126, 4),
+            Self::Indices(values) => (values.len(), 1, "SCALAR", 5125, 4),
         }
     }
 }
@@ -113,15 +226,17 @@ fn add_accessor<'a>(
     Ok(index)
 }
 
-fn encode(
-    view: &DocumentView<'_>,
+#[allow(clippy::too_many_arguments)]
+fn encode<'a>(
+    view: &DocumentView<'a>,
+    parsed: &source::Parsed<'_>,
     source_bytes: &[u8],
+    indices: &[ChangedIndices<'a>],
     max: usize,
     limits: ExportLimits,
     import: ImportLimits,
     cancel: &Cancellation,
 ) -> AssetResult<Arc<[u8]>> {
-    let parsed = source::parse(source_bytes, import, cancel)?;
     let bin = parsed.glb.bin.as_deref().ok_or_else(invalid)?;
     strict_chunks(source_bytes, parsed.glb.json.len(), bin.len())?;
     let max_json = limits.json_bytes.min(import.json_bytes);
@@ -260,6 +375,25 @@ fn encode(
     if view.skeleton_changed() {
         write_skeleton(view, &mut meta, &mut suffix, &mut bin_len, max, cancel)?;
     }
+    // ADR-0070 §3a: removed triangles — a new index accessor per changed
+    // primitive; vertex streams, skins and morph targets stay the file's.
+    for changed in indices {
+        cancel.check()?;
+        let accessor = add_accessor(
+            &mut meta,
+            &mut suffix,
+            &mut bin_len,
+            max,
+            TrackData::Indices(changed.indices),
+        )?;
+        array(&mut meta, "meshes")?
+            .get_mut(changed.mesh)
+            .and_then(|m| m.get_mut("primitives"))
+            .and_then(|p| p.get_mut(changed.primitive))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(invalid)?
+            .insert("indices".into(), json!(accessor));
+    }
     array(&mut meta, "buffers")?
         .first_mut()
         .ok_or_else(invalid)?["byteLength"] = json!(bin_len);
@@ -343,6 +477,14 @@ fn encode(
                 }
             }
             TrackData::Scalars(values) => {
+                for chunk in values.chunks(4096) {
+                    cancel.check()?;
+                    for value in chunk {
+                        bytes.extend(value.to_le_bytes());
+                    }
+                }
+            }
+            TrackData::Indices(values) => {
                 for chunk in values.chunks(4096) {
                     cancel.check()?;
                     for value in chunk {
@@ -502,7 +644,14 @@ pub(crate) fn compare(
     loaded: &AssetDocument,
     cancel: &Cancellation,
 ) -> AssetResult<()> {
-    roundtrip::compare_with_nodes(view.document(), view.nodes(), loaded, &[], cancel)?;
+    roundtrip::compare_with_nodes(
+        view.document(),
+        view.nodes(),
+        &|mesh| view.indices(MeshId(mesh)),
+        loaded,
+        &[],
+        cancel,
+    )?;
     match (view.rig(), loaded.rig()) {
         (None, None) => {}
         (Some(a), Some(b)) if a.matches(b, cancel)? => {}

@@ -442,6 +442,13 @@ pub fn preflight_changed_export(
 ) -> AssetResult<usize> {
     cancel.check()?;
     let document = view.document();
+    // ADR-0070 §3a: a model with a skin, clips or morph targets is saved by
+    // the rig export (removed triangles included), verified by reading the
+    // copy back; the result is the BIN growth of that copy.
+    if document.is_read_only() {
+        let bytes = rig_export::verify(view, limits, import, cancel)?;
+        return Ok(bytes.len().saturating_sub(document.source().len()));
+    }
     document.require_editable()?;
     let parsed = source::parse_for_export(document.source(), import, cancel)?;
     if parsed.glb.json.len() > limits.json_bytes {

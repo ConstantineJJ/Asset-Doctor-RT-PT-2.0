@@ -65,6 +65,19 @@ pub enum RepairKind {
     /// G005 / REPAIR-03 (ADR-0037): replace zero normals, keep authored ones.
     ZeroNormals,
 }
+impl RepairKind {
+    /// ADR-0070 §3a: the repair only removes triangles (indices), leaving
+    /// vertex streams, skin influences and morph deltas as they are.
+    pub fn index_only(self) -> bool {
+        matches!(self, Self::DuplicateTriangles | Self::DegenerateTriangles)
+    }
+    /// Whether the document allows this repair: every repair on a static
+    /// model; on a model with a skin, clips or morph targets only the
+    /// index-only ones.
+    pub fn allowed_on(self, document: &ad_document::AssetDocument) -> bool {
+        self.index_only() || !document.is_read_only()
+    }
+}
 /// Complete removal plan for one source primitive and one repair kind.
 /// `removed` holds triangle ordinals, or vertex ordinals for
 /// [`RepairKind::UnusedVertices`].
@@ -590,6 +603,8 @@ fn scan(
     check()?;
     Ok(removed)
 }
+#[cfg(test)]
+mod deforming_tests;
 #[cfg(test)]
 mod degenerate_tests;
 #[cfg(test)]

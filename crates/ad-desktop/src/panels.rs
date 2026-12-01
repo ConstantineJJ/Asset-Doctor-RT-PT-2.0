@@ -1100,7 +1100,7 @@ impl ViewerUi {
             return;
         };
         if asset.document().is_read_only() {
-            ui.label("Модель со скином или анимацией открыта только для просмотра.");
+            ui.label("Объекты модели со скином, клипами или морф-целями пока не двигаются; из ремонтов доступны только ремонты треугольников (G001, G002).");
             return;
         }
         ui.horizontal(|ui| {
@@ -1236,7 +1236,9 @@ impl ViewerUi {
         });
         ui.separator();
         let read_only = asset.is_some_and(|asset| asset.document().is_read_only());
-        let can_preview = !read_only && !loading && self.edit.busy.is_none();
+        // ADR-0070 §3a: each repair button asks its own rule
+        // (`RepairKind::allowed_on`); triangle repairs work on deforming models.
+        let can_preview = !loading && self.edit.busy.is_none();
         let mut buttons = Vec::new();
         let preview = match self.health_page {
             HealthPage::Analysis => crate::diagnostic_ui::analysis(

@@ -124,14 +124,24 @@ pub(crate) fn compare(
     roots: &[(usize, [[f32; 4]; 4])],
     c: &Cancellation,
 ) -> AssetResult<()> {
-    compare_with_nodes(a, a.nodes(), b, roots, c)
+    compare_with_nodes(
+        a,
+        a.nodes(),
+        &|mesh| &a.primitives()[mesh].indices,
+        b,
+        roots,
+        c,
+    )
 }
 
 /// `compare` against `nodes` (RIG-03: the skeleton the export wrote, which
 /// may have more nodes and other names than `a` itself).
-pub(crate) fn compare_with_nodes(
-    a: &AssetDocument,
+/// `indices`: each primitive's triangle list as expected in the file (a
+/// candidate view's, ADR-0070 §3a).
+pub(crate) fn compare_with_nodes<'a>(
+    a: &'a AssetDocument,
     nodes: &[ad_document::Node],
+    indices: &dyn Fn(usize) -> &'a [u32],
     b: &AssetDocument,
     roots: &[(usize, [[f32; 4]; 4])],
     c: &Cancellation,
@@ -186,9 +196,9 @@ pub(crate) fn compare_with_nodes(
         equal(&a.meshes, &b.meshes, c)?;
     }
     let mut images = Images { pairs: Vec::new() };
-    for (a, b) in a.primitives().iter().zip(b.primitives()) {
+    for (mesh, (a, b)) in a.primitives().iter().zip(b.primitives()).enumerate() {
         c.check()?;
-        equal(&a.indices, &b.indices, c)?;
+        equal(indices(mesh), &b.indices, c)?;
         equal(&a.positions, &b.positions, c)?;
         optional(a.normals.as_deref(), b.normals.as_deref(), c)?;
         optional(a.tangents.as_deref(), b.tangents.as_deref(), c)?;

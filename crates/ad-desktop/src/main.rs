@@ -310,7 +310,8 @@ struct App {
     /// Smoke: files added to Compare after the Basic import, and its stage.
     smoke_compare: Vec<PathBuf>,
     compare_smoke: Option<u8>,
-    /// ADR-0070 smoke: the morph slider step (Some(2): done).
+    /// ADR-0070 smoke (--smoke-morph): the morph slider step (Some(2): done).
+    smoke_morph: bool,
     morph_smoke: Option<u8>,
 }
 
@@ -431,15 +432,7 @@ impl App {
             {
                 self.error = Some("Import/rejected-replacement smoke did not complete".into());
             }
-            if self.smoke.is_some()
-                && self.error.is_none()
-                && self.smoke_compare.is_empty()
-                && self
-                    .current
-                    .as_ref()
-                    .is_some_and(|a| a.document().morphs().is_some())
-                && self.morph_smoke != Some(2)
-            {
+            if self.smoke_morph && self.error.is_none() && self.morph_smoke != Some(2) {
                 self.error = Some("Morph slider smoke did not complete".into());
             }
             if self.smoke.is_some() && self.error.is_none() {
@@ -2260,9 +2253,16 @@ impl App {
         if self.importing || self.editing || self.saving || self.parked.is_some() {
             return false;
         }
+        // ADR-0070 §3a: on a model with a skin, clips or morph targets only
+        // the triangle repairs (G001, G002) edit geometry.
+        // Undo / Redo: the document checks each history entry itself.
+        let allowed = matches!(kind, EditKind::Undo | EditKind::Redo)
+            || kind
+                .repair()
+                .is_some_and(|(_, repair)| repair.allowed_on(asset.document()));
         if matches!(kind, EditKind::Animation(..)) {
             self.playback.pause_for_edit();
-        } else if let Err(error) = asset.document().require_editable() {
+        } else if !allowed && let Err(error) = asset.document().require_editable() {
             self.ui.set_status(error.to_string(), false);
             return false;
         }
@@ -4483,8 +4483,7 @@ impl App {
     /// the fixture's third vertex to 2 over the clip's weight; released, the
     /// clip's pose comes back.
     fn advance_morph_smoke(&mut self) -> GpuResult<()> {
-        if self.smoke.is_none()
-            || !self.smoke_compare.is_empty()
+        if !self.smoke_morph
             || self.parked.is_some()
             || self.morph_smoke == Some(2)
             || self.renderer.as_ref().is_none_or(|r| r.mesh_frames < 10)
@@ -6031,6 +6030,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_bad = None;
     let mut smoke_gpu_fault = None;
     let mut smoke_edit = false;
+    let mut smoke_morph = false;
     let mut smoke_save = None;
     let mut smoke_guard = 0u8;
     let mut smoke_overwrite = false;
@@ -6145,6 +6145,7 @@ fn run() -> GpuResult<()> {
                 ))
             }
             "--smoke-edit" => smoke_edit = true,
+            "--smoke-morph" => smoke_morph = true,
             "--smoke-place" => {
                 smoke_edit = true;
                 smoke_place = true;
@@ -6480,6 +6481,7 @@ fn run() -> GpuResult<()> {
         compare_shown_pose: vec![None; compare::SLOTS],
         smoke_compare,
         compare_smoke: None,
+        smoke_morph,
         morph_smoke: None,
         measure: (!measure_paths.is_empty()).then(|| measure::Measure::new(measure_paths)),
         measure_status: None,

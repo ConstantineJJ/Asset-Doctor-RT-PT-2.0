@@ -3295,6 +3295,43 @@ FORMAT=32-bit_rle_rgbe
             "preview request changes nothing"
         );
     }
+    /// ADR-0070 §3a: on a model with a skin, clips and a morph target the
+    /// triangle repairs open their preview; the normals repair stays off.
+    #[test]
+    fn a_deforming_model_offers_only_the_triangle_repairs() {
+        let asset = crate::imports::prepare(&crate::worker::Request {
+            ticket: 1,
+            input: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/Deforming_Heal.glb"),
+            cancel: ad_document::Cancellation::default(),
+        })
+        .unwrap();
+        assert!(asset.document().is_read_only());
+        let mut ui = ViewerUi {
+            health_page: HealthPage::Repair,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let (out, _, _) = ui.layout(raw(1400., 1000.), Some(&asset), false);
+            out.drop_without_applying_deltas();
+        }
+        let (out, _, _) = ui.layout(raw(1400., 1000.), Some(&asset), false);
+        out.drop_without_applying_deltas();
+        let rects = ui.preview_rects.clone();
+        let kinds: Vec<_> = rects.iter().map(|(kind, _)| *kind).collect();
+        assert!(kinds.contains(&ad_heal::RepairKind::DuplicateTriangles));
+        assert!(kinds.contains(&ad_heal::RepairKind::DegenerateTriangles));
+        assert!(kinds.contains(&ad_heal::RepairKind::MissingNormals));
+        for (kind, rect) in rects {
+            let actions = click(&mut ui, Some(&asset), rect, (1400., 1000.));
+            let offered = actions.preview.map(|(_, k)| k);
+            if kind.index_only() {
+                assert_eq!(offered, Some(kind), "{kind:?} opens its preview");
+            } else {
+                assert_eq!(offered, None, "{kind:?} stays off");
+            }
+        }
+    }
     #[test]
     fn refusal_status_is_marked_as_warning_until_the_next_status() {
         let mut ui = ViewerUi::default();
