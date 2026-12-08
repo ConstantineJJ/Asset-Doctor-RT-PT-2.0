@@ -187,12 +187,15 @@ pub enum AfterSave {
     Open(PathBuf),
     /// ADR-0068 step 6: a Compare slot's model opens in Basic.
     Promote(usize),
+    /// Owner 2026-12-01: «Очистить сцену» — every model leaves the scene.
+    Clear,
 }
 impl AfterSave {
     pub fn verb(&self) -> &'static str {
         match self {
             Self::Close => "закрыть программу",
             Self::Choose | Self::Open(_) | Self::Promote(_) => "открыть другую модель",
+            Self::Clear => "очистить сцену",
         }
     }
 }

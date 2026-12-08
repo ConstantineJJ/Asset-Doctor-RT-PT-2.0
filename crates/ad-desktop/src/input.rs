@@ -38,7 +38,8 @@ pub enum Action {
     Pan,
     /// ADR-0068: Basic / Multi Compare.
     ToggleCompare,
-    /// ADR-0068 step 6: floor highlight in the slot colours.
+    /// ADR-0068 step 6: floor highlight in the slot colours (on / off;
+    /// holding Ctrl shows it while held, not bound here).
     ToggleHighlight,
 }
 impl Action {
@@ -103,7 +104,7 @@ impl Action {
             Self::Orbit => "Камера: вращать (держать)",
             Self::Pan => "Камера: сдвигать (держать)",
             Self::ToggleCompare => "Режим: Basic / Multi Compare",
-            Self::ToggleHighlight => "Compare: подсветка пола цветом слота",
+            Self::ToggleHighlight => "Compare: подсветка пола цветом слота (вкл/выкл)",
         }
     }
     /// Stable name in the bindings file.
@@ -435,8 +436,18 @@ pub fn default_slots(action: Action) -> Slots {
         Action::Help => [Some(Chord::plain(K::KeyH)), None],
         // Owner 2026-11-28: Enter switches Basic and Multi Compare.
         Action::ToggleCompare => [Some(Chord::plain(K::Enter)), None],
-        // Owner 2026-11-28: Ctrl + ` (the «ё» key, no Shift).
-        Action::ToggleHighlight => [Some(Chord::ctrl(K::Backquote)), None],
+        // Owner 2026-12-01: the «ё» / «~» key alone switches the highlight
+        // (with Shift it is «~» on a US layout); holding Ctrl shows it.
+        Action::ToggleHighlight => [
+            Some(Chord::plain(K::Backquote)),
+            Some(Chord::key(
+                K::Backquote,
+                Mods {
+                    shift: true,
+                    ..Mods::NONE
+                },
+            )),
+        ],
         Action::Cancel => [Some(Chord::plain(K::Escape)), None],
         // 2026-11-21: the left button selects and the right one opens the
         // context menu; the side buttons turn and move the camera, with
@@ -568,7 +579,7 @@ impl Bindings {
                 json!(slots.iter().flatten().map(|c| c.name()).collect::<Vec<_>>()),
             );
         }
-        json!({"version": 4, "invert_zoom": self.invert_zoom, "actions": actions})
+        json!({"version": 5, "invert_zoom": self.invert_zoom, "actions": actions})
     }
     /// Reads a bindings file. Unknown actions and unreadable chords are
     /// skipped with a warning (that action keeps its defaults); a conflict
@@ -576,7 +587,7 @@ impl Bindings {
     pub fn from_json(value: &Value) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
         let version = value.get("version").and_then(Value::as_u64);
-        if !matches!(version, Some(1..=4)) {
+        if !matches!(version, Some(1..=5)) {
             return (
                 Self::default(),
                 vec!["неизвестная версия файла управления; взяты значения по умолчанию".into()],
@@ -636,6 +647,15 @@ impl Bindings {
             if version.is_some_and(|v| v < 4)
                 && action == Action::ToggleWireframe
                 && chords.is_empty()
+            {
+                result.migrated = true;
+                continue;
+            }
+            // Version ≤ 4 → 5: the highlight's old default Ctrl+` takes the
+            // new one (` and Shift+`); the owner's own chord stays.
+            if version.is_some_and(|v| v < 5)
+                && action == Action::ToggleHighlight
+                && chords == [Chord::parse("Ctrl+`")]
             {
                 result.migrated = true;
                 continue;
@@ -908,6 +928,44 @@ mod tests {
         let (again, warnings) = Bindings::from_json(&b.to_json());
         assert!(warnings.is_empty() && !again.migrated);
         assert_eq!(again.slots(Action::Orbit), b.slots(Action::Orbit));
+    }
+    #[test]
+    fn the_highlight_key_alone_switches_it_and_older_files_move_from_ctrl() {
+        let plain = Chord::plain(KeyCode::Backquote);
+        let tilde = Chord::key(
+            KeyCode::Backquote,
+            Mods {
+                shift: true,
+                ..Mods::NONE
+            },
+        );
+        let b = Bindings::default();
+        assert_eq!(b.command(plain), Some(Action::ToggleHighlight));
+        assert_eq!(b.command(tilde), Some(Action::ToggleHighlight));
+        assert_eq!(b.command(Chord::ctrl(KeyCode::Backquote)), None);
+        // A version 4 file with the old default gets the new keys.
+        let mut v4 = Bindings::default().to_json();
+        v4["version"] = json!(4);
+        v4["actions"]["toggle_highlight"] = json!(["Ctrl+`"]);
+        let (b, warnings) = Bindings::from_json(&v4);
+        assert!(warnings.is_empty() && b.migrated, "{warnings:?}");
+        assert_eq!(b.command(plain), Some(Action::ToggleHighlight));
+        // The owner's own chord is kept.
+        v4["actions"]["toggle_highlight"] = json!(["Ctrl+H"]);
+        let (b, _) = Bindings::from_json(&v4);
+        assert_eq!(
+            b.command(Chord::ctrl(KeyCode::KeyH)),
+            Some(Action::ToggleHighlight)
+        );
+        // Version 5 keeps Ctrl+` if the owner chose it again.
+        let mut v5 = Bindings::default().to_json();
+        v5["actions"]["toggle_highlight"] = json!(["Ctrl+`"]);
+        let (b, _) = Bindings::from_json(&v5);
+        assert_eq!(
+            b.command(Chord::ctrl(KeyCode::Backquote)),
+            Some(Action::ToggleHighlight)
+        );
+        assert!(!b.migrated);
     }
     #[test]
     fn w_toggles_the_wireframe_and_older_files_get_it_when_the_slot_is_empty() {

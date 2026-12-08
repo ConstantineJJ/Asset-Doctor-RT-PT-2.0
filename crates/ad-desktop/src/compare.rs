@@ -140,6 +140,16 @@ impl Compare {
     pub fn count(&self) -> usize {
         self.slots.iter().flatten().count()
     }
+    /// Owner 2026-12-01: «Очистить сцену» — every slot (the Basic model's
+    /// too, which Basic closes itself), the import queue and the free
+    /// places go; the sub-mode and the arrangement stay.
+    pub fn clear(&mut self) {
+        self.cancel();
+        self.slots = (0..SLOTS).map(|_| None).collect();
+        self.shown = None;
+        self.free = vec![None; SLOTS];
+        eprintln!("compare_cleared");
+    }
     pub fn is_loading(&self) -> bool {
         self.loading.is_some() || !self.pending.is_empty()
     }
