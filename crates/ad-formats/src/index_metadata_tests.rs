@@ -156,3 +156,27 @@ fn exact_numbers_are_those_that_survive_parsing_and_writing() {
         assert!(!metadata::exact_number(token), "{token}");
     }
 }
+
+#[test]
+fn the_preflight_of_a_deforming_repair_reports_bin_growth_not_file_growth() {
+    // ADR-0071: the contract names BIN bytes. Removing T2 writes a new
+    // UNSIGNED_INT index accessor of 9 indices = 36 BIN bytes; the whole
+    // file grows by more (the JSON grows too).
+    let (c, l) = (Cancellation::default(), ImportLimits::default());
+    let mut doc = import_glb(
+        Arc::from(SOURCE),
+        "Deforming_Heal.glb".into(),
+        DocumentId(6),
+        l,
+        &c,
+    )
+    .unwrap();
+    let plan = doc
+        .prepare_triangle_removal(doc.tag(), MeshId(0), &[2], l, &c)
+        .unwrap();
+    doc.apply_triangle_removal(plan, l, &c).unwrap();
+    let bin = preflight_changed_export(&doc.view(), Default::default(), l, &c).unwrap();
+    assert_eq!(bin, 36);
+    let file = prepare_glb(&doc, doc.tag(), Default::default(), l, &c).unwrap();
+    assert!(file.bytes().len() - SOURCE.len() > bin);
+}

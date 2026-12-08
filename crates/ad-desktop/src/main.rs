@@ -316,6 +316,9 @@ struct App {
     /// Owner 2026-12-01 smoke (--smoke-clear, after the Compare smoke): back
     /// to Compare, «Очистить сцену», every model gone (Some(3): done).
     smoke_clear: Option<u8>,
+    /// ADR-0071 (R10) smoke (--smoke-clear-fault, with --smoke-clear): one
+    /// injected GPU failure while leaving Compare and one while clearing.
+    smoke_clear_fault: bool,
     /// ADR-0070 smoke (--smoke-morph): the morph slider step (Some(2): done).
     smoke_morph: bool,
     morph_smoke: Option<u8>,
@@ -1535,13 +1538,30 @@ impl App {
             clip.anchor = None;
         }
         let parked = self.parked.take().expect("Compare is open");
+        // ADR-0071 (R10): the Basic file state comes back whole before any
+        // GPU step can fail — model, save receipt, working path, tree,
+        // camera, clip. A GPU error then leaves a consistent Basic: the
+        // unsaved edits, their Undo, «Сохранить копию» and the next unsaved
+        // question still work.
         self.current = parked.current;
+        self.confirmed = parked.confirmed;
+        self.working_path = parked.working_path;
+        self.overwrite_confirmed = parked.overwrite_confirmed;
+        self.ui.tree = parked.tree;
+        self.camera = parked.camera;
+        self.camera.reach_bounds(None);
+        self.compare_picks.clear();
+        self.playback.reset();
+        if parked.playback.clip.is_some() {
+            self.playback.apply(parked.playback);
+        }
+        self.ui.playback = self.playback.controls;
+        self.pick_cache = None;
+        self.overrides_key = None;
         let renderer = self.renderer.as_mut().ok_or("No renderer for Basic")?;
         renderer.set_scene_places(Some(Default::default()), &[]);
         renderer.set_floor_glows(Vec::new());
         renderer.clear_extra_scenes()?;
-        self.compare_picks.clear();
-        self.camera.reach_bounds(None);
         match self.current.as_ref() {
             Some(asset) => {
                 let tag = (asset.document().id(), asset.document().revision());
@@ -1554,18 +1574,6 @@ impl App {
             }
             None => renderer.clear_scene()?,
         }
-        self.confirmed = parked.confirmed;
-        self.working_path = parked.working_path;
-        self.overwrite_confirmed = parked.overwrite_confirmed;
-        self.ui.tree = parked.tree;
-        self.camera = parked.camera;
-        self.playback.reset();
-        if parked.playback.clip.is_some() {
-            self.playback.apply(parked.playback);
-        }
-        self.ui.playback = self.playback.controls;
-        self.pick_cache = None;
-        self.overrides_key = None;
         eprintln!(
             "compare_left basic_document={:?} revision={:?}",
             self.current.as_ref().map(|a| a.document().id().0),
@@ -3373,11 +3381,28 @@ impl App {
             }
         }
     }
+    /// ADR-0071 (R12): one busy rule for the «Очистить сцену» buttons and for
+    /// the moment «Очистить» is pressed — a load (Basic or the Compare
+    /// queue), an edit, a save or a running repair queue.
+    fn clear_blocked(&self) -> bool {
+        self.importing
+            || self.compare.is_loading()
+            || self.editing
+            || self.saving
+            || self.queue.as_ref().is_some_and(queue::Queue::running)
+    }
     /// Owner 2026-12-01: «Очистить сцену» — Compare has been left and the
     /// unsaved guard has run. Every Compare model and the Basic model leave;
     /// the viewer is empty and ready for new models. Files are not touched.
     fn clear_scene(&mut self) -> GpuResult<()> {
         let models = self.compare.count() + usize::from(self.current.is_some());
+        // ADR-0071 (R10): the GPU first. If it fails, nothing on the CPU has
+        // changed and «Сцена не очищена» is true; the models and the Basic
+        // file state stay.
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_extra_scenes()?;
+            renderer.clear_scene()?;
+        }
         self.compare.clear();
         self.compare_clips = (0..compare::SLOTS)
             .map(|_| CompareClip::default())
@@ -3403,10 +3428,6 @@ impl App {
         self.ui.tree = ui_model::SceneTree::default();
         self.pick_cache = None;
         self.overrides_key = None;
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.clear_extra_scenes()?;
-            renderer.clear_scene()?;
-        }
         eprintln!("scene_cleared models={models}");
         self.ui.set_status(
             format!("Сцена очищена: убрано моделей {models}; перетащите новые"),
@@ -3690,6 +3711,12 @@ impl App {
             }
             A::Help => self.ui.help(),
             A::Cancel => {
+                // ADR-0071 (R12): Esc in «Очистить сцену?» closes only the
+                // question — the window mode, loads, edits and saves stay.
+                if self.ui.confirm_clear {
+                    self.ui.confirm_clear = false;
+                    return;
+                }
                 if self.object_drag.as_ref().is_some_and(|d| d.grab) {
                     self.object_drag = None;
                     self.ui.set_status("Захват отменён", false);
@@ -4560,6 +4587,45 @@ impl App {
             self.ui.bindings.describe(input::Action::ToggleWireframe)
         );
     }
+    /// ADR-0071 (R10) smoke: a GPU failure while leaving Compare must give
+    /// back the whole Basic file state (receipt, working path, unsaved
+    /// status); a GPU failure while clearing must change nothing on the CPU.
+    fn clear_fault_smoke(&mut self) -> GpuResult<()> {
+        let parked = self
+            .parked
+            .as_ref()
+            .ok_or("Clear fault smoke: Compare closed")?;
+        let file = (parked.confirmed.is_some(), parked.working_path.clone());
+        let (dirty, basic, models) = (
+            self.is_dirty(),
+            self.basic_asset().is_some(),
+            self.compare.count(),
+        );
+        let renderer = self.renderer.as_mut().ok_or("No renderer")?;
+        renderer.inject_scene_fault(Some(SceneFault::Wait));
+        let failed = self.leave_compare().is_err();
+        let ok = failed
+            && self.parked.is_none()
+            && self.current.is_some() == basic
+            && (self.confirmed.is_some(), self.working_path.clone()) == file
+            && self.is_dirty() == dirty;
+        eprintln!("clear_fault_smoke leave failed={failed} ok={ok} dirty={dirty}");
+        if !ok {
+            return Err("Clear fault smoke: leaving Compare lost the Basic file state".into());
+        }
+        let renderer = self.renderer.as_mut().ok_or("No renderer")?;
+        renderer.inject_scene_fault(Some(SceneFault::Wait));
+        let failed = self.clear_scene().is_err();
+        let ok = failed
+            && self.compare.count() == models
+            && self.current.is_some() == basic
+            && (self.confirmed.is_some(), self.working_path.clone()) == file;
+        eprintln!("clear_fault_smoke clear failed={failed} ok={ok}");
+        if !ok {
+            return Err("Clear fault smoke: a failed clear changed the CPU state".into());
+        }
+        Ok(())
+    }
     /// Owner 2026-12-01 smoke: after the Compare smoke, open Compare again
     /// and clear the scene as the dialog does; nothing may stay on the GPU.
     fn advance_clear_smoke(&mut self) -> GpuResult<()> {
@@ -4569,11 +4635,42 @@ impl App {
                 self.smoke_clear = Some(1);
             }
             Some(1) if self.parked.is_some() && !self.compare.is_loading() => {
+                // ADR-0071 (R10): the fault needs a Compare scene on the GPU
+                // (only the Basic model is left here): drop one model in.
+                if self.smoke_clear_fault
+                    && self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|r| r.extra_scenes() == 0)
+                {
+                    if self.pending_drops.is_empty()
+                        && let Some(path) = self.smoke_compare.first()
+                    {
+                        self.pending_drops.push(path.clone());
+                    }
+                    return Ok(());
+                }
                 eprintln!(
                     "clear_smoke before models={} basic={}",
                     self.compare.count(),
                     self.basic_asset().is_some()
                 );
+                // ADR-0071 (R12): Esc in the open question closes only it.
+                let mode = self.ui.window_mode;
+                self.ui.confirm_clear = true;
+                self.ui.window_mode = viewer_ui::WindowMode::Fullscreen;
+                self.run_command(input::Action::Cancel);
+                let esc = !self.ui.confirm_clear
+                    && self.ui.window_mode == viewer_ui::WindowMode::Fullscreen
+                    && self.parked.is_some();
+                self.ui.window_mode = mode;
+                eprintln!("clear_smoke esc ok={esc}");
+                if !esc {
+                    return Err("Clear smoke: Esc in the question did more than close it".into());
+                }
+                if self.smoke_clear_fault {
+                    self.clear_fault_smoke()?;
+                }
                 // What «Очистить» in the dialog sends.
                 self.pending_guard = Some(AfterSave::Clear);
                 self.smoke_clear = Some(2);
@@ -4827,10 +4924,10 @@ impl App {
         self.refresh_edit_ui();
         self.ui.playback = self.playback.controls;
         self.ui.morph_preview = self.playback.morph().cloned();
-        self.ui.can_clear = self.current.is_some()
+        self.ui.can_clear = (self.current.is_some()
             || self.parked.as_ref().is_some_and(|p| p.current.is_some())
-            || self.compare.count() > 0
-            || self.compare.is_loading();
+            || self.compare.count() > 0)
+            && !self.clear_blocked();
         if self.current.is_some()
             && let Some(view) = self.initial_view.take()
         {
@@ -5325,11 +5422,7 @@ impl App {
         // Owner 2026-12-01: «Очистить сцену» (confirmed in its dialog); the
         // unsaved guard runs first for the Basic model.
         if actions.clear_scene {
-            if self.importing
-                || self.editing
-                || self.saving
-                || self.queue.as_ref().is_some_and(queue::Queue::running)
-            {
+            if self.clear_blocked() {
                 self.ui.set_status(
                     "Очистка сцены: дождитесь окончания загрузки, правки или сохранения",
                     true,
@@ -6184,6 +6277,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_edit = false;
     let mut smoke_morph = false;
     let mut smoke_clear = false;
+    let mut smoke_clear_fault = false;
     let mut smoke_save = None;
     let mut smoke_guard = 0u8;
     let mut smoke_overwrite = false;
@@ -6300,6 +6394,7 @@ fn run() -> GpuResult<()> {
             "--smoke-edit" => smoke_edit = true,
             "--smoke-morph" => smoke_morph = true,
             "--smoke-clear" => smoke_clear = true,
+            "--smoke-clear-fault" => smoke_clear_fault = true,
             "--smoke-place" => {
                 smoke_edit = true;
                 smoke_place = true;
@@ -6638,6 +6733,7 @@ fn run() -> GpuResult<()> {
         smoke_morph,
         morph_smoke: None,
         smoke_clear: smoke_clear.then_some(0),
+        smoke_clear_fault,
         measure: (!measure_paths.is_empty()).then(|| measure::Measure::new(measure_paths)),
         measure_status: None,
         stats_cache: Default::default(),

@@ -372,6 +372,7 @@ impl Renderer {
     /// the GPU first, so the dropped scene is no longer in use.
     pub fn clear_scene(&mut self) -> GpuResult<()> {
         if self.scene.is_some() {
+            self.injected_wait()?;
             self.wait_idle()?;
             self.scene = None;
             eprintln!("gpu_scene_cleared");
@@ -428,6 +429,7 @@ impl Renderer {
     /// Drops every extra scene (leaving Compare).
     pub fn clear_extra_scenes(&mut self) -> GpuResult<()> {
         if !self.extras.is_empty() {
+            self.injected_wait()?;
             self.wait_idle()?;
             self.extras.clear();
             eprintln!("gpu_extra_scenes_cleared");
@@ -528,8 +530,18 @@ impl Renderer {
             .max()
             .unwrap_or(0)
     }
-    /// Smoke/test seam: the next `stage_scene` fails at the given step after
-    /// the candidate was really uploaded. One-shot; never set by product UI.
+    /// ADR-0071 (R10): an injected idle-wait failure also reaches the
+    /// steps that drop scenes (clear the main or the Compare scenes), before
+    /// anything is dropped. Consumed once, like a scene upload fault.
+    fn injected_wait(&mut self) -> GpuResult<()> {
+        if self.scene_fault == Some(SceneFault::Wait) {
+            self.scene_fault = None;
+            return Err("Injected GPU idle-wait failure; GPU scenes preserved".into());
+        }
+        Ok(())
+    }
+    /// Smoke/test seam: the next `stage_scene` (or, for `Wait`, the next
+    /// scene drop) fails at the given step. One-shot; never set by product UI.
     pub fn inject_scene_fault(&mut self, fault: Option<SceneFault>) {
         self.scene_fault = fault;
     }
