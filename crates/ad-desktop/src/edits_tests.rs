@@ -653,19 +653,36 @@ fn triangle_repairs_publish_and_undo_on_a_deforming_model() {
     let info = candidate.info().unwrap();
     assert_eq!((info.before, info.after), (4, 3));
     publish_edit(&mut asset, &mut scene, candidate, &c).unwrap();
-    apply(
-        &mut asset,
-        &mut scene,
+    // ADR-0071 (R6): T3 is on a line only at rest and opens in the clip;
+    // G001 is refused with the reason and nothing changes.
+    let tag = asset.document().tag();
+    let degenerate = prepare_edit(
+        &asset.session,
+        &asset.generation.stamp,
         EditKind::RemoveDegenerate(MeshId(0)),
+        &c,
     );
+    assert!(matches!(degenerate, Err(e) if e.code == ErrorCode::Unsupported));
+    assert_eq!(asset.document().tag(), tag);
     assert!(asset.is_consistent());
-    assert_eq!(asset.document().primitives()[0].indices, [0, 1, 2, 1, 3, 2]);
+    assert_eq!(
+        asset.document().primitives()[0].indices,
+        [0, 1, 2, 1, 3, 2, 0, 1, 4]
+    );
     let report = asset.diagnostics().as_ref().unwrap();
     assert!(report.is_complete());
-    assert!(report.findings.iter().all(|f| !matches!(
-        f.code,
-        ad_analysis::Code::DuplicateTriangle | ad_analysis::Code::ZeroArea
-    )));
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| f.code != ad_analysis::Code::DuplicateTriangle)
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == ad_analysis::Code::ZeroArea)
+    );
     // A vertex repair stays closed, with the read-only reason.
     let refused = prepare_edit(
         &asset.session,
@@ -679,11 +696,6 @@ fn triangle_repairs_publish_and_undo_on_a_deforming_model() {
         &mut asset,
         &mut scene,
         EditKind::Animation(AnimationEdit::Undo, Some((0, 0.5))),
-    );
-    apply(
-        &mut asset,
-        &mut scene,
-        EditKind::Animation(AnimationEdit::Undo, None),
     );
     assert_eq!(asset.document().primitives()[0].indices, original);
     assert!(asset.is_consistent());

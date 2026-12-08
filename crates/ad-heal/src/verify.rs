@@ -327,11 +327,16 @@ pub(crate) fn check(
 /// source face is either zero-area, listed in `removed` and absent from the
 /// candidate, or non-zero and equal to the next candidate face (same order and
 /// winding). The candidate must be fully consumed.
+///
+/// ADR-0071 (R6): with `repeated_only` (a deforming primitive) the removable
+/// faces are exactly those that repeat an index; a zero-area face of three
+/// distinct vertices must survive.
 pub(crate) fn check_degenerate(
     positions: &[[f32; 3]],
     before: &[u32],
     removed: &[u32],
     after: &[u32],
+    repeated_only: bool,
     mut cancel: impl FnMut() -> AssetResult<()>,
 ) -> AssetResult<()> {
     cancel()?;
@@ -346,7 +351,12 @@ pub(crate) fn check_degenerate(
             cancel()?;
         }
         let point = |i: u32| positions.get(i as usize).copied().ok_or_else(mismatch);
-        let zero = ad_analysis::zero_area(point(face[0])?, point(face[1])?, point(face[2])?);
+        let area_zero = ad_analysis::zero_area(point(face[0])?, point(face[1])?, point(face[2])?);
+        let zero = if repeated_only {
+            crate::repeats_index(face)
+        } else {
+            area_zero
+        };
         let listed = removed.get(next_removed) == Some(&(ordinal as u32));
         match (zero, listed) {
             (true, true) => next_removed += 1,

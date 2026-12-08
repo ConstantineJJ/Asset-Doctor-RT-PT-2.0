@@ -194,6 +194,48 @@ impl TrackData<'_> {
         }
     }
 }
+fn present(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(_) => true,
+    }
+}
+/// ADR-0071 (R7): before a primitive gets a new index accessor, metadata that
+/// can depend on its triangle order is checked. The primitive's own extras or
+/// extensions, or extensions of its old index accessor, can name triangles by
+/// ordinal — the repair is refused with the reason before «Применить». The
+/// old accessor's extras move to the new one (the label follows the active
+/// accessor); the old accessor itself stays as the file had it.
+fn index_metadata(meta: &Value, mesh: usize, primitive: usize) -> AssetResult<Option<Value>> {
+    let refused = || {
+        AssetError::new(
+            ErrorCode::Unsupported,
+            "У этой детали в файле есть свои метаданные (extras или extensions примитива либо расширения его индексов). Они могут ссылаться на треугольники по номеру, и удаление треугольников их испортит, поэтому ремонт треугольников здесь не выполняется.",
+        )
+    };
+    let entry = meta
+        .get("meshes")
+        .and_then(|m| m.get(mesh))
+        .and_then(|m| m.get("primitives"))
+        .and_then(|p| p.get(primitive))
+        .ok_or_else(invalid)?;
+    if present(entry.get("extras")) || present(entry.get("extensions")) {
+        return Err(refused());
+    }
+    let Some(old) = entry.get("indices") else {
+        return Ok(None);
+    };
+    let accessor = old
+        .as_u64()
+        .and_then(|i| meta.get("accessors")?.get(usize::try_from(i).ok()?))
+        .ok_or_else(invalid)?;
+    if present(accessor.get("extensions")) {
+        return Err(refused());
+    }
+    Ok(accessor.get("extras").filter(|v| !v.is_null()).cloned())
+}
 fn add_accessor<'a>(
     meta: &mut Value,
     suffix: &mut Vec<TrackData<'a>>,
@@ -243,6 +285,7 @@ fn encode<'a>(
     if parsed.glb.json.len() > max_json {
         return Err(budget());
     }
+    metadata::exact_numbers(&parsed.glb.json, cancel)?;
     let (mut meta, _) = metadata::parse(&parsed.glb.json, limits.metadata_values, cancel)?;
     let root = meta.as_object_mut().ok_or_else(invalid)?;
     let original = match root.remove("animations") {
@@ -379,6 +422,7 @@ fn encode<'a>(
     // primitive; vertex streams, skins and morph targets stay the file's.
     for changed in indices {
         cancel.check()?;
+        let inherited = index_metadata(&meta, changed.mesh, changed.primitive)?;
         let accessor = add_accessor(
             &mut meta,
             &mut suffix,
@@ -386,6 +430,13 @@ fn encode<'a>(
             max,
             TrackData::Indices(changed.indices),
         )?;
+        if let Some(extras) = inherited {
+            array(&mut meta, "accessors")?
+                .get_mut(accessor)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid)?
+                .insert("extras".into(), extras);
+        }
         array(&mut meta, "meshes")?
             .get_mut(changed.mesh)
             .and_then(|m| m.get_mut("primitives"))

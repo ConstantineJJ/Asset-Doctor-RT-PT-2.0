@@ -161,11 +161,30 @@ fn degenerate_postcheck_rejects_kept_zero_area_dropped_real_and_reordered_faces(
         (vec![1], vec![0, 1, 4, 4, 1, 0, 0, 1, 4]), // extra face
     ] {
         assert!(
-            matches!(verify::check_degenerate(&p, &before, &removed, &after, || Ok(())), Err(e) if e.code == ErrorCode::VerificationFailed),
+            matches!(verify::check_degenerate(&p, &before, &removed, &after, false, || Ok(())), Err(e) if e.code == ErrorCode::VerificationFailed),
             "{removed:?} {after:?}"
         );
     }
-    verify::check_degenerate(&p, &before, &[1], &[0, 1, 4, 4, 1, 0], || Ok(())).unwrap();
+    verify::check_degenerate(&p, &before, &[1], &[0, 1, 4, 4, 1, 0], false, || Ok(())).unwrap();
+}
+
+#[test]
+fn deforming_postcheck_removes_only_repeated_index_faces() {
+    // ADR-0071 (R6): ordinal 1 lies on a line at rest with three distinct
+    // vertices and must survive; ordinal 2 repeats an index and goes.
+    let p = positions();
+    let before = [0, 1, 4, 0, 1, 2, 1, 1, 4];
+    verify::check_degenerate(&p, &before, &[2], &[0, 1, 4, 0, 1, 2], true, || Ok(())).unwrap();
+    for (removed, after) in [
+        (vec![1, 2], vec![0, 1, 4]),       // the line face removed too
+        (vec![1], vec![0, 1, 4, 1, 1, 4]), // the line face instead
+        (vec![], before.to_vec()),         // the repeated face kept
+    ] {
+        assert!(
+            matches!(verify::check_degenerate(&p, &before, &removed, &after, true, || Ok(())), Err(e) if e.code == ErrorCode::VerificationFailed),
+            "{removed:?} {after:?}"
+        );
+    }
 }
 
 #[test]
