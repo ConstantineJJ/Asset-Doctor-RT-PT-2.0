@@ -30,6 +30,8 @@ pub fn compare_reimported(
 mod export_tests;
 #[cfg(test)]
 mod export_vertex_tests;
+#[cfg(test)]
+mod index_metadata_tests;
 mod morph;
 #[cfg(test)]
 mod morph_tests;
@@ -433,7 +435,7 @@ pub fn import_glb(
         .meshes()
         .any(|m| m.primitives().any(|p| p.morph_targets().len() > 0))
     {
-        notes.push("Морф-цели показываются с весами из файла и клипов; геометрию таких моделей не правят, при сохранении цели остаются как в файле.".into());
+        notes.push("Морф-цели показываются с весами из файла и клипов. У таких моделей из правок геометрии доступно только удаление треугольников (у деталей со скином или морф-целями — только с повтором вершины); при сохранении цели остаются как в файле.".into());
     }
     if textures_without_uv > 0 {
         notes.push(format!(

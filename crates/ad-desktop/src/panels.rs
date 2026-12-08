@@ -171,6 +171,27 @@ impl ViewerUi {
                         self.open_rect = open.rect;
                     }
                     actions.open |= open.clicked();
+                    // Owner 2026-12-01: «Очистить сцену» (also in «Настройки»).
+                    let clear = ui
+                        .add_enabled(
+                            idle && self.can_clear,
+                            match self.icons.image(Icon::Hide, ICON) {
+                                Some(image) if width < 2000. => egui::Button::image(image)
+                                    .min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON)),
+                                _ => self
+                                    .icons
+                                    .button(Icon::Hide, ICON, "Очистить сцену…".to_owned())
+                                    .min_size(egui::vec2(0., TOP_BUTTON)),
+                            },
+                        )
+                        .hint("Очистить сцену… — убрать все модели (Basic и сравнения), освободив место новым. Сначала спросит подтверждение; файлы на диске не меняются.");
+                    #[cfg(test)]
+                    {
+                        self.clear_rect = clear.rect;
+                    }
+                    if clear.clicked() {
+                        self.confirm_clear = true;
+                    }
                     ui.separator();
                     self.mode_buttons(ui, actions);
                     if self.edit.dirty && width >= 900. && basic {
@@ -537,7 +558,50 @@ impl ViewerUi {
         ui.label(RichText::new(title).strong().size(14.5));
     }
 
+    /// Owner 2026-12-01: «Очистить сцену?» — the models leave the scene
+    /// only after «Очистить»; unsaved Basic edits are asked about next.
+    pub(super) fn clear_dialog(&mut self, context: &egui::Context, actions: &mut Actions) {
+        if !self.confirm_clear {
+            return;
+        }
+        egui::Window::new("Очистить сцену?")
+            .id(egui::Id::new("clear_scene"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_width(380.)
+            .show(context, |ui| {
+                ui.label("Все модели уйдут из сцены: модель Basic и все модели сравнения. Место освободится для новых.");
+                ui.weak("Файлы на диске не меняются. Если у модели Basic есть несохранённые правки, программа спросит, что с ними делать.");
+                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    let clear = ui.button("Очистить");
+                    #[cfg(test)]
+                    {
+                        self.clear_confirm_rect = clear.rect;
+                    }
+                    if clear.clicked() {
+                        actions.clear_scene = true;
+                        self.confirm_clear = false;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        self.confirm_clear = false;
+                    }
+                });
+            });
+    }
+
     fn settings_menu(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
+        Self::heading(ui, "Сцена");
+        if ui
+            .add_enabled(self.can_clear, egui::Button::new("Очистить сцену…"))
+            .hint("Убрать все модели (Basic и сравнения), освободив место новым; сначала подтверждение.")
+            .clicked()
+        {
+            self.confirm_clear = true;
+            self.menu = None;
+        }
+        ui.separator();
         Self::heading(ui, "Управление");
         ui.weak("Клавиши и кнопки мыши, включая боковые: переназначение, конфликты, сброс.");
         if ui.button("Клавиши и мышь…").clicked() {
@@ -1100,7 +1164,7 @@ impl ViewerUi {
             return;
         };
         if asset.document().is_read_only() {
-            ui.label("Модель со скином или анимацией открыта только для просмотра.");
+            ui.label("Объекты модели со скином, клипами или морф-целями пока не двигаются; из ремонтов доступны только ремонты треугольников (G001, G002).");
             return;
         }
         ui.horizontal(|ui| {
@@ -1180,6 +1244,7 @@ impl ViewerUi {
                             &mut self.skeleton_on,
                             &mut self.root_path,
                             &mut self.fit,
+                            self.morph_preview.as_deref(),
                             actions,
                         );
                     });
@@ -1235,7 +1300,9 @@ impl ViewerUi {
         });
         ui.separator();
         let read_only = asset.is_some_and(|asset| asset.document().is_read_only());
-        let can_preview = !read_only && !loading && self.edit.busy.is_none();
+        // ADR-0070 §3a: each repair button asks its own rule
+        // (`RepairKind::allowed_on`); triangle repairs work on deforming models.
+        let can_preview = !loading && self.edit.busy.is_none();
         let mut buttons = Vec::new();
         let preview = match self.health_page {
             HealthPage::Analysis => crate::diagnostic_ui::analysis(

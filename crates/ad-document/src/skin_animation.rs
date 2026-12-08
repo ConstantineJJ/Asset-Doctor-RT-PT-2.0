@@ -302,8 +302,9 @@ impl AssetDocument {
         Ok(self)
     }
 
-    /// Rigged, animated and morphing documents protect geometry and scene
-    /// transforms from edits.
+    /// Rigged, animated and morphing documents protect vertex streams and
+    /// scene transforms from edits; removing triangles (index-only edits) is
+    /// open to them (ADR-0070 §3a).
     pub fn is_read_only(&self) -> bool {
         self.rig().is_some() || self.source_clip_count != 0 || self.morphs.is_some()
     }
@@ -333,9 +334,33 @@ impl DocumentView<'_> {
         limits: ImportLimits,
         cancel: &Cancellation,
     ) -> AssetResult<GeometrySnapshot> {
-        let locals = self.pose_locals(clip, time, preview, cancel)?;
-        let weights = self.pose_weights(clip, time, cancel)?;
-        self.snapshot_with_pose(Some(&locals), Some(&weights), limits, cancel)
+        self.preview_snapshot(Some((clip, time, preview)), None, limits, cancel)
+    }
+
+    /// ADR-0070: the scene at a clip's time (None: the authored pose) with
+    /// the morph sliders' weights over it (None or empty: none moved).
+    pub fn preview_snapshot(
+        &self,
+        clip: Option<(usize, f32, Option<ChannelValue>)>,
+        morph_preview: Option<&crate::MorphPreview>,
+        limits: ImportLimits,
+        cancel: &Cancellation,
+    ) -> AssetResult<GeometrySnapshot> {
+        let morph_preview = morph_preview.filter(|p| !p.is_empty());
+        match clip {
+            Some((clip, time, preview)) => {
+                let locals = self.pose_locals(clip, time, preview, cancel)?;
+                let weights = self.pose_weights(clip, time, cancel)?;
+                self.snapshot_with_pose(
+                    Some(&locals),
+                    Some(&weights),
+                    morph_preview,
+                    limits,
+                    cancel,
+                )
+            }
+            None => self.snapshot_with_pose(None, None, morph_preview, limits, cancel),
+        }
     }
 
     /// ADR-0065: animated morph weights per node at `time` (None: not

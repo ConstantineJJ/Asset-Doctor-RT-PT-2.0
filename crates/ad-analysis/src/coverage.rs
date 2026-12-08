@@ -5,6 +5,8 @@ pub enum LimitReason {
     Findings,
     Allocation,
     Scratch,
+    /// The primitive's data cannot be compared by this rule (R2).
+    Unsupported,
 }
 
 /// Coverage of a rule over document-local source primitives, never instances.

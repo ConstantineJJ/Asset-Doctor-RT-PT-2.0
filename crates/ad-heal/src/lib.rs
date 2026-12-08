@@ -65,6 +65,37 @@ pub enum RepairKind {
     /// G005 / REPAIR-03 (ADR-0037): replace zero normals, keep authored ones.
     ZeroNormals,
 }
+impl RepairKind {
+    /// ADR-0070 §3a: the repair only removes triangles (indices), leaving
+    /// vertex streams, skin influences and morph deltas as they are.
+    pub fn index_only(self) -> bool {
+        matches!(self, Self::DuplicateTriangles | Self::DegenerateTriangles)
+    }
+    /// Whether the document allows this repair: every repair on a static
+    /// model; on a model with a skin, clips or morph targets only the
+    /// index-only ones.
+    pub fn allowed_on(self, document: &ad_document::AssetDocument) -> bool {
+        self.index_only() || !document.is_read_only()
+    }
+}
+/// ADR-0071 (R6): whether a pose can move this primitive's vertices apart
+/// from one another — it has skin influences or morph targets. Node
+/// animation moves a whole primitive rigidly (an affine map), which keeps a
+/// line a line, so such a primitive does not count.
+pub fn deforms(document: &AssetDocument, mesh: MeshId) -> bool {
+    document
+        .rig()
+        .and_then(|rig| rig.influences(mesh))
+        .is_some()
+        || document
+            .morphs()
+            .and_then(|morphs| morphs.primitive(mesh))
+            .is_some_and(|primitive| !primitive.targets.is_empty())
+}
+/// A triangle that repeats an index: zero area in every pose.
+pub(crate) fn repeats_index(face: &[u32; 3]) -> bool {
+    face[0] == face[1] || face[0] == face[2] || face[1] == face[2]
+}
 /// Complete removal plan for one source primitive and one repair kind.
 /// `removed` holds triangle ordinals, or vertex ordinals for
 /// [`RepairKind::UnusedVertices`].
@@ -203,6 +234,7 @@ impl DuplicatePlan {
                 &source.indices,
                 &self.removed,
                 candidate,
+                deforms(doc, mesh),
                 || cancel.check(),
             )?,
         }
@@ -282,6 +314,12 @@ pub fn plan_duplicates(
 /// the faces the diagnostic's exact zero-area predicate reports, including
 /// repeated-index faces. A fully degenerate primitive is refused because
 /// empty primitives are not supported. An empty plan is a no-op.
+///
+/// ADR-0071 (R6): on a primitive that [`deforms`], only faces that repeat an
+/// index are removed — three distinct vertices on a line at rest can open
+/// into a visible triangle in a pose. Such faces stay (G001 still reports
+/// them); if they are all the primitive has, the plan is refused with the
+/// reason.
 pub fn plan_degenerate(
     document: &AssetDocument,
     expected: DocumentTag,
@@ -301,19 +339,36 @@ pub fn plan_degenerate(
         return Err(budget());
     }
     let positions = &primitive.positions;
-    let degenerate = |face: &[u32; 3]| {
+    let deforming = deforms(document, mesh);
+    let zero = |face: &[u32; 3]| {
         ad_analysis::zero_area(
             positions[face[0] as usize],
             positions[face[1] as usize],
             positions[face[2] as usize],
         )
     };
+    let degenerate = |face: &[u32; 3]| {
+        if deforming {
+            repeats_index(face)
+        } else {
+            zero(face)
+        }
+    };
     let mut count = 0usize;
+    let mut kept = 0usize;
     for (i, face) in faces.iter().enumerate() {
         if i % 1024 == 0 {
             cancel.check()?;
         }
-        count += usize::from(degenerate(face));
+        let removable = degenerate(face);
+        count += usize::from(removable);
+        kept += usize::from(deforming && !removable && zero(face));
+    }
+    if count == 0 && kept > 0 {
+        return Err(AssetError::new(
+            ErrorCode::Unsupported,
+            "У детали со скином или морф-целями треугольники нулевой площади с тремя разными вершинами не удаляются: в позе анимации они могут раскрыться в видимую грань. Удаляются только треугольники с повтором вершины.",
+        ));
     }
     if count > 0 && count == faces.len() {
         return Err(AssetError::new(
@@ -439,14 +494,21 @@ pub fn plan_vertex_merge(
     let mut order = reserve::<u32>(count, limits.scratch_bytes)?;
     order.extend(0..count as u32);
     cancel.check()?;
-    order.sort_unstable_by(|&a, &b| ad_analysis::vertex_order(primitive, a, b).then(a.cmp(&b)));
+    // R2: the same streams as G012, deformation data included.
+    let streams = ad_analysis::VertexStreams::of(document, mesh).ok_or_else(|| {
+        AssetError::new(
+            ErrorCode::InvalidGeometry,
+            "Vertex-merge deformation data does not cover the primitive",
+        )
+    })?;
+    order.sort_unstable_by(|&a, &b| streams.order(a, b).then(a.cmp(&b)));
     cancel.check()?;
     let mut pairs = 0usize;
     for (i, w) in order.windows(2).enumerate() {
         if i % 4096 == 0 {
             cancel.check()?;
         }
-        pairs += usize::from(ad_analysis::same_vertex(primitive, w[0], w[1]));
+        pairs += usize::from(streams.same(w[0], w[1]));
     }
     let mut merged = reserve::<[u32; 2]>(pairs, limits.result_bytes)?;
     let mut first = order.first().copied().unwrap_or(0);
@@ -454,7 +516,7 @@ pub fn plan_vertex_merge(
         if i % 4096 == 0 {
             cancel.check()?;
         }
-        if ad_analysis::same_vertex(primitive, w[0], w[1]) {
+        if streams.same(w[0], w[1]) {
             merged.push([w[1], first]);
         } else {
             first = w[1];
@@ -583,6 +645,8 @@ fn scan(
     check()?;
     Ok(removed)
 }
+#[cfg(test)]
+mod deforming_tests;
 #[cfg(test)]
 mod degenerate_tests;
 #[cfg(test)]

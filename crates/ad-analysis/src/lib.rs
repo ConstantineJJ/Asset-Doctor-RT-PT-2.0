@@ -9,7 +9,7 @@ use ad_document::{
     MeshId,
 };
 pub use coverage::{Coverage, LimitReason};
-pub use vertices::{same_vertex, vertex_order};
+pub use vertices::VertexStreams;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -44,7 +44,8 @@ impl Code {
         Self::DuplicateVertex,
     ];
 }
-pub const ALGORITHM_VERSION: u32 = 6;
+/// 7: G012 compares skin influences and morph deltas too (R2, ADR-0070).
+pub const ALGORITHM_VERSION: u32 = 7;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Information,

@@ -11,6 +11,9 @@ use egui::{Color32, RichText};
 const SLOT_HEIGHT: f32 = 26.;
 /// Side of a slot's clip button.
 const CLIP_BUTTON: f32 = 20.;
+/// Owner 2026-12-01: the square at a slot's left end (open in Basic) and
+/// the cross at its right end (remove from the comparison).
+const CELL_BUTTON: f32 = 18.;
 
 impl ViewerUi {
     /// Two icon buttons in the top bar: «Basic» and «Multi Compare».
@@ -52,6 +55,8 @@ impl ViewerUi {
         self.slot_rects.clear();
         #[cfg(test)]
         self.clip_rects.clear();
+        #[cfg(test)]
+        self.cell_rects.clear();
         egui::Panel::top("compare_slots")
             .exact_size(2. * SLOT_HEIGHT + 14.)
             .resizable(false)
@@ -116,18 +121,22 @@ impl ViewerUi {
             Some(entry) => entry.name.clone(),
             None => String::new(),
         };
-        // ADR-0068 step 5: room for the clip buttons at the right end.
-        let buttons = entry.is_some_and(|e| e.clips > 0) && rect.width() >= 150.;
-        let text_right = if buttons { 3. * CLIP_BUTTON + 14. } else { 12. };
+        // ADR-0068 step 5: room for the clip buttons at the right end, left
+        // of the cross; the square sits at the left end.
+        let cells = entry.is_some() && rect.width() >= 90.;
+        let buttons = entry.is_some_and(|e| e.clips > 0) && rect.width() >= 190.;
+        let cross = if cells { CELL_BUTTON + 8. } else { 0. };
+        let text_left = if cells { CELL_BUTTON + 14. } else { 12. };
+        let text_right = cross + if buttons { 3. * CLIP_BUTTON + 14. } else { 12. };
         if !text.is_empty() {
             let galley = painter.layout(
                 text.clone(),
                 egui::FontId::proportional(13.),
                 Color32::from_rgb(245, 246, 250),
-                rect.width() - 12. - text_right,
+                rect.width() - text_left - text_right,
             );
             let clip = egui::Rect::from_min_max(
-                rect.min + egui::vec2(12., 0.),
+                rect.min + egui::vec2(text_left, 0.),
                 rect.max - egui::vec2(text_right, 0.),
             );
             painter.with_clip_rect(clip).galley(
@@ -160,7 +169,10 @@ impl ViewerUi {
             );
         }
         if buttons {
-            self.clip_buttons(ui, rect, slot, entry, actions);
+            self.clip_buttons(ui, rect, cross, slot, entry, actions);
+        }
+        if cells {
+            self.cell_buttons(ui, rect, slot, entry, actions);
         }
         let basic = entry.basic;
         let hidden = entry.hidden;
@@ -207,9 +219,11 @@ impl ViewerUi {
         });
     }
 
-    /// ◀ previous clip, ▶ / ❚❚ play or pause, ▶ next clip: contrast round
-    /// buttons at the right end of a slot (on top of it).
-    fn clip_buttons(
+    /// Owner 2026-12-01: the square at the left end opens the model in Basic
+    /// (like a double click); the cross at the right end removes it from the
+    /// comparison. The Basic model's own slot cannot be removed here (its
+    /// cross is dim; «Очистить сцену» clears it).
+    fn cell_buttons(
         &mut self,
         ui: &mut egui::Ui,
         rect: egui::Rect,
@@ -217,10 +231,109 @@ impl ViewerUi {
         entry: &crate::compare::SlotView,
         actions: &mut Actions,
     ) {
+        let size = egui::vec2(CELL_BUTTON, CELL_BUTTON);
+        let square = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 6. + CELL_BUTTON / 2., rect.center().y),
+            size,
+        );
+        let cross = egui::Rect::from_center_size(
+            egui::pos2(rect.right() - 6. - CELL_BUTTON / 2., rect.center().y),
+            size,
+        );
+        #[cfg(test)]
+        self.cell_rects.push((slot, square, cross));
+        let open = ui.interact(square, ui.id().with(("open", slot)), egui::Sense::click());
+        let remove = ui.interact(
+            cross,
+            ui.id().with(("remove", slot)),
+            if entry.basic {
+                egui::Sense::hover()
+            } else {
+                egui::Sense::click()
+            },
+        );
+        let painter = ui.painter();
+        let ink = |hovered: bool| {
+            if hovered {
+                Color32::from_rgb(16, 18, 24)
+            } else {
+                Color32::WHITE
+            }
+        };
+        if open.hovered() {
+            painter.rect_filled(square, 3., Color32::from_rgb(250, 250, 252));
+        }
+        painter.rect_stroke(
+            square.shrink(4.),
+            2.,
+            egui::Stroke::new(1.6, ink(open.hovered())),
+            egui::StrokeKind::Inside,
+        );
+        let active = remove.hovered() && !entry.basic;
+        painter.circle_filled(
+            cross.center(),
+            CELL_BUTTON / 2.,
+            if active {
+                Color32::from_rgb(250, 250, 252)
+            } else {
+                Color32::from_rgba_unmultiplied(16, 18, 24, 200)
+            },
+        );
+        let arm = 4.;
+        let stroke = egui::Stroke::new(
+            1.8,
+            if entry.basic {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 70)
+            } else {
+                ink(active)
+            },
+        );
+        let c = cross.center();
+        painter.line_segment(
+            [c + egui::vec2(-arm, -arm), c + egui::vec2(arm, arm)],
+            stroke,
+        );
+        painter.line_segment(
+            [c + egui::vec2(-arm, arm), c + egui::vec2(arm, -arm)],
+            stroke,
+        );
+        if open
+            .hint(if entry.basic {
+                "Вернуться в Basic · двойной щелчок по ячейке или по модели"
+            } else {
+                "Открыть в Basic · двойной щелчок по ячейке или по модели"
+            })
+            .clicked()
+        {
+            actions.compare_open_basic = Some(slot);
+        }
+        let remove = remove.hint(if entry.basic {
+            "Модель Basic не убирается из сравнения; «Очистить сцену» убирает все модели"
+        } else {
+            "Убрать из сравнения"
+        });
+        if remove.clicked() && !entry.basic {
+            actions.compare_remove = Some(slot);
+        }
+    }
+
+    /// ◀ previous clip, ▶ / ❚❚ play or pause, ▶ next clip: contrast round
+    /// buttons at the right end of a slot (on top of it), left of the
+    /// cross (`right`: its width).
+    #[allow(clippy::too_many_arguments)]
+    fn clip_buttons(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        right: f32,
+        slot: usize,
+        entry: &crate::compare::SlotView,
+        actions: &mut Actions,
+    ) {
         let clip = entry.clip.clone().unwrap_or_else(|| "первый клип".into());
         for (i, step) in [-1i8, 0, 1].into_iter().enumerate() {
             let centre = egui::pos2(
-                rect.right() - 6. - CLIP_BUTTON * (2.5 - i as f32) - 2. * (2 - i) as f32,
+                rect.right() - right - 6. - CLIP_BUTTON * (2.5 - i as f32) - 2. * (2 - i) as f32,
                 rect.center().y,
             );
             let button = egui::Rect::from_center_size(centre, egui::vec2(CLIP_BUTTON, CLIP_BUTTON));
@@ -380,10 +493,10 @@ impl ViewerUi {
                         actions.compare_same_height = Some(!view.same_height);
                     }
                     // ADR-0068 step 6: the floor under each model in its slot
-                    // colour · Ctrl+`.
+                    // colour · ` toggles, Ctrl held shows it.
                     let glow = ui
                         .add(egui::Button::selectable(view.highlight, "Подсветка"))
-                        .hint("Подсветить пол под каждой моделью цветом её слота · Ctrl+` (ё)");
+                        .hint("Подсветить пол под каждой моделью цветом её слота: ` (ё, ~) — вкл/выкл; удерживайте Ctrl — подсветка, пока клавиша нажата");
                     #[cfg(test)]
                     {
                         self.highlight_rect = glow.rect;
@@ -626,7 +739,7 @@ impl ViewerUi {
             ),
             (
                 "Материалы",
-                "Разные материалы среди вызовов отрисовки",
+                "Разные наборы материала, как их рисует рендер: множители, normal scale, сила AO, альфа, текстуры и их UV. Одинаковые материалы под разными номерами glTF — один; без материала — один по умолчанию",
                 Box::new(move |s| (count(s.materials), s.materials as f64)),
             ),
             (

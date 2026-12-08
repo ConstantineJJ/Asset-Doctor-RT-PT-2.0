@@ -368,3 +368,98 @@ pub(crate) fn placement_only(value: &Value, cancel: &Cancellation) -> AssetResul
 pub(crate) fn core_only(value: &Value, cancel: &Cancellation) -> AssetResult<()> {
     check(value, Kind::Root, cancel)
 }
+
+/// ADR-0071 (R8): every number of the source JSON keeps its exact value when
+/// the metadata is parsed and written again — an integer within i64 / u64,
+/// any other number equal, as a decimal, to the shortest form of its f64.
+/// Otherwise a rewriting export is refused (before «Применить» for a repair)
+/// instead of rounding the file's own data, such as a large ID in extras.
+pub(crate) fn exact_numbers(json: &[u8], cancel: &Cancellation) -> AssetResult<()> {
+    let (mut i, mut steps) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    while i < json.len() {
+        steps += 1;
+        if steps % 65536 == 0 {
+            cancel.check()?;
+        }
+        let b = json[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if b == b'-' || b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < json.len()
+                && matches!(json[i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            {
+                i += 1;
+            }
+            let token = std::str::from_utf8(&json[start..i]).unwrap_or("?");
+            if !exact_number(token) {
+                let shown: String = token.chars().take(40).collect();
+                return Err(AssetError::new(
+                    ErrorCode::Unsupported,
+                    format!(
+                        "В метаданных файла есть число {shown}, которое при перезаписи изменилось бы (оно не помещается в точный формат чисел). Изменения не записываются, исходный файл не тронут."
+                    ),
+                ));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+pub(crate) fn exact_number(token: &str) -> bool {
+    if !token.contains(['.', 'e', 'E']) {
+        return token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok();
+    }
+    let Ok(value) = token.parse::<f64>() else {
+        return false;
+    };
+    value.is_finite()
+        && matches!(
+            (decimal(token), decimal(&format!("{value:e}"))),
+            (Some(a), Some(b)) if a == b
+        )
+}
+/// Canonical decimal: sign, significant digits without leading or trailing
+/// zeros, and the power of ten of the last digit; zero has no digits.
+fn decimal(text: &str) -> Option<(bool, String, i64)> {
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (mantissa, exponent) = match rest.find(['e', 'E']) {
+        Some(at) => (&rest[..at], rest[at + 1..].parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut power = exponent.checked_sub(i64::try_from(fraction.len()).ok()?)?;
+    let mut digits: String = whole.chars().chain(fraction.chars()).collect();
+    if !digits.bytes().all(|d| d.is_ascii_digit()) {
+        return None;
+    }
+    digits = digits.trim_start_matches('0').to_string();
+    while digits.ends_with('0') {
+        digits.pop();
+        power = power.checked_add(1)?;
+    }
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    Some((negative, digits, power))
+}

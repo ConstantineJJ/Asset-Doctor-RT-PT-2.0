@@ -832,6 +832,7 @@ mod tests {
             emissive_texture: None,
             alpha_cutoff: None,
             blend: false,
+            uv_bindings: Default::default(),
         };
         let plan = TexturePlan::new(
             &[

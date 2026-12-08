@@ -94,6 +94,12 @@ pub struct Actions {
     pub(crate) fit_search: bool,
     pub(crate) fit_cancel: bool,
     pub(crate) animation_preview: Option<Option<ad_document::ChannelValue>>,
+    /// ADR-0070: a morph slider moved (primitive, target, weight; None
+    /// releases it), or every slider released.
+    pub(crate) morph_weight: Option<(usize, usize, Option<f32>)>,
+    pub(crate) morph_reset: bool,
+    /// Owner 2026-12-01: «Очистить сцену» confirmed in its dialog.
+    pub clear_scene: bool,
     pub open: bool,
     /// ADR-0068: switch Basic / Multi Compare, or go to the given mode;
     /// show or remove a slot's model.
@@ -345,6 +351,8 @@ pub struct ViewerUi {
     #[cfg(test)]
     clip_rects: Vec<(usize, i8, egui::Rect)>,
     #[cfg(test)]
+    cell_rects: Vec<(usize, egui::Rect, egui::Rect)>,
+    #[cfg(test)]
     highlight_rect: egui::Rect,
     pub context: egui::Context,
     input: Option<egui_winit::State>,
@@ -471,6 +479,16 @@ pub struct ViewerUi {
     /// ANIM-05: root motion card state and its projected path (points,
     /// the point at the current time).
     pub root_path: crate::root_motion::PathState,
+    /// Owner 2026-12-01: there is a model to clear (set by the app), and
+    /// the «Очистить сцену?» dialog is open.
+    pub can_clear: bool,
+    pub confirm_clear: bool,
+    #[cfg(test)]
+    clear_rect: egui::Rect,
+    #[cfg(test)]
+    clear_confirm_rect: egui::Rect,
+    /// ADR-0070: the morph sliders' weights shown now (set by the app).
+    pub morph_preview: Option<std::sync::Arc<ad_document::MorphPreview>>,
     #[allow(clippy::type_complexity)]
     pub root_path_uv: Option<(Vec<Option<[f32; 2]>>, Option<[f32; 2]>)>,
     /// Interface scale (egui zoom), 0.75–2; Ctrl + / Ctrl - change it too.
@@ -618,6 +636,8 @@ impl Default for ViewerUi {
             #[cfg(test)]
             clip_rects: Vec::new(),
             #[cfg(test)]
+            cell_rects: Vec::new(),
+            #[cfg(test)]
             highlight_rect: egui::Rect::NOTHING,
             context,
             input: None,
@@ -728,6 +748,13 @@ impl Default for ViewerUi {
             autoplay: true,
             fit: Default::default(),
             fit_uv: Vec::new(),
+            morph_preview: None,
+            can_clear: false,
+            confirm_clear: false,
+            #[cfg(test)]
+            clear_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            clear_confirm_rect: egui::Rect::NOTHING,
             root_path: crate::root_motion::PathState {
                 show: true,
                 ..Default::default()
@@ -1692,6 +1719,7 @@ impl ViewerUi {
     }
     pub fn dismiss_help(&mut self) {
         self.help = false;
+        self.confirm_clear = false;
     }
     pub fn camera_height(&self) -> f32 {
         self.scene.height() * self.context.pixels_per_point()
@@ -1931,7 +1959,7 @@ impl ViewerUi {
                     }
                     ui.weak(match info.kind {
                         ad_heal::RepairKind::DuplicateTriangles=>"Удаляются только точные повторы с тем же обходом; первый экземпляр, порядок и все атрибуты сохраняются.",
-                        ad_heal::RepairKind::DegenerateTriangles=>"Удаляются только треугольники точно нулевой площади (повторяющийся индекс или три вершины на одной прямой); остальные треугольники, их порядок, вершины и атрибуты сохраняются. Освободившиеся вершины остаются (G003).",
+                        ad_heal::RepairKind::DegenerateTriangles=>"Удаляются только треугольники точно нулевой площади (повторяющийся индекс или три вершины на одной прямой); остальные треугольники, их порядок, вершины и атрибуты сохраняются. Освободившиеся вершины остаются (G003). У детали со скином или морф-целями удаляются только треугольники с повтором вершины: три разные вершины на прямой в покое могут раскрыться в позе анимации.",
                         ad_heal::RepairKind::UnusedVertices=>"Удаляются только вершины, на которые не ссылается ни один треугольник этого примитива. Порядок и все атрибуты оставшихся вершин сохраняются, индексы перенумеровываются. Другие примитивы с общим буфером вершин продолжают использовать прежние данные.",
                         ad_heal::RepairKind::MissingNormals=>"Нормали вычисляются по граням с учётом их площади, по индексам вершин: разрезанные швы остаются острыми. В копии GLB появится новый атрибут NORMAL.",
                         ad_heal::RepairKind::ZeroNormals=>"Заменяются только нулевые нормали; авторские нормали сохраняются без изменений. Новые значения вычисляются по граням с учётом их площади.",
@@ -2024,6 +2052,7 @@ impl ViewerUi {
                 });
                 self.history.open&=open;
             }
+            self.clear_dialog(&context, &mut actions);
             if self.show_controls {
                 let mut open = true;
                 egui::Window::new("Управление").id(egui::Id::new("input_bindings")).open(&mut open).resizable(true).default_size([560.,520.]).show(&context,|ui| {
@@ -2440,6 +2469,27 @@ mod tests {
         let empty = ui.slot_rects[5];
         let actions = click(&mut ui, None, empty, size);
         assert_eq!(actions.compare_show, None);
+        // Owner 2026-12-01: the square at the left end opens the model in
+        // Basic, the cross at the right end removes it; the clip buttons sit
+        // left of the cross. The Basic slot's cross does nothing; empty
+        // slots have neither.
+        let cells = ui.cell_rects.clone();
+        assert_eq!(cells.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 3]);
+        let (_, square, cross) = cells[1];
+        assert!(slot.contains_rect(square) && slot.contains_rect(cross));
+        assert!(square.right() < buttons[0].1.left());
+        assert!(buttons[2].1.right() < cross.left());
+        let actions = click(&mut ui, None, square, size);
+        assert_eq!(actions.compare_open_basic, Some(3));
+        assert_eq!(actions.compare_show, None);
+        let actions = click(&mut ui, None, cross, size);
+        assert_eq!(actions.compare_remove, Some(3));
+        assert_eq!(actions.compare_show, None);
+        let (_, basic_square, basic_cross) = cells[0];
+        let actions = click(&mut ui, None, basic_cross, size);
+        assert_eq!(actions.compare_remove, None, "the Basic model stays");
+        let actions = click(&mut ui, None, basic_square, size);
+        assert_eq!(actions.compare_open_basic, Some(0));
         // «В линейку»: arrangements and one height.
         let circle = ui
             .arrangement_rects
@@ -3288,6 +3338,70 @@ FORMAT=32-bit_rle_rgbe
             "preview request changes nothing"
         );
     }
+    /// Owner 2026-12-01: «Очистить сцену» asks first; only «Очистить»
+    /// clears, «Отмена» and Esc do not; with nothing to clear it is off.
+    #[test]
+    fn clearing_the_scene_asks_first() {
+        let mut ui = ViewerUi::default();
+        let size = (1400., 900.);
+        warm(&mut ui, None, size);
+        let button = ui.clear_rect;
+        assert!(button.is_positive());
+        click(&mut ui, None, button, size);
+        assert!(!ui.confirm_clear, "nothing to clear: the button is off");
+        ui.can_clear = true;
+        warm(&mut ui, None, size);
+        let actions = click(&mut ui, None, button, size);
+        assert!(
+            ui.confirm_clear && !actions.clear_scene,
+            "asks, clears nothing yet"
+        );
+        ui.dismiss_help();
+        assert!(!ui.confirm_clear, "Esc closes the question");
+        ui.confirm_clear = true;
+        warm(&mut ui, None, size);
+        let confirm = ui.clear_confirm_rect;
+        assert!(confirm.is_positive());
+        let actions = click(&mut ui, None, confirm, size);
+        assert!(actions.clear_scene && !ui.confirm_clear);
+    }
+    /// ADR-0070 §3a: on a model with a skin, clips and a morph target the
+    /// triangle repairs open their preview; the normals repair stays off.
+    #[test]
+    fn a_deforming_model_offers_only_the_triangle_repairs() {
+        let asset = crate::imports::prepare(&crate::worker::Request {
+            ticket: 1,
+            input: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/Deforming_Heal.glb"),
+            cancel: ad_document::Cancellation::default(),
+        })
+        .unwrap();
+        assert!(asset.document().is_read_only());
+        let mut ui = ViewerUi {
+            health_page: HealthPage::Repair,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let (out, _, _) = ui.layout(raw(1400., 1000.), Some(&asset), false);
+            out.drop_without_applying_deltas();
+        }
+        let (out, _, _) = ui.layout(raw(1400., 1000.), Some(&asset), false);
+        out.drop_without_applying_deltas();
+        let rects = ui.preview_rects.clone();
+        let kinds: Vec<_> = rects.iter().map(|(kind, _)| *kind).collect();
+        assert!(kinds.contains(&ad_heal::RepairKind::DuplicateTriangles));
+        assert!(kinds.contains(&ad_heal::RepairKind::DegenerateTriangles));
+        assert!(kinds.contains(&ad_heal::RepairKind::MissingNormals));
+        for (kind, rect) in rects {
+            let actions = click(&mut ui, Some(&asset), rect, (1400., 1000.));
+            let offered = actions.preview.map(|(_, k)| k);
+            if kind.index_only() {
+                assert_eq!(offered, Some(kind), "{kind:?} opens its preview");
+            } else {
+                assert_eq!(offered, None, "{kind:?} stays off");
+            }
+        }
+    }
     #[test]
     fn refusal_status_is_marked_as_warning_until_the_next_status() {
         let mut ui = ViewerUi::default();
@@ -3693,6 +3807,15 @@ FORMAT=32-bit_rle_rgbe
             )
             .unwrap();
         assert_eq!(scene.positions[2][1], 2.);
+        // ADR-0070: a moved slider is marked and can be released.
+        assert!(!text.contains("Сбросить"), "nothing moved yet");
+        let mut preview = ad_document::MorphPreview::default();
+        preview.set(0, 0, Some(0.7));
+        ui.morph_preview = Some(std::sync::Arc::new(preview));
+        let (out, _, _) = ui.layout(raw(1600., 1000.), Some(&asset), false);
+        let text = format!("{:?}", out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(text.contains("Сдвинуто ползунков: 1") && text.contains("Сбросить"));
     }
     #[test]
     fn the_rigging_tab_measures_the_root_motion_of_the_clip() {

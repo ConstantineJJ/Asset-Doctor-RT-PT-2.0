@@ -1,33 +1,14 @@
 //! Rebuild verification data from source/candidate, not planner working records.
 use super::{VerificationLimits, budget, mismatch, reserve};
-use ad_document::{AssetResult, MeshPrimitive, Texture};
-use std::sync::Arc;
+use ad_document::{AssetResult, MaterialKey, MeshPrimitive};
 
 fn bits<const N: usize>(v: &[f32; N]) -> [u32; N] {
     v.map(f32::to_bits)
 }
-fn same_texture(a: &Option<Arc<Texture>>, b: &Option<Arc<Texture>>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        _ => false,
-    }
-}
 /// Everything except the vertex/index streams must be the source's own.
+/// The material itself compares by the one definition, `MaterialKey` (R4).
 fn same_material(a: &MeshPrimitive, b: &MeshPrimitive) -> bool {
-    a.uv_bindings == b.uv_bindings
-        && bits(&a.base_color) == bits(&b.base_color)
-        && bits(&a.metallic_roughness) == bits(&b.metallic_roughness)
-        && bits(&a.emissive_factor) == bits(&b.emissive_factor)
-        && a.normal_scale.to_bits() == b.normal_scale.to_bits()
-        && a.occlusion_strength.to_bits() == b.occlusion_strength.to_bits()
-        && a.alpha_cutoff.map(f32::to_bits) == b.alpha_cutoff.map(f32::to_bits)
-        && a.blend == b.blend
-        && same_texture(&a.color_texture, &b.color_texture)
-        && same_texture(&a.metallic_roughness_texture, &b.metallic_roughness_texture)
-        && same_texture(&a.normal_texture, &b.normal_texture)
-        && same_texture(&a.occlusion_texture, &b.occlusion_texture)
-        && same_texture(&a.emissive_texture, &b.emissive_texture)
+    MaterialKey::of_primitive(a) == MaterialKey::of_primitive(b)
         && a.normals.is_some() == b.normals.is_some()
         && a.tangents.is_some() == b.tangents.is_some()
         && a.colors.is_some() == b.colors.is_some()
@@ -346,11 +327,16 @@ pub(crate) fn check(
 /// source face is either zero-area, listed in `removed` and absent from the
 /// candidate, or non-zero and equal to the next candidate face (same order and
 /// winding). The candidate must be fully consumed.
+///
+/// ADR-0071 (R6): with `repeated_only` (a deforming primitive) the removable
+/// faces are exactly those that repeat an index; a zero-area face of three
+/// distinct vertices must survive.
 pub(crate) fn check_degenerate(
     positions: &[[f32; 3]],
     before: &[u32],
     removed: &[u32],
     after: &[u32],
+    repeated_only: bool,
     mut cancel: impl FnMut() -> AssetResult<()>,
 ) -> AssetResult<()> {
     cancel()?;
@@ -365,7 +351,12 @@ pub(crate) fn check_degenerate(
             cancel()?;
         }
         let point = |i: u32| positions.get(i as usize).copied().ok_or_else(mismatch);
-        let zero = ad_analysis::zero_area(point(face[0])?, point(face[1])?, point(face[2])?);
+        let area_zero = ad_analysis::zero_area(point(face[0])?, point(face[1])?, point(face[2])?);
+        let zero = if repeated_only {
+            crate::repeats_index(face)
+        } else {
+            area_zero
+        };
         let listed = removed.get(next_removed) == Some(&(ordinal as u32));
         match (zero, listed) {
             (true, true) => next_removed += 1,

@@ -27,6 +27,7 @@ mod joint_fit;
 mod joint_gizmo;
 mod lamp;
 mod log;
+mod measure;
 mod model_gizmo;
 mod native;
 mod picking;
@@ -301,10 +302,26 @@ struct App {
     /// Smoke: the last pose shown per slot (clip, time).
     compare_shown_pose: Vec<Option<(usize, f32)>>,
     /// ADR-0068 step 8: the Compare measurement (models, stage, timings).
-    measure: Option<Measure>,
+    measure: Option<measure::Measure>,
+    /// Owner 2026-12-01: the last click on a Compare model (slot, when):
+    /// a second one on the same model soon after opens it in Basic.
+    compare_last_click: Option<(usize, Instant)>,
+    /// R5: the curtain table's statistics, kept per model state.
+    stats_cache: std::cell::RefCell<compare::StatsCache>,
+    /// R3: the measurement's result once it ended (None: no measurement).
+    measure_status: Option<measure::Status>,
     /// Smoke: files added to Compare after the Basic import, and its stage.
     smoke_compare: Vec<PathBuf>,
     compare_smoke: Option<u8>,
+    /// Owner 2026-12-01 smoke (--smoke-clear, after the Compare smoke): back
+    /// to Compare, «Очистить сцену», every model gone (Some(3): done).
+    smoke_clear: Option<u8>,
+    /// ADR-0071 (R10) smoke (--smoke-clear-fault, with --smoke-clear): one
+    /// injected GPU failure while leaving Compare and one while clearing.
+    smoke_clear_fault: bool,
+    /// ADR-0070 smoke (--smoke-morph): the morph slider step (Some(2): done).
+    smoke_morph: bool,
+    morph_smoke: Option<u8>,
 }
 
 /// ADR-0068 step 5: a Compare model's clip: controls, the moment playback
@@ -317,49 +334,9 @@ struct CompareClip {
     layout: Option<Option<std::sync::Arc<ad_document::SkinLayout>>>,
 }
 
-/// ADR-0068 step 8: measurements with the owner's models (read only): load,
-/// memory, frame times in each sub-mode with and without clips, and memory
-/// over repeated removes and adds.
-struct Measure {
-    paths: Vec<PathBuf>,
-    stage: usize,
-    started: Instant,
-    phase_started: Instant,
-    last_frame: Option<(u64, Instant)>,
-    durations: Vec<f32>,
-    round: u32,
-    removed: Vec<PathBuf>,
-    /// Milliseconds spent per tick on the Compare poses and per redraw (UI,
-    /// recording, submit and present).
-    pose_ms: Vec<f32>,
-    redraw_ms: Vec<f32>,
-}
-impl Measure {
-    fn new(paths: Vec<PathBuf>) -> Self {
-        Self {
-            paths,
-            stage: 0,
-            started: Instant::now(),
-            phase_started: Instant::now(),
-            last_frame: None,
-            durations: Vec::new(),
-            round: 0,
-            removed: Vec::new(),
-            pose_ms: Vec::new(),
-            redraw_ms: Vec::new(),
-        }
-    }
-}
-/// Frame phases: name, sub-mode, clips playing.
-const MEASURE_PHASES: [(&str, compare::SubMode, bool); 4] = [
-    ("lineup", compare::SubMode::Lineup, false),
-    ("lineup_clips", compare::SubMode::Lineup, true),
-    ("viewports_clips", compare::SubMode::Viewports, true),
-    ("free_clips", compare::SubMode::Free, true),
-];
-const MEASURE_WARMUP: usize = 30;
-const MEASURE_FRAMES: usize = 180;
-const MEASURE_ROUNDS: u32 = 3;
+/// Owner 2026-12-01: two clicks on the same Compare model within this time
+/// open it in Basic (the usual Windows double-click time).
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// ADR-0068: the Basic state put aside while Compare is open. The Basic
 /// model, its history and unsaved edits are not changed; Compare may show
@@ -453,7 +430,8 @@ impl App {
             if self.smoke.is_some()
                 && self.error.is_none()
                 && self.smoke_import
-                && (self.current.is_none()
+                && ((self.current.is_none() && self.smoke_clear != Some(3))
+                    || self.smoke_clear.is_some_and(|s| s < 3)
                     || !self.failed_replacement_preserved
                     || (self.smoke_gpu_fault.is_some() && !self.gpu_fault_preserved)
                     || (self.smoke_edit && !self.edit_smoke_done)
@@ -467,6 +445,9 @@ impl App {
                     || (emission_required && emission_frames < 15))
             {
                 self.error = Some("Import/rejected-replacement smoke did not complete".into());
+            }
+            if self.smoke_morph && self.error.is_none() && self.morph_smoke != Some(2) {
+                self.error = Some("Morph slider smoke did not complete".into());
             }
             if self.smoke.is_some() && self.error.is_none() {
                 if !self.saw_resize
@@ -826,8 +807,9 @@ impl App {
         let mut view = self.compare.view();
         // ADR-0068 step 7: the table only when its curtain is open.
         if self.ui.curtain_open() {
+            let mut cache = self.stats_cache.borrow_mut();
             view.stats = (0..compare::SLOTS)
-                .filter_map(|slot| self.slot_asset(slot).map(|a| compare::stats(slot, a)))
+                .filter_map(|slot| self.slot_asset(slot).map(|a| cache.get(slot, a)))
                 .collect();
         }
         for (slot, entry) in view.slots.iter_mut().enumerate() {
@@ -966,25 +948,41 @@ impl App {
             return false;
         };
         let done = self.measure_step(&mut m);
+        if done {
+            self.measure_status = Some(m.status);
+        }
         self.measure = Some(m);
         done
     }
     fn measure_memory(&self, label: &str) {
-        let (ws, private) = native::process_memory().unwrap_or((0, 0));
+        let process = native::process_memory();
+        let (device, host) = Renderer::buffer_memory_bytes();
         eprintln!(
-            "measure_memory at={label} working_set_mb={} private_mb={} compare_cpu_mb={} compare_gpu_mb={} gpu_geometry_mb={} models={}",
-            ws >> 20,
-            private >> 20,
+            "measure_memory at={label} working_set_mb={} private_mb={} compare_cpu_mb={} compare_gpu_mb={} gpu_geometry_mb={} buffers_device_mb={} buffers_host_mb={} models={}",
+            measure::megabytes(process.map(|(ws, _)| ws)),
+            measure::megabytes(process.map(|(_, private)| private)),
             self.compare.total_bytes() >> 20,
             self.compare.total_gpu_bytes() >> 20,
-            self.renderer
-                .as_ref()
-                .map_or(0, Renderer::extra_geometry_bytes)
-                >> 20,
+            measure::megabytes(
+                self.renderer
+                    .as_ref()
+                    .map(|r| r.extra_geometry_bytes() as u64)
+            ),
+            device >> 20,
+            host >> 20,
             self.compare.count()
         );
     }
-    fn measure_step(&mut self, m: &mut Measure) -> bool {
+    /// R3: the files of the models Compare holds now.
+    fn compare_paths(&self) -> Vec<PathBuf> {
+        self.compare
+            .slots
+            .iter()
+            .flatten()
+            .filter_map(|e| e.path.clone())
+            .collect()
+    }
+    fn measure_step(&mut self, m: &mut measure::Measure) -> bool {
         let frames = self.renderer.as_ref().map_or(0, |r| r.frames);
         // Time between frames shown (vsync caps it at the refresh rate).
         let now = Instant::now();
@@ -997,11 +995,19 @@ impl App {
         if m.last_frame.is_none_or(|(last, _)| frames > last) {
             m.last_frame = Some((frames, now));
         }
-        if m.started.elapsed().as_secs() > 900 {
-            eprintln!("measure_timeout stage={}", m.stage);
+        if m.has_failed() {
+            m.finish(false);
             return true;
         }
-        let phases = MEASURE_PHASES.len();
+        if m.started.elapsed().as_secs() > measure::TIMEOUT_SECONDS {
+            m.incomplete(
+                &format!("stage{}", m.stage),
+                format!("timeout after {} s", measure::TIMEOUT_SECONDS),
+            );
+            m.finish(false);
+            return true;
+        }
+        let phases = measure::PHASES.len();
         match m.stage {
             0 => {
                 self.measure_memory("start");
@@ -1016,6 +1022,15 @@ impl App {
                     self.compare.count(),
                     m.phase_started.elapsed().as_secs_f32()
                 );
+                let wanted = m.paths.clone();
+                m.check_models("load", &wanted, &self.compare_paths());
+                let started = Instant::now();
+                for slot in 0..compare::SLOTS {
+                    if let Some(asset) = self.slot_asset(slot) {
+                        std::hint::black_box(compare::stats(slot, asset));
+                    }
+                }
+                let uncached = started.elapsed().as_secs_f32() * 1000.;
                 for slot in 0..compare::SLOTS {
                     if let Some(asset) = self.slot_asset(slot) {
                         let s = compare::stats(slot, asset);
@@ -1033,22 +1048,44 @@ impl App {
                         );
                     }
                 }
+                // R5: what the curtain table cost each frame before the
+                // cache (all statistics) and costs with it (a filled cache).
+                {
+                    let mut cache = self.stats_cache.borrow_mut();
+                    for slot in 0..compare::SLOTS {
+                        if let Some(asset) = self.slot_asset(slot) {
+                            cache.get(slot, asset);
+                        }
+                    }
+                    let started = Instant::now();
+                    for slot in 0..compare::SLOTS {
+                        if let Some(asset) = self.slot_asset(slot) {
+                            cache.get(slot, asset);
+                        }
+                    }
+                    eprintln!(
+                        "measure_stats uncached_ms={uncached:.3} cached_ms={:.3}",
+                        started.elapsed().as_secs_f32() * 1000.
+                    );
+                }
                 self.measure_memory("loaded");
                 m.stage = 2;
             }
             // Each phase: set it up, warm up, then time the frames.
             stage @ 2.. if stage < 2 + phases * 2 => {
-                let (name, submode, clips) = MEASURE_PHASES[(stage - 2) / 2];
+                let (name, submode, clips, curtain) = measure::PHASES[(stage - 2) / 2];
                 if (stage - 2) % 2 == 0 {
                     self.compare_submode = Some(submode);
                     self.compare_play_all = Some(clips);
+                    self.ui.set_curtain(if curtain { 600. } else { 0. });
                     self.compare_fit = true;
                     m.durations.clear();
                     m.pose_ms.clear();
                     m.redraw_ms.clear();
+                    m.view_ms.clear();
                     m.stage += 1;
-                } else if m.durations.len() >= MEASURE_WARMUP + MEASURE_FRAMES {
-                    let mut times: Vec<f32> = m.durations[MEASURE_WARMUP..].to_vec();
+                } else if m.durations.len() >= measure::WARMUP + measure::FRAMES {
+                    let mut times: Vec<f32> = m.durations[measure::WARMUP..].to_vec();
                     let average = times.iter().sum::<f32>() / times.len() as f32;
                     times.sort_by(f32::total_cmp);
                     let p95 = times[times.len() * 95 / 100];
@@ -1065,9 +1102,10 @@ impl App {
                         .filter(|c| c.controls.playing && matches!(c.layout, Some(None)))
                         .count();
                     eprintln!(
-                        "measure_cost phase={name} pose_ms={:.2} redraw_ms={:.2} ticks={} redraws={} cpu_poses={cpu_poses}",
+                        "measure_cost phase={name} pose_ms={:.2} redraw_ms={:.2} view_ms={:.3} ticks={} redraws={} cpu_poses={cpu_poses} curtain={curtain}",
                         mean(&m.pose_ms),
                         mean(&m.redraw_ms),
+                        mean(&m.view_ms),
                         m.pose_ms.len(),
                         m.redraw_ms.len()
                     );
@@ -1080,22 +1118,22 @@ impl App {
                 }
             }
             // Remove five models and add them again, three times: memory
-            // must come back, not grow.
+            // must come back, not grow, and every model must come back.
             stage if stage == 2 + phases * 2 => {
                 self.compare_play_all = Some(false);
                 self.compare_submode = Some(compare::SubMode::Lineup);
+                self.ui.set_curtain(0.);
                 self.measure_memory("after_frames");
                 m.stage += 1;
             }
             stage if stage == 3 + phases * 2 => {
-                if m.round >= MEASURE_ROUNDS {
+                if m.round >= measure::ROUNDS {
                     self.measure_memory("end");
-                    eprintln!(
-                        "measure_done seconds={:.1}",
-                        m.started.elapsed().as_secs_f32()
-                    );
+                    m.finish(true);
                     return true;
                 }
+                let phase = format!("round{}", m.round + 1);
+                m.before = self.compare_paths();
                 let slots: Vec<usize> = (0..compare::SLOTS)
                     .filter(|&s| self.compare.slots[s].is_some())
                     .take(5)
@@ -1104,12 +1142,14 @@ impl App {
                     .iter()
                     .filter_map(|&s| self.compare.slots[s].as_ref().and_then(|e| e.path.clone()))
                     .collect();
-                for slot in slots {
+                for &slot in &slots {
                     if let Err(error) = self.remove_slot(slot) {
-                        eprintln!("measure_remove_failed {error}");
+                        m.fail(&phase, format!("slot {slot} not removed: {error}"));
+                    } else if self.compare.slots[slot].is_some() {
+                        m.fail(&phase, format!("slot {slot} still taken after remove"));
                     }
                 }
-                self.measure_memory(&format!("round{}_removed", m.round + 1));
+                self.measure_memory(&format!("{phase}_removed"));
                 self.pending_drops = std::mem::take(&mut m.removed);
                 m.stage += 1;
             }
@@ -1119,7 +1159,10 @@ impl App {
                     && self.pending_drops.is_empty() =>
             {
                 m.round += 1;
-                self.measure_memory(&format!("round{}_added", m.round));
+                let phase = format!("round{}", m.round);
+                let before = std::mem::take(&mut m.before);
+                m.check_models(&phase, &before, &self.compare_paths());
+                self.measure_memory(&format!("{phase}_added"));
                 m.stage -= 1;
             }
             _ => {}
@@ -1134,6 +1177,18 @@ impl App {
         } else {
             self.compare_pick(x, y)
         };
+        // Owner 2026-12-01: a double click on a model opens it in Basic.
+        let now = Instant::now();
+        let double = slot.is_some()
+            && self
+                .compare_last_click
+                .is_some_and(|(last, at)| Some(last) == slot && now - at <= DOUBLE_CLICK);
+        self.compare_last_click = if double { None } else { slot.map(|s| (s, now)) };
+        if double && let Some(slot) = slot {
+            eprintln!("compare_double_click slot={slot}");
+            self.compare_open_basic = Some(slot);
+            return;
+        }
         if let Some(slot) = slot {
             eprintln!("compare_click slot={slot}");
             self.free_preview = None;
@@ -1388,24 +1443,26 @@ impl App {
         let primary = layout.iter().find(|m| m.4).map(|m| m.3);
         let extras: Vec<_> = layout.iter().filter(|m| !m.4).map(|m| (m.1, m.3)).collect();
         // ADR-0068 step 6: the floor under each model in its slot colour.
-        let glows: Vec<ad_render_vulkan::grid::FloorGlow> = if self.compare.highlight {
-            layout
-                .iter()
-                .map(|(slot, document, b, _, _)| {
-                    let [r, g, bl] = compare::SLOT_COLORS[*slot % compare::SLOTS];
-                    let footprint = (b.max[0] - b.min[0]).max(b.max[2] - b.min[2]);
-                    ad_render_vulkan::grid::FloorGlow {
-                        document: *document,
-                        center: [(b.min[0] + b.max[0]) / 2., (b.min[2] + b.max[2]) / 2.],
-                        floor_y: b.min[1],
-                        radius: (footprint * 0.75).max(1e-3),
-                        color: [r, g, bl].map(|c| f32::from(c) / 255.),
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        // Owner 2026-12-01: ` switches the highlight; holding Ctrl shows it.
+        let glows: Vec<ad_render_vulkan::grid::FloorGlow> =
+            if self.compare.highlight || self.modifiers.control_key() {
+                layout
+                    .iter()
+                    .map(|(slot, document, b, _, _)| {
+                        let [r, g, bl] = compare::SLOT_COLORS[*slot % compare::SLOTS];
+                        let footprint = (b.max[0] - b.min[0]).max(b.max[2] - b.min[2]);
+                        ad_render_vulkan::grid::FloorGlow {
+                            document: *document,
+                            center: [(b.min[0] + b.max[0]) / 2., (b.min[2] + b.max[2]) / 2.],
+                            floor_y: b.min[1],
+                            radius: (footprint * 0.75).max(1e-3),
+                            color: [r, g, bl].map(|c| f32::from(c) / 255.),
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_floor_glows(glows);
             renderer.set_scene_places(primary, &extras);
@@ -1481,13 +1538,30 @@ impl App {
             clip.anchor = None;
         }
         let parked = self.parked.take().expect("Compare is open");
+        // ADR-0071 (R10): the Basic file state comes back whole before any
+        // GPU step can fail — model, save receipt, working path, tree,
+        // camera, clip. A GPU error then leaves a consistent Basic: the
+        // unsaved edits, their Undo, «Сохранить копию» and the next unsaved
+        // question still work.
         self.current = parked.current;
+        self.confirmed = parked.confirmed;
+        self.working_path = parked.working_path;
+        self.overwrite_confirmed = parked.overwrite_confirmed;
+        self.ui.tree = parked.tree;
+        self.camera = parked.camera;
+        self.camera.reach_bounds(None);
+        self.compare_picks.clear();
+        self.playback.reset();
+        if parked.playback.clip.is_some() {
+            self.playback.apply(parked.playback);
+        }
+        self.ui.playback = self.playback.controls;
+        self.pick_cache = None;
+        self.overrides_key = None;
         let renderer = self.renderer.as_mut().ok_or("No renderer for Basic")?;
         renderer.set_scene_places(Some(Default::default()), &[]);
         renderer.set_floor_glows(Vec::new());
         renderer.clear_extra_scenes()?;
-        self.compare_picks.clear();
-        self.camera.reach_bounds(None);
         match self.current.as_ref() {
             Some(asset) => {
                 let tag = (asset.document().id(), asset.document().revision());
@@ -1500,18 +1574,6 @@ impl App {
             }
             None => renderer.clear_scene()?,
         }
-        self.confirmed = parked.confirmed;
-        self.working_path = parked.working_path;
-        self.overwrite_confirmed = parked.overwrite_confirmed;
-        self.ui.tree = parked.tree;
-        self.camera = parked.camera;
-        self.playback.reset();
-        if parked.playback.clip.is_some() {
-            self.playback.apply(parked.playback);
-        }
-        self.ui.playback = self.playback.controls;
-        self.pick_cache = None;
-        self.overrides_key = None;
         eprintln!(
             "compare_left basic_document={:?} revision={:?}",
             self.current.as_ref().map(|a| a.document().id().0),
@@ -1637,6 +1699,9 @@ impl App {
             }
             Some(compare::Polled::Refused(reason)) => {
                 eprintln!("compare_import_refused");
+                if let Some(m) = self.measure.as_mut() {
+                    m.refusals.push(reason.clone());
+                }
                 self.ui.set_status(reason, true);
             }
             None => {}
@@ -1776,6 +1841,14 @@ impl App {
                     );
                     if picked != Some(slot) || self.compare.shown != Some(slot) {
                         return Err("Compare smoke: a click did not choose the model".into());
+                    }
+                    // Owner 2026-12-01: a second click on the same model
+                    // opens it in Basic (taken back here; step 32 does it).
+                    self.compare_click(x, y);
+                    let opened = self.compare_open_basic.take();
+                    eprintln!("compare_smoke double_click slot={slot} opened={opened:?}");
+                    if opened != Some(slot) {
+                        return Err("Compare smoke: a double click did not open the model".into());
                     }
                 }
                 self.compare_submode = Some(compare::SubMode::Lineup);
@@ -2221,9 +2294,16 @@ impl App {
         if self.importing || self.editing || self.saving || self.parked.is_some() {
             return false;
         }
+        // ADR-0070 §3a: on a model with a skin, clips or morph targets only
+        // the triangle repairs (G001, G002) edit geometry.
+        // Undo / Redo: the document checks each history entry itself.
+        let allowed = matches!(kind, EditKind::Undo | EditKind::Redo)
+            || kind
+                .repair()
+                .is_some_and(|(_, repair)| repair.allowed_on(asset.document()));
         if matches!(kind, EditKind::Animation(..)) {
             self.playback.pause_for_edit();
-        } else if let Err(error) = asset.document().require_editable() {
+        } else if !allowed && let Err(error) = asset.document().require_editable() {
             self.ui.set_status(error.to_string(), false);
             return false;
         }
@@ -3293,7 +3373,68 @@ impl App {
                         .set_status(format!("Модель не открыта в Basic: {error}"), true);
                 }
             }
+            AfterSave::Clear => {
+                if let Err(error) = self.clear_scene() {
+                    self.ui
+                        .set_status(format!("Сцена не очищена: {error}"), true);
+                }
+            }
         }
+    }
+    /// ADR-0071 (R12): one busy rule for the «Очистить сцену» buttons and for
+    /// the moment «Очистить» is pressed — a load (Basic or the Compare
+    /// queue), an edit, a save or a running repair queue.
+    fn clear_blocked(&self) -> bool {
+        self.importing
+            || self.compare.is_loading()
+            || self.editing
+            || self.saving
+            || self.queue.as_ref().is_some_and(queue::Queue::running)
+    }
+    /// Owner 2026-12-01: «Очистить сцену» — Compare has been left and the
+    /// unsaved guard has run. Every Compare model and the Basic model leave;
+    /// the viewer is empty and ready for new models. Files are not touched.
+    fn clear_scene(&mut self) -> GpuResult<()> {
+        let models = self.compare.count() + usize::from(self.current.is_some());
+        // ADR-0071 (R10): the GPU first. If it fails, nothing on the CPU has
+        // changed and «Сцена не очищена» is true; the models and the Basic
+        // file state stay.
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_extra_scenes()?;
+            renderer.clear_scene()?;
+        }
+        self.compare.clear();
+        self.compare_clips = (0..compare::SLOTS)
+            .map(|_| CompareClip::default())
+            .collect();
+        self.compare_shown_pose = vec![None; compare::SLOTS];
+        self.compare_picks.clear();
+        self.compare_last_click = None;
+        *self.stats_cache.borrow_mut() = Default::default();
+        self.imports.cancel();
+        self.importing = false;
+        self.pending_preview = None;
+        self.playback.reset();
+        self.ui.playback = self.playback.controls;
+        self.reset_gizmo_state();
+        self.fit_worker.cancel();
+        self.ui.fit = joint_fit::FitState::default();
+        self.ui.root_path.motion = None;
+        self.current = None;
+        self.confirmed = None;
+        self.working_path = None;
+        self.pending_path = None;
+        self.overwrite_confirmed = None;
+        self.ui.tree = ui_model::SceneTree::default();
+        self.pick_cache = None;
+        self.overrides_key = None;
+        eprintln!("scene_cleared models={models}");
+        self.ui.set_status(
+            format!("Сцена очищена: убрано моделей {models}; перетащите новые"),
+            false,
+        );
+        self.title();
+        Ok(())
     }
     /// ADR-0068 step 6: a Compare model becomes the Basic model (Compare
     /// has been left and the unsaved guard has run). The previous Basic
@@ -3570,6 +3711,12 @@ impl App {
             }
             A::Help => self.ui.help(),
             A::Cancel => {
+                // ADR-0071 (R12): Esc in «Очистить сцену?» closes only the
+                // question — the window mode, loads, edits and saves stay.
+                if self.ui.confirm_clear {
+                    self.ui.confirm_clear = false;
+                    return;
+                }
                 if self.object_drag.as_ref().is_some_and(|d| d.grab) {
                     self.object_drag = None;
                     self.ui.set_status("Захват отменён", false);
@@ -4440,6 +4587,160 @@ impl App {
             self.ui.bindings.describe(input::Action::ToggleWireframe)
         );
     }
+    /// ADR-0071 (R10) smoke: a GPU failure while leaving Compare must give
+    /// back the whole Basic file state (receipt, working path, unsaved
+    /// status); a GPU failure while clearing must change nothing on the CPU.
+    fn clear_fault_smoke(&mut self) -> GpuResult<()> {
+        let parked = self
+            .parked
+            .as_ref()
+            .ok_or("Clear fault smoke: Compare closed")?;
+        let file = (parked.confirmed.is_some(), parked.working_path.clone());
+        let (dirty, basic, models) = (
+            self.is_dirty(),
+            self.basic_asset().is_some(),
+            self.compare.count(),
+        );
+        let renderer = self.renderer.as_mut().ok_or("No renderer")?;
+        renderer.inject_scene_fault(Some(SceneFault::Wait));
+        let failed = self.leave_compare().is_err();
+        let ok = failed
+            && self.parked.is_none()
+            && self.current.is_some() == basic
+            && (self.confirmed.is_some(), self.working_path.clone()) == file
+            && self.is_dirty() == dirty;
+        eprintln!("clear_fault_smoke leave failed={failed} ok={ok} dirty={dirty}");
+        if !ok {
+            return Err("Clear fault smoke: leaving Compare lost the Basic file state".into());
+        }
+        let renderer = self.renderer.as_mut().ok_or("No renderer")?;
+        renderer.inject_scene_fault(Some(SceneFault::Wait));
+        let failed = self.clear_scene().is_err();
+        let ok = failed
+            && self.compare.count() == models
+            && self.current.is_some() == basic
+            && (self.confirmed.is_some(), self.working_path.clone()) == file;
+        eprintln!("clear_fault_smoke clear failed={failed} ok={ok}");
+        if !ok {
+            return Err("Clear fault smoke: a failed clear changed the CPU state".into());
+        }
+        Ok(())
+    }
+    /// Owner 2026-12-01 smoke: after the Compare smoke, open Compare again
+    /// and clear the scene as the dialog does; nothing may stay on the GPU.
+    fn advance_clear_smoke(&mut self) -> GpuResult<()> {
+        match self.smoke_clear {
+            Some(0) if self.compare_smoke == Some(9) && !self.importing => {
+                self.compare_toggle = true;
+                self.smoke_clear = Some(1);
+            }
+            Some(1) if self.parked.is_some() && !self.compare.is_loading() => {
+                // ADR-0071 (R10): the fault needs a Compare scene on the GPU
+                // (only the Basic model is left here): drop one model in.
+                if self.smoke_clear_fault
+                    && self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|r| r.extra_scenes() == 0)
+                {
+                    if self.pending_drops.is_empty()
+                        && let Some(path) = self.smoke_compare.first()
+                    {
+                        self.pending_drops.push(path.clone());
+                    }
+                    return Ok(());
+                }
+                eprintln!(
+                    "clear_smoke before models={} basic={}",
+                    self.compare.count(),
+                    self.basic_asset().is_some()
+                );
+                // ADR-0071 (R12): Esc in the open question closes only it.
+                let mode = self.ui.window_mode;
+                self.ui.confirm_clear = true;
+                self.ui.window_mode = viewer_ui::WindowMode::Fullscreen;
+                self.run_command(input::Action::Cancel);
+                let esc = !self.ui.confirm_clear
+                    && self.ui.window_mode == viewer_ui::WindowMode::Fullscreen
+                    && self.parked.is_some();
+                self.ui.window_mode = mode;
+                eprintln!("clear_smoke esc ok={esc}");
+                if !esc {
+                    return Err("Clear smoke: Esc in the question did more than close it".into());
+                }
+                if self.smoke_clear_fault {
+                    self.clear_fault_smoke()?;
+                }
+                // What «Очистить» in the dialog sends.
+                self.pending_guard = Some(AfterSave::Clear);
+                self.smoke_clear = Some(2);
+            }
+            Some(2) if self.pending_guard.is_none() => {
+                let extras = self.renderer.as_ref().map_or(0, Renderer::extra_scenes);
+                let scene = self.renderer.as_ref().and_then(Renderer::scene_tag);
+                let ok = self.current.is_none()
+                    && self.parked.is_none()
+                    && self.compare.count() == 0
+                    && extras == 0
+                    && scene.is_none()
+                    && !self.is_dirty();
+                eprintln!(
+                    "clear_smoke ok={ok} models={} extra_scenes={extras} scene={scene:?}",
+                    self.compare.count()
+                );
+                if !ok {
+                    return Err("Clear smoke: a model stayed in the scene".into());
+                }
+                self.smoke_clear = Some(3);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    /// ADR-0070 smoke: with the clip playing, a slider at weight 1 lifts
+    /// the fixture's third vertex to 2 over the clip's weight; released, the
+    /// clip's pose comes back.
+    fn advance_morph_smoke(&mut self) -> GpuResult<()> {
+        if !self.smoke_morph
+            || self.parked.is_some()
+            || self.morph_smoke == Some(2)
+            || self.renderer.as_ref().is_none_or(|r| r.mesh_frames < 10)
+        {
+            return Ok(());
+        }
+        let Some(asset) = self.current.as_ref() else {
+            return Ok(());
+        };
+        if asset.document().morphs().is_none() || !self.playback.controls.playing {
+            return Ok(());
+        }
+        let lifted = asset.snapshot().positions.get(2).map(|p| p[1]);
+        match self.morph_smoke {
+            None => {
+                let mut preview = ad_document::MorphPreview::default();
+                preview.set(0, 0, Some(1.));
+                self.playback.set_morph(Some(preview));
+                self.morph_smoke = Some(0);
+            }
+            Some(0) if self.playback.morph_shown() => {
+                if lifted != Some(2.) {
+                    return Err(format!("Morph slider: vertex at {lifted:?}, expected 2").into());
+                }
+                eprintln!("morph_preview_smoke lifted=2 ok=true");
+                self.playback.set_morph(None);
+                self.morph_smoke = Some(1);
+            }
+            Some(1) if self.playback.morph_shown() => {
+                eprintln!(
+                    "morph_preview_smoke released lifted={:.3} ok=true",
+                    lifted.unwrap_or(f32::NAN)
+                );
+                self.morph_smoke = Some(2);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     /// ADR-0066 smoke: the opened model autoplays a clip that the GPU can
     /// skin (no morph targets), and its first GPU frame is not checked yet.
     fn gpu_skin_expected(&self) -> bool {
@@ -4622,6 +4923,11 @@ impl App {
         }
         self.refresh_edit_ui();
         self.ui.playback = self.playback.controls;
+        self.ui.morph_preview = self.playback.morph().cloned();
+        self.ui.can_clear = (self.current.is_some()
+            || self.parked.as_ref().is_some_and(|p| p.current.is_some())
+            || self.compare.count() > 0)
+            && !self.clear_blocked();
         if self.current.is_some()
             && let Some(view) = self.initial_view.take()
         {
@@ -4748,7 +5054,11 @@ impl App {
                 guides: Some(std::sync::Arc::new(guides)),
             })
         });
+        let started = Instant::now();
         self.ui.compare = self.parked.is_some().then(|| self.compare_view());
+        if let Some(m) = self.measure.as_mut() {
+            m.view_ms.push(started.elapsed().as_secs_f32() * 1000.);
+        }
         let (mut frame, mut actions) =
             self.ui
                 .frame(&window, self.current.as_ref(), self.importing);
@@ -5010,6 +5320,24 @@ impl App {
         if let Some(preview) = actions.animation_preview {
             self.playback.preview_live(preview);
         }
+        // ADR-0070: the morph sliders (preview, never saved).
+        if actions.morph_reset {
+            self.playback.set_morph(None);
+            eprintln!("morph_preview reset");
+        } else if let Some((primitive, target, weight)) = actions.morph_weight {
+            let mut preview = self
+                .playback
+                .morph()
+                .map(|p| (**p).clone())
+                .unwrap_or_default();
+            if preview.set(primitive, target, weight) {
+                eprintln!(
+                    "morph_preview primitive={primitive} target={target} weight={weight:?} moved={}",
+                    preview.len()
+                );
+                self.playback.set_morph(Some(preview));
+            }
+        }
         if let Some(clip_edit) = actions.clip_edit.take() {
             let controls = self.playback.controls;
             self.request_edit_with_clip(
@@ -5090,6 +5418,18 @@ impl App {
         // Open native dialogs only after the acquired image has been submitted.
         if actions.open {
             self.open_requested();
+        }
+        // Owner 2026-12-01: «Очистить сцену» (confirmed in its dialog); the
+        // unsaved guard runs first for the Basic model.
+        if actions.clear_scene {
+            if self.clear_blocked() {
+                self.ui.set_status(
+                    "Очистка сцены: дождитесь окончания загрузки, правки или сохранения",
+                    true,
+                );
+            } else {
+                self.pending_guard = Some(AfterSave::Clear);
+            }
         }
         // ADR-0068 mode switch, slot clicks and the slot menu.
         if actions.compare_toggle
@@ -5365,6 +5705,8 @@ impl App {
         }
         self.advance_compare_smoke()?;
         self.advance_edit_smoke()?;
+        self.advance_morph_smoke()?;
+        self.advance_clear_smoke()?;
         if self.smoke_queue
             && self.queue.is_none()
             && self.failed_replacement_preserved
@@ -5432,7 +5774,8 @@ impl App {
             }
         }
         if self.smoke_import
-            && (self.current.is_none()
+            && ((self.current.is_none() && self.smoke_clear != Some(3))
+                || self.smoke_clear.is_some_and(|s| s < 3)
                 || self.importing
                 || !self.failed_replacement_preserved
                 || (self.smoke_gpu_fault.is_some() && !self.gpu_fault_preserved)
@@ -5454,7 +5797,8 @@ impl App {
             if self.started.elapsed() > self.smoke_budget {
                 return Err(format!("Native smoke timed out at {stage:?}").into());
             }
-            let frames = if self.smoke_import {
+            // After «Очистить сцену» no mesh is drawn: count every frame.
+            let frames = if self.smoke_import && self.smoke_clear.is_none() {
                 renderer.mesh_frames
             } else {
                 renderer.frames
@@ -5547,7 +5891,15 @@ impl ApplicationHandler for App {
                 Ok(())
             }
             WindowEvent::ModifiersChanged(modifiers) => {
+                let ctrl = self.modifiers.control_key();
                 self.modifiers = modifiers.state();
+                // Owner 2026-12-01: the Compare highlight follows Ctrl.
+                if self.parked.is_some() && ctrl != self.modifiers.control_key() {
+                    eprintln!("compare_highlight_held {}", self.modifiers.control_key());
+                    if let Some(window) = self.window.as_ref() {
+                        window.request_redraw();
+                    }
+                }
                 Ok(())
             }
             WindowEvent::KeyboardInput { event, .. }
@@ -5923,6 +6275,9 @@ fn run() -> GpuResult<()> {
     let mut smoke_bad = None;
     let mut smoke_gpu_fault = None;
     let mut smoke_edit = false;
+    let mut smoke_morph = false;
+    let mut smoke_clear = false;
+    let mut smoke_clear_fault = false;
     let mut smoke_save = None;
     let mut smoke_guard = 0u8;
     let mut smoke_overwrite = false;
@@ -6037,6 +6392,9 @@ fn run() -> GpuResult<()> {
                 ))
             }
             "--smoke-edit" => smoke_edit = true,
+            "--smoke-morph" => smoke_morph = true,
+            "--smoke-clear" => smoke_clear = true,
+            "--smoke-clear-fault" => smoke_clear_fault = true,
             "--smoke-place" => {
                 smoke_edit = true;
                 smoke_place = true;
@@ -6372,7 +6730,14 @@ fn run() -> GpuResult<()> {
         compare_shown_pose: vec![None; compare::SLOTS],
         smoke_compare,
         compare_smoke: None,
-        measure: (!measure_paths.is_empty()).then(|| Measure::new(measure_paths)),
+        smoke_morph,
+        morph_smoke: None,
+        smoke_clear: smoke_clear.then_some(0),
+        smoke_clear_fault,
+        measure: (!measure_paths.is_empty()).then(|| measure::Measure::new(measure_paths)),
+        measure_status: None,
+        stats_cache: Default::default(),
+        compare_last_click: None,
         failed_replacement_preserved: false,
         smoke_gpu_fault,
         smoke_good,
@@ -6440,13 +6805,24 @@ fn run() -> GpuResult<()> {
     if let Some(error) = app.error {
         return Err(error.into());
     }
+    // R3: automation reads a measurement that did not pass as a failure.
+    if let Some(status) = app.measure_status
+        && status != measure::Status::Passed
+    {
+        return Err(format!("Compare measurement result: {status:?}").into());
+    }
     Ok(())
 }
 
 fn main() {
     if let Err(error) = run() {
         eprintln!("Asset Doctor startup/runtime error: {error}");
-        if !std::env::args().any(|arg| matches!(arg.as_str(), "--smoke" | "--smoke-import")) {
+        if !std::env::args().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--smoke" | "--smoke-import" | "--measure-compare-add"
+            )
+        }) {
             native::show_error(&error.to_string());
         }
         std::process::exit(1);

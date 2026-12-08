@@ -5,7 +5,7 @@
 Native Windows application for diagnosing, repairing and preparing 3D assets,
 written from scratch in Rust with a Vulkan renderer. Engineering prototype.
 
-Current build: **AD RT-PT v2.16.1**. Versions are MAJOR.MINOR.PATCH by
+Current build: **AD RT-PT v2.17.0**. Versions are MAJOR.MINOR.PATCH by
 significance: major reworks, notable features or large sets of fixes, and
 hotfixes.
 
@@ -85,8 +85,16 @@ hotfixes.
     Basic, hide / show it, «solo», show all, remove. A double click on a
     slot opens that model alone in Basic (after the usual question about
     unsaved edits of the previous Basic model).
-  - **Ctrl+`** (the «ё» key) or «Подсветка»: the floor under each model
-    glows in its slot colour.
+  - Each slot has a square at its left end (open the model in Basic) and a
+    cross at its right end (remove it from the comparison); a double click
+    on a model in the scene opens it in Basic too.
+  - **`** (the «ё» / «~» key) or «Подсветка» switches the floor highlight
+    on and off — the floor under each model glows in its slot colour;
+    holding **Ctrl** shows it while the key is held.
+  - «Очистить сцену…» (top bar, next to «Открыть…», and «Настройки»):
+    after a confirmation every model leaves the scene — the Basic model and
+    all compared ones — and the viewer is empty for new models. Files on
+    disk are not touched; unsaved Basic edits are asked about first.
   - The ruler icon at the right edge of the viewport opens a black curtain
     (drag it up to 3/4 of the window): a table comparing the models (file
     size, vertices, triangles, draw calls, primitives, nodes, materials,

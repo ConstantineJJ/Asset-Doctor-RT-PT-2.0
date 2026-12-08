@@ -20,15 +20,80 @@ pub(crate) fn memory_type(gpu: &Gpu, bits: u32, flags: vk::MemoryPropertyFlags) 
         .ok_or_else(|| "No compatible GPU memory type".into())
 }
 
-/// The first buffer logs which memory buffers get (smoke evidence).
-static BUFFER_MEMORY_LOGGED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// R1 (review of v2.16.1): the memory types a buffer may take, best first:
+/// host-visible coherent types that are also device-local, then the other
+/// host-visible coherent ones. Each allowed type appears once.
+pub(crate) fn buffer_memory_candidates(types: &[vk::MemoryPropertyFlags], bits: u32) -> Vec<u32> {
+    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let (fast, slow): (Vec<u32>, Vec<u32>) = (0..types.len().min(32) as u32)
+        .filter(|&i| bits & (1 << i) != 0 && types[i as usize].contains(host))
+        .partition(|&i| types[i as usize].contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+    fast.into_iter().chain(slow).collect()
+}
+
+/// Whether a failed allocation may still succeed with another memory type
+/// (out of memory); any other Vulkan error stops the upload.
+fn recoverable(error: vk::Result) -> bool {
+    matches!(
+        error,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+    )
+}
+
+/// Tries each candidate type once, in order: the first allocation that
+/// succeeds wins (with its type and the number of types tried); out of
+/// memory moves on to the next type, any other error is returned at once.
+pub(crate) fn allocate_first<T>(
+    candidates: &[u32],
+    mut allocate: impl FnMut(u32) -> Result<T, vk::Result>,
+) -> GpuResult<(T, u32, usize)> {
+    let mut last = None;
+    for (tried, &index) in candidates.iter().enumerate() {
+        match allocate(index) {
+            Ok(value) => return Ok((value, index, tried + 1)),
+            Err(error) if recoverable(error) => last = Some(error),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(match last {
+        None => "No compatible GPU memory type".into(),
+        Some(error) => format!(
+            "GPU buffer memory: all {} compatible types failed ({error})",
+            candidates.len()
+        )
+        .into(),
+    })
+}
+
+/// Buffer bytes held now in device-local and in system memory (measurement).
+static BUFFER_BYTES_DEVICE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUFFER_BYTES_HOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The memory type the last buffer took: a change is logged (smoke evidence).
+static BUFFER_LAST_TYPE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Buffer bytes held now: (device-local, system memory).
+pub fn buffer_memory_bytes() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        BUFFER_BYTES_DEVICE.load(Relaxed),
+        BUFFER_BYTES_HOST.load(Relaxed),
+    )
+}
+fn counter(device_local: bool) -> &'static std::sync::atomic::AtomicU64 {
+    if device_local {
+        &BUFFER_BYTES_DEVICE
+    } else {
+        &BUFFER_BYTES_HOST
+    }
+}
 
 pub(crate) struct Buffer {
     pub handle: vk::Buffer,
     memory: vk::DeviceMemory,
     gpu: Arc<Gpu>,
     size: usize,
+    /// Bytes allocated and whether in device-local memory (counters).
+    allocated: Option<(u64, bool)>,
 }
 fn validate_write(size: usize, length: usize) -> GpuResult<()> {
     if length == 0 || size != length {
@@ -49,6 +114,7 @@ impl Buffer {
             memory: vk::DeviceMemory::null(),
             gpu,
             size: bytes.len(),
+            allocated: None,
         };
         // SAFETY: Self owns each allocation before the next fallible operation.
         // Mapped coherent memory has at least bytes.len initialized input bytes.
@@ -69,29 +135,38 @@ impl Buffer {
             // small BAR window); only when there is none, or it is full,
             // in system memory that the GPU reads over the bus (the old
             // behaviour, measured 3x slower with ten Compare models).
-            let host =
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let allocate = |index: u32| {
+            // R1: every compatible type is tried once, best first.
+            let memory = buffer
+                .gpu
+                .surface
+                .context
+                .instance
+                .get_physical_device_memory_properties(buffer.gpu.physical);
+            let types: Vec<vk::MemoryPropertyFlags> = memory.memory_types
+                [..memory.memory_type_count as usize]
+                .iter()
+                .map(|t| t.property_flags)
+                .collect();
+            let candidates = buffer_memory_candidates(&types, req.memory_type_bits);
+            let (allocation, index, tried) = allocate_first(&candidates, |index| {
                 buffer.gpu.device.allocate_memory(
                     &vk::MemoryAllocateInfo::default()
                         .allocation_size(req.size)
                         .memory_type_index(index),
                     None,
                 )
-            };
-            let fast = memory_type(
-                &buffer.gpu,
-                req.memory_type_bits,
-                host | vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
-            .ok()
-            .and_then(|index| allocate(index).ok());
-            buffer.memory = match fast {
-                Some(memory) => memory,
-                None => allocate(memory_type(&buffer.gpu, req.memory_type_bits, host)?)?,
-            };
-            if !BUFFER_MEMORY_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!("gpu_buffer_memory device_local={}", fast.is_some());
+            })?;
+            buffer.memory = allocation;
+            let device_local =
+                types[index as usize].contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+            counter(device_local).fetch_add(req.size, std::sync::atomic::Ordering::Relaxed);
+            buffer.allocated = Some((req.size, device_local));
+            if BUFFER_LAST_TYPE.swap(index, std::sync::atomic::Ordering::Relaxed) != index {
+                eprintln!(
+                    "gpu_buffer_memory device_local={device_local} type={index} heap={} tried={tried} candidates={}",
+                    memory.memory_types[index as usize].heap_index,
+                    candidates.len()
+                );
             }
             buffer
                 .gpu
@@ -152,6 +227,9 @@ impl Drop for Buffer {
         unsafe {
             self.gpu.device.destroy_buffer(self.handle, None);
             self.gpu.device.free_memory(self.memory, None);
+        }
+        if let Some((bytes, device_local)) = self.allocated {
+            counter(device_local).fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -258,5 +336,68 @@ mod buffer_tests {
         for size in [0, 95, 97] {
             assert!(validate_write(96, size).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::MemoryPropertyFlags as F;
+
+    const HOST: F = F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw());
+    const FAST: F = F::from_raw(HOST.as_raw() | F::DEVICE_LOCAL.as_raw());
+
+    #[test]
+    fn candidates_put_device_local_first_and_list_each_type_once() {
+        assert_eq!(buffer_memory_candidates(&[FAST, HOST], 0b11), [0, 1]);
+        assert_eq!(buffer_memory_candidates(&[HOST, FAST], 0b11), [1, 0]);
+        // Not allowed by the buffer, or not host-visible coherent: skipped.
+        assert_eq!(
+            buffer_memory_candidates(&[FAST, F::DEVICE_LOCAL, HOST], 0b110),
+            [2]
+        );
+        assert!(buffer_memory_candidates(&[F::DEVICE_LOCAL], 0b1).is_empty());
+    }
+
+    #[test]
+    fn a_failed_type_is_not_tried_again() {
+        let mut calls = Vec::new();
+        let result = allocate_first(&[0, 1], |i| {
+            calls.push(i);
+            if i == 0 {
+                Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            } else {
+                Ok("memory")
+            }
+        });
+        assert_eq!(result.unwrap(), ("memory", 1, 2));
+        assert_eq!(calls, [0, 1]);
+    }
+
+    #[test]
+    fn every_type_failing_or_none_is_an_error() {
+        let mut calls = Vec::new();
+        let result: GpuResult<((), u32, usize)> = allocate_first(&[0, 1], |i| {
+            calls.push(i);
+            Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, [0, 1]);
+        assert!(allocate_first(&[], |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn a_terminal_error_stops_at_once() {
+        let mut calls = Vec::new();
+        let result: GpuResult<((), u32, usize)> = allocate_first(&[0, 1], |i| {
+            calls.push(i);
+            Err(vk::Result::ERROR_DEVICE_LOST)
+        });
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<vk::Result>(),
+            Some(&vk::Result::ERROR_DEVICE_LOST)
+        );
+        assert_eq!(calls, [0]);
     }
 }

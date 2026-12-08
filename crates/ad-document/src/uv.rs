@@ -5,7 +5,7 @@ pub struct UvChannel {
     pub set: u32,
     pub values: Vec<[f32; 2]>,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct UvBindings {
     pub color: Option<u32>,
     pub metallic_roughness: Option<u32>,

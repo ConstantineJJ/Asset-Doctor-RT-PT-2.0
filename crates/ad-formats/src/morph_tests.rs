@@ -197,3 +197,35 @@ fn retimed_and_duplicated_clips_keep_their_weights_after_saving() {
             .is_err()
     );
 }
+
+/// ADR-0070: the sliders' weights show over the file's and the clip's, and
+/// are never saved.
+#[test]
+fn slider_weights_preview_the_target_and_are_not_saved() {
+    let cancel = Cancellation::default();
+    let source = glb();
+    let doc = open(source.clone());
+    let mut preview = ad_document::MorphPreview::default();
+    let y = |clip: Option<f32>, preview: &ad_document::MorphPreview| {
+        doc.view()
+            .preview_snapshot(
+                clip.map(|t| (0, t, None)),
+                Some(preview),
+                ImportLimits::default(),
+                &cancel,
+            )
+            .unwrap()
+            .positions[2][1]
+    };
+    // Nothing moved: the same as the file's pose and the clip's.
+    assert_eq!(y(None, &preview), lifted(&doc, None));
+    assert_eq!(y(Some(0.5), &preview), lifted(&doc, Some(0.5)));
+    preview.set(0, 0, Some(0.25));
+    assert!((y(None, &preview) - 1.25).abs() < 1e-6);
+    // Over the clip's weight too.
+    assert!((y(Some(1.), &preview) - 1.25).abs() < 1e-6);
+    // Released: the clip's weight again.
+    preview.set(0, 0, None);
+    assert!((y(Some(1.), &preview) - 2.).abs() < 1e-6);
+    assert_eq!(&*save(&doc), &*source, "the document is unchanged");
+}

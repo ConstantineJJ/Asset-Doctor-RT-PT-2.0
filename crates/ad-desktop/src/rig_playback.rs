@@ -1,5 +1,7 @@
 use ad_commands::Session;
-use ad_document::{AssetResult, ChannelValue, GeometrySnapshot, ImportLimits, SkinLayout};
+use ad_document::{
+    AssetResult, ChannelValue, GeometrySnapshot, ImportLimits, MorphPreview, SkinLayout,
+};
 use ad_render_vulkan::{context::GpuResult, renderer::Renderer};
 use std::{
     sync::Arc,
@@ -102,16 +104,21 @@ mod tests {
     }
 }
 
+/// A pose: a clip's time (None: the authored pose), a previewed key, and
+/// which morph-slider weights (ADR-0070; 0: none moved).
 #[derive(Clone, Copy, PartialEq)]
 struct Sample {
-    clip: usize,
+    clip: Option<usize>,
     time: f32,
     preview: Option<ChannelValue>,
+    morph: u64,
 }
 
 struct PoseRequest {
     session: Arc<Session>,
     sample: Sample,
+    /// ADR-0070: the morph sliders' weights.
+    morph: Option<Arc<MorphPreview>>,
     /// ADR-0066: ask for matrices (GPU skinning) instead of a snapshot; the
     /// layout when one is already on the GPU.
     gpu: bool,
@@ -145,6 +152,10 @@ pub(crate) struct Playback {
     rest: Option<Arc<GeometrySnapshot>>,
     anchor: Option<(Instant, f32)>,
     next_frame: Instant,
+    /// ADR-0070: weights set with the morph sliders (preview, not saved)
+    /// and a number that changes with each change.
+    morph: Option<Arc<MorphPreview>>,
+    morph_generation: u64,
 }
 
 impl Playback {
@@ -162,6 +173,8 @@ impl Playback {
             rest: None,
             anchor: None,
             next_frame: Instant::now(),
+            morph: None,
+            morph_generation: 0,
         }
     }
 
@@ -176,6 +189,34 @@ impl Playback {
         self.rest = None;
         self.anchor = None;
         self.next_frame = Instant::now();
+        self.morph = None;
+    }
+
+    /// ADR-0070: the morph sliders' weights (None or empty: none moved).
+    pub fn set_morph(&mut self, preview: Option<MorphPreview>) {
+        self.morph = preview.filter(|p| !p.is_empty()).map(Arc::new);
+        self.morph_generation += 1;
+        self.next_frame = Instant::now();
+    }
+    pub fn morph(&self) -> Option<&Arc<MorphPreview>> {
+        self.morph.as_ref()
+    }
+    /// The pose on screen shows the current slider weights (or none, when
+    /// none are moved) and nothing is being computed.
+    pub fn morph_shown(&self) -> bool {
+        self.pending.is_none()
+            && match self.shown {
+                Some(s) => s.morph == self.morph_key(),
+                None => self.morph.is_none(),
+            }
+    }
+    /// Which slider weights a pose shows: 0 when none are moved.
+    fn morph_key(&self) -> u64 {
+        if self.morph.is_some() {
+            self.morph_generation
+        } else {
+            0
+        }
     }
 
     pub fn apply(&mut self, controls: Controls) {
@@ -217,7 +258,8 @@ impl Playback {
     /// The pose on screen: (clip, time, previewed key) or None for the
     /// authored pose.
     pub fn shown_pose(&self) -> Option<(usize, f32, Option<ChannelValue>)> {
-        self.shown.map(|s| (s.clip, s.time, s.preview))
+        self.shown
+            .and_then(|s| s.clip.map(|clip| (clip, s.time, s.preview)))
     }
 
     pub fn is_idle(&self) -> bool {
@@ -228,12 +270,15 @@ impl Playback {
         // A new scene revision: its GPU layout is built again on demand.
         self.shown_gpu = false;
         self.layout = None;
+        // The published frame has no slider weights: with some moved, the
+        // next tick poses it again.
         self.shown = frame.as_ref().map(|frame| Sample {
-            clip: frame.clip,
+            clip: Some(frame.clip),
             time: frame.time,
             preview: None,
+            morph: 0,
         });
-        self.controls.clip = self.shown.map(|sample| sample.clip);
+        self.controls.clip = self.shown.and_then(|sample| sample.clip);
         self.controls.time = self.shown.map_or(0., |sample| sample.time);
         self.rest = frame.map(|frame| frame.rest);
     }
@@ -244,9 +289,10 @@ impl Playback {
 
     pub fn stop_after_error(&mut self) {
         self.preview(None);
-        self.controls.clip = self.shown.map(|sample| sample.clip);
+        self.controls.clip = self.shown.and_then(|sample| sample.clip);
         self.controls.time = self.shown.map_or(0., |sample| sample.time);
         self.controls.playing = false;
+        self.morph = None;
         self.anchor = None;
     }
 
@@ -254,7 +300,7 @@ impl Playback {
     pub fn shown_on_gpu(&self) -> Option<(usize, f32)> {
         self.shown
             .filter(|_| self.shown_gpu)
-            .map(|s| (s.clip, s.time))
+            .and_then(|s| s.clip.map(|clip| (clip, s.time)))
     }
 
     pub fn tick(&mut self, asset: &mut PreparedAsset, renderer: &mut Renderer) -> GpuResult<bool> {
@@ -269,7 +315,8 @@ impl Playback {
         {
             self.layout = None;
         }
-        let Some(clip) = self.controls.clip else {
+        let clip = self.controls.clip;
+        if clip.is_none() && self.morph.is_none() {
             if self.shown.is_some()
                 && let Some(rest) = &self.rest
             {
@@ -281,10 +328,12 @@ impl Playback {
                 return Ok(true);
             }
             return Ok(false);
-        };
+        }
         let now = Instant::now();
-        let duration = asset.document().animation_clips()[clip].duration;
-        if let Some((start, offset)) = self.anchor {
+        if let Some(clip) = clip
+            && let Some((start, offset)) = self.anchor
+        {
+            let duration = asset.document().animation_clips()[clip].duration;
             let time = f64::from(offset)
                 + now.duration_since(start).as_secs_f64() * f64::from(self.controls.speed);
             if self.controls.looping && duration > 0. {
@@ -334,12 +383,19 @@ impl Playback {
         }
         let sample = Sample {
             clip,
-            time: self.controls.time,
-            preview: self.preview,
+            time: if clip.is_some() {
+                self.controls.time
+            } else {
+                0.
+            },
+            preview: self.preview.filter(|_| clip.is_some()),
+            morph: self.morph_key(),
         };
         // ADR-0066: while playing, the GPU skins; paused, scrubbing and key
         // previews keep the exact CPU pose (picking uses it too).
         let gpu = self.controls.playing
+            && clip.is_some()
+            && self.morph.is_none()
             && self.preview.is_none()
             && renderer.gpu_skinning()
             && self.gpu_off != Some(tag);
@@ -351,6 +407,7 @@ impl Playback {
             self.worker.request(PoseRequest {
                 session: asset.session.clone(),
                 sample,
+                morph: self.morph.clone(),
                 gpu,
                 layout: self.layout.clone(),
             });
@@ -366,7 +423,9 @@ fn prepare(request: &Request<PoseRequest>) -> AssetResult<Pose> {
     let input = &request.input;
     let view = input.session.document().view();
     let sample = input.sample;
-    if input.gpu {
+    if input.gpu
+        && let Some(clip) = sample.clip
+    {
         let (layout, fresh) = match &input.layout {
             Some(layout) => (Some(layout.clone()), false),
             None => (
@@ -378,7 +437,7 @@ fn prepare(request: &Request<PoseRequest>) -> AssetResult<Pose> {
         if let Some(layout) = layout {
             let matrices = view.pose_matrices(
                 &layout,
-                Some((sample.clip, sample.time, sample.preview)),
+                Some((clip, sample.time, sample.preview)),
                 &request.cancel,
             )?;
             return Ok(Pose::Matrices {
@@ -387,10 +446,9 @@ fn prepare(request: &Request<PoseRequest>) -> AssetResult<Pose> {
             });
         }
     }
-    view.animated_snapshot(
-        sample.clip,
-        sample.time,
-        sample.preview,
+    view.preview_snapshot(
+        sample.clip.map(|clip| (clip, sample.time, sample.preview)),
+        input.morph.as_deref(),
         ImportLimits::default(),
         &request.cancel,
     )

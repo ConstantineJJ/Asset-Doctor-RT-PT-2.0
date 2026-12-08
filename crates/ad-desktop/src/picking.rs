@@ -546,6 +546,7 @@ mod tests {
             emissive_texture: None,
             alpha_cutoff: cutoff,
             blend: false,
+            uv_bindings: Default::default(),
         }
     }
     fn snapshot(

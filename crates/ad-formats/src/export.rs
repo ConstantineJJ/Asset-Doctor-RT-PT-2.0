@@ -427,6 +427,16 @@ fn changed_admission(
     Ok((meta, bin_len, max))
 }
 
+/// Length of the BIN chunk of a GLB whose chunks were already checked (0 when
+/// it has none).
+fn glb_bin_len(glb: &[u8]) -> usize {
+    let word = |at: usize| {
+        glb.get(at..at + 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    word(20usize.saturating_add(word(12)))
+}
+
 /// G002-06 / ADR-0031: before a user Apply, check that saving the candidate
 /// view would stay inside the accepted static export subset (ADR-0028):
 /// stable source bindings, order-preserving removal only, strict chunks,
@@ -442,6 +452,14 @@ pub fn preflight_changed_export(
 ) -> AssetResult<usize> {
     cancel.check()?;
     let document = view.document();
+    // ADR-0070 §3a: a model with a skin, clips or morph targets is saved by
+    // the rig export (removed triangles included), verified by reading the
+    // copy back; the result is the BIN growth of that copy (ADR-0071: the
+    // BIN chunk, not the whole file, as the contract says).
+    if document.is_read_only() {
+        let bytes = rig_export::verify(view, limits, import, cancel)?;
+        return Ok(glb_bin_len(&bytes).saturating_sub(glb_bin_len(document.source())));
+    }
     document.require_editable()?;
     let parsed = source::parse_for_export(document.source(), import, cancel)?;
     if parsed.glb.json.len() > limits.json_bytes {
