@@ -522,6 +522,8 @@ pub struct ViewerUi {
     /// the «Очистить сцену?» dialog is open.
     pub can_clear: bool,
     pub confirm_clear: bool,
+    /// Owner 2026-12-08: the curtain's sizes at rest or in the shown pose.
+    pub compare_size_mode: crate::compare::SizeMode,
     #[cfg(test)]
     clear_rect: egui::Rect,
     #[cfg(test)]
@@ -795,6 +797,7 @@ impl Default for ViewerUi {
             morph_preview: None,
             can_clear: false,
             confirm_clear: false,
+            compare_size_mode: Default::default(),
             #[cfg(test)]
             clear_rect: egui::Rect::NOTHING,
             #[cfg(test)]

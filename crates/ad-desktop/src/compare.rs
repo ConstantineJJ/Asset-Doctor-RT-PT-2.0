@@ -669,6 +669,27 @@ pub struct StatsCache {
     entries: Vec<Option<(StatsKey, ModelStats)>>,
     /// Statistics computed (not taken from the cache), for tests and logs.
     pub computed: usize,
+    /// Owner 2026-12-08: per slot, the size of the pose shown last time.
+    poses: Vec<Option<PoseSize>>,
+    /// Posed sizes computed (a CPU pose each), for tests and logs.
+    pub posed_computed: usize,
+}
+/// Owner 2026-12-08: the curtain's «Высота» and «Ш × Г» — the model at rest
+/// (as imported) or in the pose it shows now (a clip playing or paused in
+/// Compare; a model with no shown pose stays at rest).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SizeMode {
+    #[default]
+    Rest,
+    Pose,
+}
+/// A playing clip's size is measured at most this often (a CPU pose).
+const POSE_SIZE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+type PoseKey = (ad_document::DocumentId, u64, usize, u32);
+struct PoseSize {
+    key: PoseKey,
+    size: [f32; 3],
+    at: std::time::Instant,
 }
 type StatsKey = (ad_document::DocumentId, u64, Option<usize>, bool);
 
@@ -701,6 +722,57 @@ impl StatsCache {
         stats.slot = slot;
         stats.size = size(&asset.snapshot().bounds);
         stats
+    }
+    /// The statistics with the size of `pose` (clip, time) when given —
+    /// the pose the model shows — else at rest.
+    pub fn get_posed(
+        &mut self,
+        slot: usize,
+        asset: &PreparedAsset,
+        pose: Option<(usize, f32)>,
+    ) -> ModelStats {
+        let mut stats = self.get(slot, asset);
+        if let Some((clip, time)) = pose {
+            stats.size = self.pose_size(slot, asset, clip, time);
+        }
+        stats
+    }
+    fn pose_size(
+        &mut self,
+        slot: usize,
+        asset: &PreparedAsset,
+        clip: usize,
+        time: f32,
+    ) -> [f32; 3] {
+        if self.poses.len() <= slot {
+            self.poses.resize_with(slot + 1, || None);
+        }
+        let document = asset.document();
+        let key = (document.id(), document.revision(), clip, time.to_bits());
+        if let Some(last) = &self.poses[slot] {
+            let same_clip = (last.key.0, last.key.1, last.key.2) == (key.0, key.1, key.2);
+            if last.key == key || (same_clip && last.at.elapsed() < POSE_SIZE_EVERY) {
+                return last.size;
+            }
+        }
+        self.posed_computed += 1;
+        let measured = document
+            .view()
+            .animated_snapshot(
+                clip,
+                time,
+                None,
+                ad_document::ImportLimits::default(),
+                &ad_document::Cancellation::default(),
+            )
+            .map(|posed| size(&posed.bounds))
+            .unwrap_or_else(|_| size(&asset.snapshot().bounds));
+        self.poses[slot] = Some(PoseSize {
+            key,
+            size: measured,
+            at: std::time::Instant::now(),
+        });
+        measured
     }
 }
 
@@ -1044,6 +1116,28 @@ mod tests {
         );
         // The same model asked for another slot keeps that slot's number.
         assert_eq!(cache.get(3, &cubes).slot, 3);
+    }
+
+    #[test]
+    fn the_posed_size_follows_the_shown_pose_and_rest_stays_authored() {
+        // Owner 2026-12-08: «В покое» / «В позе». Deforming_Heal is flat at
+        // rest (depth 0); at the end of «Bend» the target lifts a vertex.
+        let mut compare = Compare::new();
+        compare.enqueue(vec![fixture("Deforming_Heal.glb")]);
+        assert!(matches!(wait(&mut compare), Polled::Added(0)));
+        let model = compare.take(0).unwrap();
+        let mut cache = StatsCache::default();
+        let rest = cache.get_posed(0, &model, None);
+        assert_eq!(rest.size[2], 0.);
+        let posed = cache.get_posed(0, &model, Some((0, 1.)));
+        assert!(posed.size[2] > 0.5, "posed depth {}", posed.size[2]);
+        assert_eq!(cache.posed_computed, 1);
+        // The same pose again (a paused clip): no new CPU pose.
+        assert_eq!(cache.get_posed(0, &model, Some((0, 1.))), posed);
+        assert_eq!(cache.posed_computed, 1);
+        // Rest is still the authored size; the other statistics are shared.
+        assert_eq!(cache.get_posed(0, &model, None), rest);
+        assert_eq!(cache.computed, 1);
     }
 
     #[test]

@@ -720,12 +720,22 @@ impl ViewerUi {
     /// The table (a row per parameter, a column per model in its slot
     /// colour, the largest value marked) and the charts.
     fn comparison_table(&mut self, ui: &mut egui::Ui, view: &View) {
-        use crate::compare::ModelStats;
+        use crate::compare::{ModelStats, SizeMode};
         ui.heading("Сравнение моделей");
         if view.stats.is_empty() {
             ui.label("Нет моделей.");
             return;
         }
+        // Owner 2026-12-08: height and width × depth at rest or in the pose
+        // each model shows now.
+        ui.horizontal(|ui| {
+            ui.label("Габарит:");
+            let mode = &mut self.compare_size_mode;
+            ui.selectable_value(mode, SizeMode::Rest, "В покое")
+                .on_hover_text("Размеры модели как в файле, без анимации");
+            ui.selectable_value(mode, SizeMode::Pose, "В текущей позе")
+                .on_hover_text("Размеры в позе, которую модель показывает сейчас (клип играет или на паузе); модель без показанной позы — в покое. Во время проигрывания пересчитывается до четырёх раз в секунду");
+        });
         let mb = |b: u64| format!("{:.1} МБ", b as f64 / 1048576.);
         let count = |n: usize| {
             if n == 0 {
