@@ -2937,7 +2937,16 @@ impl App {
                     placed.max[a] = placed.max[a].max(p[a]);
                 }
             }
-            let grounded = model_gizmo::on_floor(model_gizmo::centred(placement, placed), placed);
+            // ADR-0074: a keyed placement moves the roots and their keys and
+            // leaves the placement as it was — the next request starts there.
+            let keyed = asset.document().keyed_placement();
+            eprintln!("place_keyed={keyed}");
+            let current = if keyed {
+                asset.document().placement()
+            } else {
+                placement
+            };
+            let grounded = model_gizmo::on_floor(model_gizmo::centred(current, placed), placed);
             self.edit_queue = VecDeque::from([
                 EditKind::Place(placement),
                 EditKind::Undo,
@@ -3077,15 +3086,10 @@ impl App {
             Err(error) => view.error = Some(error),
         }
     }
-    /// HEAL-02: starts a queue on the current model (ADR-0038).
+    /// HEAL-02: starts a queue on the current model (ADR-0038). ADR-0070 §9:
+    /// deforming models too; each step asks its repair's own rule.
     fn start_queue(&mut self) {
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|asset| asset.document().is_read_only())
-            || self.importing
-            || self.saving
-        {
+        if self.current.is_none() || self.importing || self.saving {
             return;
         }
         if self.queue.as_ref().is_some_and(queue::Queue::running) {
@@ -3148,6 +3152,19 @@ impl App {
                     edits::repair_label(kind),
                     mesh.0
                 );
+                // ADR-0070 §9: a repair this model does not allow is skipped
+                // with its reason; the next frame picks the next step.
+                if let Some(asset) = self.current.as_ref()
+                    && !kind.allowed_on(asset.document())
+                {
+                    let reason = asset
+                        .document()
+                        .require_editable()
+                        .err()
+                        .map_or_else(|| "ремонт недоступен".to_owned(), |e| e.to_string());
+                    self.queue_skip(&reason);
+                    return;
+                }
                 if !self.request_edit(EditKind::from_repair(mesh, kind)) {
                     self.stop_queue("шаг не запущен");
                 }
@@ -4254,29 +4271,21 @@ impl App {
             let picked = self.pick_at(x, y);
             self.ui.tree.select_only(picked);
         }
-        let nodes = self.top_level(self.ui.tree.all_selected());
+        let selected = self.ui.tree.all_selected();
+        // ADR-0074: a skinned mesh moves through its skeleton root; a joint
+        // inside a skeleton moves in the Rig mode.
+        let nodes = match self.movable(selected) {
+            Ok(nodes) => nodes,
+            Err(reason) => {
+                self.ui.set_status(format!("Захват: {reason}"), true);
+                return;
+            }
+        };
         let Some(&node) = nodes.first() else {
             self.ui
                 .set_status("Захват: наведите на объект или выделите объекты", true);
             return;
         };
-        // ADR-0070 3d: objects in the influence graph of a deforming model
-        // stay where they are.
-        if let Some(asset) = self.current.as_ref()
-            && asset.document().is_read_only()
-        {
-            let protected = asset.document().protected_nodes();
-            if nodes
-                .iter()
-                .any(|n| protected.get(n.0).copied().unwrap_or(false))
-            {
-                self.ui.set_status(
-                    "Захват: объект связан со скином, суставом или анимацией — его нельзя двигать",
-                    true,
-                );
-                return;
-            }
-        }
         // The objects' centre sticks to the pointer.
         self.ensure_pick_cache();
         let Some(cache) = self.pick_cache.as_ref() else {
@@ -4333,11 +4342,46 @@ impl App {
         if self.ui.object_gizmo.is_none() {
             return Vec::new();
         }
-        let all = self.ui.tree.all_selected();
+        let mut all = self.ui.tree.all_selected();
         if all.is_empty() {
-            return self.ui.object_gizmo.into_iter().collect();
+            all = self.ui.object_gizmo.into_iter().collect();
         }
-        self.top_level(all)
+        // ADR-0074: joints (Rig mode) get no object gizmo; a skinned mesh
+        // is moved through its skeleton root.
+        self.movable(all).unwrap_or_default()
+    }
+    /// ADR-0074: the nodes a move of `nodes` really moves — a skinned-mesh
+    /// node becomes its skeleton root — top-level only; a joint inside a
+    /// skeleton gives the reason it does not move here.
+    fn movable(
+        &mut self,
+        nodes: Vec<ad_document::NodeId>,
+    ) -> Result<Vec<ad_document::NodeId>, String> {
+        let Some(asset) = self.current.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let document = asset.document();
+        let motion = document.motions();
+        let mut moved = Vec::new();
+        for node in nodes {
+            match motion.get(node.0).copied() {
+                Some(ad_document::Motion::Joint) => {
+                    return Err(
+                        "отдельный сустав двигается в режиме Rig; здесь скелет двигается за его корень".into(),
+                    );
+                }
+                Some(ad_document::Motion::Skinned) => match document.skeleton_root(node) {
+                    Some(root) => moved.push(root),
+                    None => {
+                        return Err("у этого скин-меша нет общего корня скелета".into());
+                    }
+                },
+                _ => moved.push(node),
+            }
+        }
+        moved.sort_by_key(|n| n.0);
+        moved.dedup();
+        Ok(self.top_level(moved))
     }
     /// Shift + click adds the object under the pointer, Ctrl + click removes
     /// it; a click on empty space with a modifier changes nothing.

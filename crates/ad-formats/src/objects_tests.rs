@@ -1,4 +1,4 @@
-//! ADR-0070 3d: placement and object edits on deforming models.
+//! ADR-0070 3d / ADR-0074: placement and object edits on deforming models.
 //! - Deforming_Objects: the influence-graph traps (see the generator);
 //! - Deforming_Normals: a skinned, morphing model whose roots are not
 //!   animated in TRS (placement allowed).
@@ -107,43 +107,163 @@ fn moved(doc: &AssetDocument, node: usize, by: [f32; 3]) -> NodeOp {
 }
 
 #[test]
-fn the_influence_graph_is_protected_and_refusals_change_nothing() {
+fn motions_follow_the_rig_and_refusals_change_nothing() {
+    use ad_document::Motion::{Free, Joint, Keyed, Skinned};
     let cancel = Cancellation::default();
     let doc = open(OBJECTS);
     assert!(doc.is_read_only());
-    // Rig (ancestor), Hip, Tip (joints), Skinned (skinned mesh), Spinner
-    // (translation channel), Blink (weights channel); Twin, Holder, Prop free.
+    // ADR-0074: Rig (ancestor) free; Hip, the skeleton's one top joint,
+    // moves with its keys; Tip is a joint inside the skeleton; Skinned holds
+    // the skinned mesh; Spinner has a translation channel; Blink only morph
+    // weights (its transform is free); Twin, Holder, Prop free.
     assert_eq!(
-        doc.protected_nodes(),
-        [true, true, true, true, true, true, false, false, false]
+        doc.motions(),
+        [Free, Keyed, Joint, Skinned, Keyed, Free, Free, Free, Free]
     );
-    // Spinner is a root a clip moves: the placement would be overwritten.
-    assert!(!doc.can_place());
+    assert_eq!(doc.skeleton_root(NodeId(3)), Some(NodeId(1)));
+    assert_eq!(doc.skeleton_root(NodeId(6)), None);
     let tag = doc.tag();
-    let placed = Placement::IDENTITY.then([0.; 3], 2., [1., 0., 0.]);
-    let refused = doc.prepare_placement(tag, placed, &cancel).err().unwrap();
-    assert!(refused.to_string().contains("анимирован"), "{refused}");
-    // The same placement is a no-op, not a refusal.
-    assert!(doc.prepare_placement(tag, doc.placement(), &cancel).is_ok());
-    for node in 0..6 {
-        for op in [
-            moved(&doc, node, [0., 1., 0.]),
-            NodeOp::Detach(NodeId(node)),
-        ] {
+    let refusals = [
+        (moved(&doc, 2, [0., 1., 0.]), "Rig"),
+        (NodeOp::Detach(NodeId(2)), "Rig"),
+        (moved(&doc, 3, [0., 1., 0.]), "корень"),
+        (NodeOp::Detach(NodeId(1)), "Корень скелета"),
+        (
+            NodeOp::Many(Arc::from([
+                moved(&doc, 4, [1., 0., 0.]),
+                NodeOp::Detach(NodeId(6)),
+            ])),
+            "по очереди",
+        ),
+    ];
+    for (op, reason) in refusals {
+        let error = doc.prepare_node_op(tag, op.clone(), &cancel).err();
+        assert!(
+            error.as_ref().is_some_and(|e| e.message.contains(reason)),
+            "{op:?}: {error:?}"
+        );
+    }
+    // A move that stretches one axis cannot be put into the keys exactly.
+    let local = Mat4::from_cols_array_2d(&doc.node_edits().local(&doc, NodeId(4)));
+    let stretch = NodeOp::Local(
+        NodeId(4),
+        (local * Mat4::from_scale(glam::Vec3::new(1., 2., 1.))).to_cols_array_2d(),
+    );
+    let error = doc.prepare_node_op(tag, stretch, &cancel).err().unwrap();
+    assert!(error.message.contains("равномерно"), "{error}");
+    assert_eq!(doc.tag(), tag);
+    assert!(doc.node_edits().is_empty());
+}
+
+/// ADR-0074: Spinner (translation channel) moved and turned — every key
+/// moves with it: its world at every pose is the move times the old one;
+/// the file gets the moved rest pose and keys; Undo gives the source back.
+#[test]
+fn a_clip_driven_object_moves_with_its_keys() {
+    let cancel = Cancellation::default();
+    let mut doc = open(OBJECTS);
+    let source = doc.source().clone();
+    let before = poses(&doc);
+    let by = Mat4::from_rotation_translation(
+        glam::Quat::from_rotation_y(0.5),
+        glam::Vec3::new(0., 1., 0.5),
+    ) * Mat4::from_scale(glam::Vec3::splat(1.5));
+    let local = Mat4::from_cols_array_2d(&doc.node_edits().local(&doc, NodeId(4)));
+    let op = NodeOp::Local(NodeId(4), (by * local).to_cols_array_2d());
+    let plan = doc.prepare_node_op(doc.tag(), op, &cancel).unwrap();
+    let change = apply(&mut doc, plan);
+    let after = poses(&doc);
+    for (a, b) in before.iter().zip(&after) {
+        for node in [0, 1, 2, 3, 5, 6, 7, 8] {
+            assert_eq!(a[node], b[node], "node {node}");
+        }
+        let expected = by * Mat4::from_cols_array_2d(&a[4].unwrap());
+        assert!(
+            expected.abs_diff_eq(Mat4::from_cols_array_2d(&b[4].unwrap()), 1e-4),
+            "{expected} vs {:?}",
+            b[4]
+        );
+    }
+    assert!(
+        doc.node_edits().is_empty(),
+        "a keyed move is not an object edit"
+    );
+    let back = save(&doc);
+    same_worlds(&after, &poses(&back), Mat4::IDENTITY);
+    undo(&mut doc, change);
+    same_worlds(&before, &poses(&doc), Mat4::IDENTITY);
+    let saved = prepare_glb(
+        &doc,
+        doc.tag(),
+        ExportLimits::default(),
+        ImportLimits::default(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(saved.bytes()[..], source[..]);
+}
+
+/// ADR-0074: the skeleton's root joint moved — the skin follows rigidly
+/// (inverse binds stay), at rest and in the clip.
+#[test]
+fn moving_the_skeleton_root_carries_the_skin() {
+    let cancel = Cancellation::default();
+    let mut doc = open(OBJECTS);
+    let skinned = |doc: &AssetDocument, time: Option<f32>| {
+        let snapshot = match time {
+            Some(t) => doc.animated_snapshot(0, t, ImportLimits::default(), &cancel),
+            None => doc.snapshot(ImportLimits::default(), &cancel),
+        }
+        .unwrap();
+        snapshot.positions[..4].to_vec()
+    };
+    let before: Vec<_> = [None, Some(0.4), Some(1.)]
+        .into_iter()
+        .map(|t| skinned(&doc, t))
+        .collect();
+    let plan = doc
+        .prepare_node_op(doc.tag(), moved(&doc, 1, [0., 2., 0.]), &cancel)
+        .unwrap();
+    apply(&mut doc, plan);
+    for (t, old) in [None, Some(0.4), Some(1.)].into_iter().zip(&before) {
+        for (a, b) in old.iter().zip(skinned(&doc, t)) {
+            let want = [a[0], a[1] + 2., a[2]];
             assert!(
-                doc.prepare_node_op(tag, op.clone(), &cancel).is_err(),
-                "{op:?}"
+                want.iter().zip(b).all(|(w, g)| (w - g).abs() < 1e-4),
+                "{t:?}: {want:?} vs {b:?}"
             );
         }
     }
-    // One protected node spoils a group.
-    let group = NodeOp::Many(Arc::from([
-        moved(&doc, 6, [1., 0., 0.]),
-        moved(&doc, 0, [1., 0., 0.]),
-    ]));
-    assert!(doc.prepare_node_op(tag, group, &cancel).is_err());
-    assert_eq!(doc.tag(), tag);
-    assert!(doc.node_edits().is_empty());
+    let back = save(&doc);
+    assert_eq!(
+        back.rig().unwrap().skins[0].inverse_bind,
+        doc.rig().unwrap().skins[0].inverse_bind
+    );
+}
+
+/// ADR-0074: a model whose root a clip moves is placed through the keys of
+/// all its roots; the placement itself stays.
+#[test]
+fn an_animated_root_takes_the_placement_into_its_keys() {
+    let cancel = Cancellation::default();
+    let mut doc = open(OBJECTS);
+    let before = poses(&doc);
+    let placement = Placement::IDENTITY.transformed(
+        [0.5, 0., 0.],
+        1.5,
+        glam::Quat::from_rotation_y(0.6).to_array(),
+        [2., 1., -3.],
+    );
+    let plan = doc
+        .prepare_placement(doc.tag(), placement, &cancel)
+        .unwrap();
+    let change = apply(&mut doc, plan);
+    assert!(doc.placement().is_identity());
+    let after = poses(&doc);
+    same_worlds(&before, &after, placement.matrix());
+    same_worlds(&after, &poses(&save(&doc)), Mat4::IDENTITY);
+    undo(&mut doc, change);
+    same_worlds(&before, &poses(&doc), Mat4::IDENTITY);
 }
 
 #[test]
@@ -233,7 +353,7 @@ fn a_free_root_leaves_the_scene_but_a_link_of_another_scene_stays() {
 fn placement_moves_every_pose_by_the_same_matrix_and_reads_back() {
     let cancel = Cancellation::default();
     let mut doc = open(NORMALS);
-    assert!(doc.is_read_only() && doc.can_place());
+    assert!(doc.is_read_only());
     let before = poses(&doc);
     let placement = Placement::IDENTITY.transformed(
         [0.5, 0., 0.],

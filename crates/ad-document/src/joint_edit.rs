@@ -82,6 +82,9 @@ pub(crate) struct Skeleton {
     pub restructured: bool,
     /// Nodes with a new rest transform.
     pub rested: BTreeSet<usize>,
+    /// ADR-0074: object edits; a keyed move takes the moved nodes' own
+    /// object edits into their rest transforms.
+    pub edits: crate::NodeEdits,
 }
 
 impl Skeleton {
@@ -92,7 +95,7 @@ impl Skeleton {
             self.rig.as_ref(),
             self.bases.len(),
             self.renamed.len(),
-        )
+        ) + self.edits.bytes()
     }
 }
 
@@ -263,6 +266,7 @@ impl AssetDocument {
                         clips,
                         restructured: false,
                         rested: BTreeSet::new(),
+                        edits: self.node_edits.clone(),
                     }),
                 );
             }
@@ -322,6 +326,97 @@ impl AssetDocument {
                 clips,
                 restructured,
                 rested,
+                edits: self.node_edits.clone(),
+            }),
+        )
+    }
+
+    /// ADR-0074: move nodes whose transform a clip drives (or a skeleton's
+    /// root joint) to new rest locals; every key of their translation,
+    /// rotation and scale channels takes the same parent-space move, so the
+    /// clips play at the new place. Inverse binds stay: a moved root joint
+    /// carries its skin with it. One Undo step (the skeleton alternate).
+    pub(crate) fn prepare_keyed_move(
+        &self,
+        expected: DocumentTag,
+        moves: &[(NodeId, glam::Mat4)],
+        cancel: &Cancellation,
+    ) -> AssetResult<PreparedRemoval> {
+        use crate::skin_animation::Similarity;
+        self.verify_tag(expected, cancel)?;
+        let mut nodes = self.parts.nodes.clone();
+        let mut bases = self.animation_bases.clone();
+        let mut clips = self.copy_clip_list(0)?;
+        let mut rested = self.rested.clone();
+        let mut edits = self.node_edits.clone();
+        let mut moved = false;
+        let mut seen = BTreeSet::new();
+        for &(node, local) in moves {
+            cancel.check()?;
+            if node.0 >= nodes.len() || !seen.insert(node.0) {
+                return Err(refused("Неверный список перемещаемых объектов"));
+            }
+            let keyed = clips
+                .iter()
+                .any(|clip| clip.tracks().iter().any(|t| t.node() == node));
+            let next = if keyed {
+                if edits.locals.contains_key(&node.0) {
+                    return Err(refused(
+                        "У этого объекта уже есть отдельная правка положения; отмените её, затем двигайте объект с анимацией.",
+                    ));
+                }
+                let Some(base) = bases[node.0] else {
+                    return Err(refused(
+                        "У этого объекта матричная трансформация — с анимацией его здесь не сдвинуть.",
+                    ));
+                };
+                let by = Similarity::of(local * base.matrix().inverse()).ok_or_else(|| {
+                    refused(
+                        "Объект с анимацией двигается, поворачивается и масштабируется только равномерно (без растяжения по осям), иначе ключи клипа не сохранить точно.",
+                    )
+                })?;
+                let next = by.apply(base);
+                for clip in clips.iter_mut() {
+                    if clip.tracks().iter().any(|t| t.node() == node) {
+                        *clip = Arc::new(clip.moved(node, next, &by));
+                    }
+                }
+                next
+            } else {
+                // No keys: the new local itself, as translation, rotation and
+                // scale (its own object edit, if any, is taken in).
+                if !crate::NodeEdits::valid_local(local.to_cols_array_2d()) {
+                    return Err(refused(
+                        "Новое положение объекта нельзя записать (сдвиг осей или неверный масштаб).",
+                    ));
+                }
+                edits.locals.remove(&node.0);
+                let (scale, rotation, translation) = local.to_scale_rotation_translation();
+                Transform {
+                    translation: translation.to_array(),
+                    rotation: rotation.normalize().to_array(),
+                    scale: scale.to_array(),
+                }
+            };
+            nodes[node.0].local = next.matrix().to_cols_array_2d();
+            bases[node.0] = Some(next);
+            rested.insert(node.0);
+            moved = true;
+        }
+        if !moved {
+            return self.skeleton_plan(expected, None);
+        }
+        self.skeleton_plan(
+            expected,
+            Some(Skeleton {
+                nodes,
+                rig: self.rig.clone(),
+                bases,
+                renamed: self.renamed.clone(),
+                clips,
+                restructured: true,
+                rested,
+                edits,
             }),
         )
     }
@@ -372,7 +467,7 @@ impl AssetDocument {
             self.rig.as_ref(),
             self.animation_bases.len(),
             self.renamed.len(),
-        )
+        ) + self.node_edits.bytes()
     }
 
     /// Swaps the skeleton state (publication and Undo/Redo).
@@ -384,6 +479,7 @@ impl AssetDocument {
         std::mem::swap(&mut self.animation_clips, &mut skeleton.clips);
         std::mem::swap(&mut self.restructured, &mut skeleton.restructured);
         std::mem::swap(&mut self.rested, &mut skeleton.rested);
+        std::mem::swap(&mut self.node_edits, &mut skeleton.edits);
     }
     /// Nodes whose rest transform changed since opening.
     pub fn rested_nodes(&self) -> &BTreeSet<usize> {

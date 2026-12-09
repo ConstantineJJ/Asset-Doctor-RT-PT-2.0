@@ -216,6 +216,7 @@ impl<'a> DocumentView<'a> {
     pub fn node_edits(&self) -> &'a crate::NodeEdits {
         match self.candidate {
             Some((_, CandidateData::Nodes(e))) => e,
+            Some((_, CandidateData::Skeleton(s))) => &s.edits,
             _ => self.document.node_edits(),
         }
     }

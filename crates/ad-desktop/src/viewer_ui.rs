@@ -1868,10 +1868,7 @@ impl ViewerUi {
         let output=context.run_ui(raw,|root| {
             let width=root.max_rect().width();
             let height=root.max_rect().height();
-            let read_only = asset.is_some_and(|asset| asset.document().is_read_only());
-            // ADR-0070 3d: the model gizmo follows the placement rule.
-            let can_place = asset.is_some_and(|asset| asset.document().can_place());
-            self.top_bar(root, width, loading, read_only, &mut actions);
+            self.top_bar(root, width, loading, &mut actions);
             // ADR-0068: Compare has its slots and its own bottom block, and
             // none of the Basic panels, gizmos or the playback bar.
             let compare=self.compare.clone();
@@ -1922,7 +1919,7 @@ impl ViewerUi {
                 }
                 // ADR-0068: the simplified gizmo of «Свободный» too.
                 let free=compare.as_ref().is_some_and(|v| v.submode==crate::compare::SubMode::Free);
-                if ((basic && can_place) || free) && asset.is_some() && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
+                if (basic || free) && asset.is_some() && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
                     self.model_gizmo_ui(&context,root,gizmo,&mut actions);
                 } else {
                     self.model_turn=None;
@@ -4219,6 +4216,36 @@ FORMAT=32-bit_rle_rgbe
         ui.edit.busy = Some("Расчёт".into());
         let actions = click(&mut ui, Some(&asset), rect, (1300., 900.));
         assert!(!actions.queue_start);
+    }
+    #[test]
+    fn repair_queue_opens_on_a_deforming_model() {
+        // ADR-0070 §9: the queue is open on a model with a skin, a clip and
+        // a morph target; each step asks its own repair rule.
+        let asset = crate::imports::prepare(&crate::worker::Request {
+            ticket: 1,
+            input: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/Deforming_Heal.glb"),
+            cancel: ad_document::Cancellation::default(),
+        })
+        .unwrap();
+        assert!(asset.document().is_read_only());
+        let mut ui = ViewerUi {
+            health_page: HealthPage::Repair,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let (out, _, _) = ui.layout(raw(1300., 900.), Some(&asset), false);
+            out.drop_without_applying_deltas();
+        }
+        let rect = ui.queue_rect;
+        click(&mut ui, Some(&asset), rect, (1300., 900.));
+        for _ in 0..3 {
+            let (out, _, _) = ui.layout(raw(1300., 900.), Some(&asset), false);
+            out.drop_without_applying_deltas();
+        }
+        assert!(ui.show_queue, "the queue button is enabled");
+        let rect = ui.queue_start_rect;
+        assert!(click(&mut ui, Some(&asset), rect, (1300., 900.)).queue_start);
     }
     #[test]
     fn save_over_working_file_needs_a_working_path_and_unsaved_edits() {

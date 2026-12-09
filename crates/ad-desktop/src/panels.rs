@@ -95,7 +95,6 @@ impl ViewerUi {
         root: &mut egui::Ui,
         width: f32,
         loading: bool,
-        read_only: bool,
         actions: &mut Actions,
     ) {
         self.menu_buttons.clear();
@@ -203,7 +202,7 @@ impl ViewerUi {
                             && basic
                             && ui
                                 .add_enabled(
-                                    !loading && !read_only,
+                                    !loading,
                                     match self.icons.image(Icon::Queue, ICON) {
                                         Some(image) => egui::Button::image(image)
                                             .min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON)),
@@ -1333,10 +1332,6 @@ impl ViewerUi {
             ui.label("Откройте модель.");
             return;
         };
-        if !asset.document().can_place() {
-            ui.label("Корень модели анимирован клипом (сдвиг, поворот или масштаб): клип перезапишет размещение, поэтому модель не размещается. Объекты вне скина, суставов и анимации двигаются гизмо объекта.");
-            return;
-        }
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.model_gizmo_on, "Гизмо модели").hint("Стрелки X/Y/Z сдвигают модель, кольца поворачивают её вокруг Y и X, квадрат масштабирует равномерно — всё от нижней точки центра. Каждое отпускание — одна правка: Ctrl+Z отменит, «Сохранить» запишет в файл.");
             if ui.add_enabled(!self.placement.is_identity(), egui::Button::new("Сбросить положение")).clicked() {
@@ -1469,7 +1464,6 @@ impl ViewerUi {
             }
         });
         ui.separator();
-        let read_only = asset.is_some_and(|asset| asset.document().is_read_only());
         // ADR-0070 §3a: each repair button asks its own rule
         // (`RepairKind::allowed_on`); triangle repairs work on deforming models.
         let can_preview = !loading && self.edit.busy.is_none();
@@ -1487,7 +1481,7 @@ impl ViewerUi {
                 let preview = crate::diagnostic_ui::repairs(ui, asset, can_preview, &mut buttons);
                 ui.separator();
                 let queue = ui
-                    .add_enabled(!read_only && !loading, egui::Button::new("Очередь ремонтов…"))
+                    .add_enabled(!loading, egui::Button::new("Очередь ремонтов…"))
                     .hint("Выполнить все доступные ремонты по очереди с проверкой после каждого шага.");
                 #[cfg(test)]
                 {
@@ -1706,15 +1700,14 @@ impl ViewerUi {
                             })
                             .strong(),
                         );
-                        // ADR-0070 3d: objects in the influence graph of a
-                        // deforming model are not moved or deleted.
-                        let editable = !asset.document().is_read_only()
-                            || !asset
-                                .document()
-                                .protected_nodes()
-                                .get(node.0)
-                                .copied()
-                                .unwrap_or(true);
+                        // ADR-0074: a joint inside a skeleton moves in the
+                        // Rig mode; everything else moves here (a skinned
+                        // mesh through its skeleton root).
+                        let editable = asset
+                            .document()
+                            .motions()
+                            .get(node.0)
+                            .is_some_and(|m| *m != ad_document::Motion::Joint);
                         if ui
                             .add_enabled(
                                 editable,

@@ -26,6 +26,55 @@ pub struct Transform {
     pub scale: [f32; 3],
 }
 
+/// ADR-0074: a move that keeps a TRS node a TRS node at every key —
+/// translation, rotation and one uniform scale (no shear, no axis scale).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Similarity {
+    pub offset: Vec3,
+    pub rotation: Quat,
+    pub scale: f32,
+}
+impl Similarity {
+    /// `matrix` as a similarity, or None when it shears or scales the axes
+    /// differently (relative tolerance 1e-4).
+    pub fn of(matrix: Mat4) -> Option<Self> {
+        if !matrix.is_finite() || matrix.row(3) != glam::Vec4::W {
+            return None;
+        }
+        let (scale, rotation, offset) = matrix.to_scale_rotation_translation();
+        let uniform = scale.x;
+        if !(uniform.is_finite() && uniform > 1e-8)
+            || (scale - Vec3::splat(uniform)).abs().max_element() > 1e-4 * uniform
+            || !rotation.is_finite()
+        {
+            return None;
+        }
+        let rotation = rotation.normalize();
+        let back = Mat4::from_scale_rotation_translation(Vec3::splat(uniform), rotation, offset);
+        let size = matrix
+            .abs()
+            .to_cols_array()
+            .into_iter()
+            .fold(1f32, f32::max);
+        matrix.abs_diff_eq(back, 1e-4 * size).then_some(Self {
+            offset,
+            rotation,
+            scale: uniform,
+        })
+    }
+    /// The moved rest transform (same rule as the keys).
+    pub fn apply(&self, base: Transform) -> Transform {
+        let t = self.offset + self.rotation * Vec3::from_array(base.translation) * self.scale;
+        Transform {
+            translation: t.to_array(),
+            rotation: (self.rotation * Quat::from_array(base.rotation))
+                .normalize()
+                .to_array(),
+            scale: (Vec3::from_array(base.scale) * self.scale).to_array(),
+        }
+    }
+}
+
 impl Transform {
     pub(crate) fn matrix(self) -> Mat4 {
         Mat4::from_scale_rotation_translation(
@@ -606,6 +655,59 @@ impl AnimationClip {
                     values: track.values.clone(),
                     source_channel: track.source_channel,
                     edited: track.edited,
+                })
+            })
+            .collect();
+        clip
+    }
+
+    /// ADR-0074: the same clip with `node` moved by a parent-space
+    /// similarity M = T(offset)·R(rotation)·S(scale): M·T(t)·R(q)·S(s) =
+    /// T(offset + scale·R·t)·R(R·q)·S(scale·s), so every key maps on its
+    /// own and the clip plays the same motion at the new place. Cubic
+    /// tangents take the linear part only; slerp and lerp commute with it.
+    pub(crate) fn moved(&self, node: NodeId, base: Transform, by: &Similarity) -> Self {
+        let mut clip = self.clone();
+        clip.edited = true;
+        clip.tracks = self
+            .tracks
+            .iter()
+            .map(|track| {
+                if track.node != node {
+                    return track.clone();
+                }
+                let cubic = track.interpolation == Interpolation::CubicSpline;
+                let values = track
+                    .values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let tangent = cubic && i % 3 != 1;
+                        match track.kind {
+                            TrackKind::Translation => {
+                                let p = by.rotation * Vec3::new(v[0], v[1], v[2]) * by.scale;
+                                let p = if tangent { p } else { p + by.offset };
+                                [p.x, p.y, p.z, 0.]
+                            }
+                            TrackKind::Rotation => {
+                                let q = by.rotation * Quat::from_array(*v);
+                                if tangent { q } else { q.normalize() }.to_array()
+                            }
+                            TrackKind::Scale => {
+                                [v[0] * by.scale, v[1] * by.scale, v[2] * by.scale, 0.]
+                            }
+                        }
+                    })
+                    .collect();
+                Arc::new(Track {
+                    node: track.node,
+                    base,
+                    kind: track.kind,
+                    interpolation: track.interpolation,
+                    times: track.times.clone(),
+                    values,
+                    source_channel: track.source_channel,
+                    edited: true,
                 })
             })
             .collect();

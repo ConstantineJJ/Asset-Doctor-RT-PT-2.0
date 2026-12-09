@@ -286,13 +286,18 @@ fn edit_worker_releases_the_session_before_its_latest_result_is_visible() {
     assert!(asset.is_consistent());
 }
 
-/// Duplicate_Heal with root-level `extras`: viewable, but a changed export
-/// would drop or alter opaque metadata, so Apply must be refused (G002-06).
-fn with_root_extras(source: &[u8]) -> Vec<u8> {
+/// Duplicate_Heal whose primitives carry an unknown extension: viewable, but
+/// the extension could number triangles, so a triangle repair must be
+/// refused before Apply (G002-06, ADR-0073).
+fn with_primitive_extension(source: &[u8]) -> Vec<u8> {
     let json_len = u32::from_le_bytes(source[12..16].try_into().unwrap()) as usize;
-    let json = &source[20..20 + json_len];
-    let mut patched = b"{\"extras\":{\"owner\":1},".to_vec();
-    patched.extend_from_slice(&json[1..]);
+    let mut json: serde_json::Value = serde_json::from_slice(&source[20..20 + json_len]).unwrap();
+    for mesh in json["meshes"].as_array_mut().unwrap() {
+        for primitive in mesh["primitives"].as_array_mut().unwrap() {
+            primitive["extensions"] = serde_json::json!({"OWNER_faces": {"n": 1}});
+        }
+    }
+    let mut patched = serde_json::to_vec(&json).unwrap();
     while !patched.len().is_multiple_of(4) {
         patched.push(b' ');
     }
@@ -314,7 +319,7 @@ fn unsupported_changed_export_refuses_apply_before_any_change() {
     let c = Cancellation::default();
     let limits = ad_document::ImportLimits::default();
     let document = ad_formats::import_glb(
-        with_root_extras(&source).into(),
+        with_primitive_extension(&source).into(),
         "extras".into(),
         DocumentId(9),
         limits,
@@ -813,7 +818,8 @@ fn placement_and_object_edits_publish_and_undo_on_a_deforming_model() {
         EditKind::Animation(AnimationEdit::Undo, None),
     );
     assert!(asset.document().placement().is_identity());
-    // The influence graph: Twin moves; Rig (above the joints) does not;
+    // ADR-0074: Twin and Rig (above the joints) move by their own
+    // transforms; Tip, a joint inside the skeleton, moves in the Rig mode;
     // taking Prop out would change the second scene — refused before Apply.
     let (mut asset, mut scene) = open("Deforming_Objects.glb");
     let moved = |node: usize| {
@@ -823,12 +829,14 @@ fn placement_and_object_edits_publish_and_undo_on_a_deforming_model() {
     };
     let twin = moved(6);
     let rig = moved(0);
+    let tip = moved(2);
     apply(&mut asset, &mut scene, EditKind::Node(twin));
     assert!(asset.document().node_edits().locals.contains_key(&6));
+    apply(&mut asset, &mut scene, EditKind::Node(rig));
+    assert!(asset.document().node_edits().locals.contains_key(&0));
     for kind in [
-        EditKind::Node(rig),
+        EditKind::Node(tip),
         EditKind::Node(ad_document::NodeOp::Detach(ad_document::NodeId(8))),
-        EditKind::Place(placement),
     ] {
         let before = asset.document().tag();
         assert!(
@@ -837,11 +845,20 @@ fn placement_and_object_edits_publish_and_undo_on_a_deforming_model() {
         );
         assert_eq!(asset.document().tag(), before);
     }
-    apply(
-        &mut asset,
-        &mut scene,
-        EditKind::Animation(AnimationEdit::Undo, None),
-    );
+    // Spinner, a root a clip moves: the placement goes into the roots and
+    // their keys — the moved roots' own object edits are taken in.
+    apply(&mut asset, &mut scene, EditKind::Place(placement));
+    assert!(asset.document().placement().is_identity());
     assert!(asset.document().node_edits().is_empty());
+    assert!(asset.document().rested_nodes().contains(&4));
+    for _ in 0..3 {
+        apply(
+            &mut asset,
+            &mut scene,
+            EditKind::Animation(AnimationEdit::Undo, None),
+        );
+    }
+    assert!(asset.document().node_edits().is_empty());
+    assert!(asset.document().rested_nodes().is_empty());
     assert!(asset.is_consistent());
 }
