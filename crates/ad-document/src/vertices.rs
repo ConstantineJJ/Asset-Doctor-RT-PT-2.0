@@ -441,9 +441,84 @@ impl AssetDocument {
         limits: ImportLimits,
         cancel: &Cancellation,
     ) -> AssetResult<PreparedRemoval> {
-        self.require_editable()?;
+        self.prepare_normals_with_targets(
+            expected,
+            mesh,
+            normals,
+            keep_authored,
+            None,
+            limits,
+            cancel,
+        )
+    }
+    /// ADR-0070 3c: the same, with the NORMAL deltas of every morph target
+    /// of the primitive (one per vertex, per target) — required when it has
+    /// targets, so the shapes' normals follow the new base. Authored normals
+    /// (`keep_authored`, G005) keep their deltas bit for bit; G004 (no base
+    /// NORMAL) is refused when a target already has NORMAL deltas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_normals_with_targets(
+        &self,
+        expected: DocumentTag,
+        mesh: MeshId,
+        normals: Vec<[f32; 3]>,
+        keep_authored: bool,
+        target_normals: Option<Vec<Vec<[f32; 3]>>>,
+        limits: ImportLimits,
+        cancel: &Cancellation,
+    ) -> AssetResult<PreparedRemoval> {
+        // ADR-0070 3c: models with a skin, clips or morph targets allow it;
+        // normals are rest-pose data, the influences stay as they are.
         self.verify_tag(expected, cancel)?;
         let current = self.parts.meshes.get(mesh.0).ok_or_else(invalid)?;
+        let view = self.view();
+        let morph = view.morph(mesh);
+        let refused = |m: &str| AssetError::new(crate::ErrorCode::Unsupported, m);
+        let new_targets = match (morph, target_normals) {
+            (None, None) => None,
+            (None, Some(_)) => return Err(invalid()),
+            (Some(_), None) => {
+                return Err(refused(
+                    "Normals of a primitive with morph targets are recomputed with their deltas",
+                ));
+            }
+            (Some(m), Some(t)) => {
+                if m.targets.iter().any(|t| t.tangents) {
+                    return Err(refused(
+                        "Нормали не пересчитываются: у морф-цели есть дельты касательных (TANGENT)",
+                    ));
+                }
+                if t.len() != m.targets.len() {
+                    return Err(invalid());
+                }
+                for (old, new) in m.targets.iter().zip(&t) {
+                    cancel.check()?;
+                    if new.len() != current.positions.len()
+                        || new.iter().flatten().any(|v| !v.is_finite())
+                    {
+                        return Err(invalid());
+                    }
+                    if !keep_authored && old.normals.is_some() {
+                        return Err(refused(
+                            "G004 отклонён: у морф-цели уже есть дельты нормалей, а у базы нормалей нет",
+                        ));
+                    }
+                    // Authored normals keep their deltas (zero without any).
+                    if keep_authored && let Some(base) = &current.normals {
+                        for (v, n) in base.iter().enumerate() {
+                            if *n == [0.; 3] {
+                                continue;
+                            }
+                            let before = old.normals.as_ref().map_or([0.; 3], |d| d[v]);
+                            if before.map(f32::to_bits) != new[v].map(f32::to_bits) {
+                                return Err(invalid());
+                            }
+                        }
+                    }
+                }
+                Some((m, t))
+            }
+        };
         if current.tangents.is_some() {
             return Err(AssetError::new(
                 crate::ErrorCode::Unsupported,
@@ -574,13 +649,46 @@ impl AssetDocument {
             alpha_cutoff: current.alpha_cutoff,
             blend: current.blend,
         };
-        let retained =
-            primitive_bytes(&primitive, map.as_ref())?.max(self.primitive_capacity_bytes(mesh)?);
+        // ADR-0070 3c: the targets get their new NORMAL deltas; influences
+        // and merged pairs stay as they are.
+        let deform = match new_targets {
+            None => None,
+            Some((m, deltas)) => {
+                let mut targets = Vec::new();
+                targets
+                    .try_reserve_exact(m.targets.len())
+                    .map_err(|_| budget())?;
+                for (old, normals) in m.targets.iter().zip(deltas) {
+                    let mut positions = Vec::new();
+                    positions
+                        .try_reserve_exact(old.positions.len())
+                        .map_err(|_| budget())?;
+                    positions.extend_from_slice(&old.positions);
+                    targets.push(crate::MorphTarget {
+                        positions,
+                        normals: Some(normals),
+                        tangents: false,
+                    });
+                }
+                Some(Box::new(crate::indices::Deform {
+                    influences: view.influences(mesh).map(Arc::from),
+                    morph: Some(Arc::new(crate::MorphPrimitive {
+                        targets,
+                        weights: m.weights.clone(),
+                        names: m.names.clone(),
+                    })),
+                    merged: self.merged[mesh.0].clone(),
+                }))
+            }
+        };
+        let retained = (primitive_bytes(&primitive, map.as_ref())?
+            + deform.as_ref().map_or(0, |d| d.bytes()))
+        .max(self.primitive_capacity_bytes(mesh)?);
         cancel.check()?;
         Ok(PreparedRemoval::new(
             preview,
             self.origin.clone(),
-            Some(Alternate::Primitive(Box::new(primitive), map, true, None)),
+            Some(Alternate::Primitive(Box::new(primitive), map, true, deform)),
             retained,
         ))
     }

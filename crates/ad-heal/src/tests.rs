@@ -20,7 +20,7 @@ fn session(document: ad_document::AssetDocument) -> Session {
     Session::new(document, HistoryLimits::default(), ImportLimits::default()).unwrap()
 }
 
-fn domain(parts: Vec<Vec<[u32; 3]>>) -> AssetDocument {
+pub(crate) fn domain(parts: Vec<Vec<[u32; 3]>>) -> AssetDocument {
     let meshes = parts
         .into_iter()
         .map(|faces| MeshPrimitive {

@@ -97,6 +97,58 @@ pub(crate) fn check_normals(
     }
     cancel()
 }
+/// ADR-0070 3c postcheck: every target's NORMAL delta of the candidate is
+/// the shape's normal (recomputed here from positions + deltas) minus the
+/// candidate's base normal at the repaired vertices, and the source's own
+/// delta (zero without any) everywhere else; positions and weights of the
+/// targets are unchanged.
+pub(crate) fn check_target_normals(
+    source: &MeshPrimitive,
+    before: Option<&MorphPrimitive>,
+    base: &[[f32; 3]],
+    after: Option<&MorphPrimitive>,
+    keep_authored: bool,
+    mut cancel: impl FnMut() -> AssetResult<()>,
+) -> AssetResult<()> {
+    let (before, after) = match (before, after) {
+        (None, None) => return Ok(()),
+        (Some(a), Some(b)) => (a, b),
+        _ => return Err(mismatch()),
+    };
+    if before.targets.len() != after.targets.len() || before.weights != after.weights {
+        return Err(mismatch());
+    }
+    for (old, new) in before.targets.iter().zip(&after.targets) {
+        cancel()?;
+        let deltas = new.normals.as_deref().ok_or_else(mismatch)?;
+        if old.positions != new.positions || deltas.len() != base.len() {
+            return Err(mismatch());
+        }
+        let shape: Vec<[f32; 3]> = source
+            .positions
+            .iter()
+            .zip(&old.positions)
+            .map(|(p, d)| [p[0] + d[0], p[1] + d[1], p[2] + d[2]])
+            .collect();
+        let sums = crate::normals::face_sums(&shape, &source.indices, usize::MAX, &mut cancel)?;
+        for (v, (sum, got)) in sums.iter().zip(deltas).enumerate() {
+            if v % 4096 == 0 {
+                cancel()?;
+            }
+            let masked = !keep_authored || source.normals.as_ref().is_some_and(|n| n[v] == [0.; 3]);
+            let expected = if masked {
+                let n = crate::normals::unit(*sum).ok_or_else(mismatch)?;
+                [n[0] - base[v][0], n[1] - base[v][1], n[2] - base[v][2]]
+            } else {
+                old.normals.as_ref().map_or([0.; 3], |d| d[v])
+            };
+            if bits(&expected) != bits(got) {
+                return Err(mismatch());
+            }
+        }
+    }
+    cancel()
+}
 /// ADR-0070 3b postcheck, independent of the document's gather: every kept
 /// source vertex carries its own influence and its own delta in every
 /// target into its candidate rank, bit for bit; a merged vertex deformed

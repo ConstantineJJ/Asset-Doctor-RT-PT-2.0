@@ -47,6 +47,94 @@ pub(crate) fn unit(sum: [f64; 3]) -> Option<[f32; 3]> {
 /// Complete read-only G004/G005 plan for one source primitive (ADR-0037).
 /// G004 creates every normal; G005 replaces only zero normals. Refused when
 /// the primitive has tangents or a target vertex has no non-degenerate face.
+/// ADR-0070 §5.3: on the unchanged topology, the normal of each target's
+/// shape (positions + deltas) by the same area-weighted rule; the delta is
+/// that normal minus the new base normal, so base + delta is the shape's
+/// normal at weight 1 (glTF blends targets linearly: at mixed weights the
+/// normal is the blend). Masked vertices only — every vertex for G004, the
+/// zero ones for G005; the others keep their authored delta (zero without
+/// any). Refused with the reason: a target with TANGENT (R9); G004 when a
+/// target already has NORMAL deltas; G005 when a masked vertex has an
+/// authored non-zero delta (a NORMAL-only / shading target — a zero
+/// position delta does not prove a zero normal delta); a masked vertex with
+/// no face of non-zero area in a target's shape.
+pub(crate) fn target_deltas(
+    primitive: &ad_document::MeshPrimitive,
+    morph: &ad_document::MorphPrimitive,
+    base: &[[f32; 3]],
+    kind: RepairKind,
+    limits: PlanLimits,
+    cancel: &Cancellation,
+) -> AssetResult<Vec<Vec<[f32; 3]>>> {
+    let unsupported = |m: String| AssetError::new(ErrorCode::Unsupported, m);
+    let keep = kind == RepairKind::ZeroNormals;
+    let masked = |v: usize| !keep || primitive.normals.as_ref().is_some_and(|n| n[v] == [0.; 3]);
+    let name = |t: usize| {
+        morph
+            .names
+            .get(t)
+            .filter(|n| !n.is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("Цель {}", t + 1))
+    };
+    let mut out = Vec::new();
+    out.try_reserve_exact(morph.targets.len())
+        .map_err(|_| budget())?;
+    for (t, target) in morph.targets.iter().enumerate() {
+        cancel.check()?;
+        if target.tangents {
+            return Err(unsupported(format!(
+                "Нормали не пересчитываются: у цели «{}» есть дельты касательных (TANGENT)",
+                name(t)
+            )));
+        }
+        if !keep && target.normals.is_some() {
+            return Err(unsupported(format!(
+                "G004 отклонён: у цели «{}» уже есть дельты нормалей, а у базы нормалей нет — какую нормаль формы они задают, неизвестно",
+                name(t)
+            )));
+        }
+        let mut shape = reserve::<[f32; 3]>(primitive.positions.len(), limits.scratch_bytes)?;
+        shape.extend(
+            primitive
+                .positions
+                .iter()
+                .zip(&target.positions)
+                .map(|(p, d)| [p[0] + d[0], p[1] + d[1], p[2] + d[2]]),
+        );
+        let sums = face_sums(&shape, &primitive.indices, limits.scratch_bytes, || {
+            cancel.check()
+        })?;
+        let mut deltas = reserve::<[f32; 3]>(primitive.positions.len(), limits.result_bytes)?;
+        for (v, sum) in sums.iter().enumerate() {
+            if v % 4096 == 0 {
+                cancel.check()?;
+            }
+            let authored = target.normals.as_ref().map_or([0.; 3], |d| d[v]);
+            if !masked(v) {
+                deltas.push(authored);
+                continue;
+            }
+            if authored != [0.; 3] {
+                return Err(unsupported(format!(
+                    "G005 отклонён: цель «{}» задаёт свою дельту нормали у вершины {v} с нулевой нормалью (цель только для освещения?) — пересчёт её бы стёр",
+                    name(t)
+                )));
+            }
+            let Some(n) = unit(*sum) else {
+                return Err(unsupported(format!(
+                    "Нормаль формы «{}» у вершины {v} не вычисляется: в этой форме у неё нет граней с ненулевой площадью",
+                    name(t)
+                )));
+            };
+            let b = base[v];
+            deltas.push([n[0] - b[0], n[1] - b[1], n[2] - b[2]]);
+        }
+        out.push(deltas);
+    }
+    Ok(out)
+}
+
 pub fn plan_normals(
     document: &AssetDocument,
     expected: DocumentTag,
@@ -133,6 +221,13 @@ pub fn plan_normals(
         changed += 1;
     }
     drop(sums);
+    // ADR-0070 3c: the NORMAL deltas of every morph target.
+    let target_normals = match document.view().morph(mesh) {
+        None => None,
+        Some(morph) => Some(target_deltas(
+            primitive, morph, &normals, kind, limits, cancel,
+        )?),
+    };
     let references = source_references(document, mesh, limits.scratch_bytes, || cancel.check())?;
     cancel.check()?;
     let triangles = primitive.indices.len() / 3;
@@ -152,6 +247,7 @@ pub fn plan_normals(
         removed: Vec::new(),
         targets: Vec::new(),
         normals,
+        target_normals,
         kind,
     })
 }

@@ -77,6 +77,11 @@ struct ChangedIndices<'a> {
     indices: &'a [u32],
     map: Option<&'a [u32]>,
     gathers: Vec<Gather>,
+    /// The triangle list changed (removed triangles or a vertex map).
+    indices_changed: bool,
+    /// ADR-0070 3c: NORMAL and the targets' NORMAL deltas are written from
+    /// the values.
+    normals: bool,
 }
 
 /// ADR-0070 3b: one source accessor gathered element by element through the
@@ -174,14 +179,11 @@ fn changed_indices<'a>(
             let count = primitive.indices().map_or(vertices, |a| a.count());
             let current = view.indices(id);
             let map = view.source_vertices(id);
-            if current.len() == count && map.is_none() {
+            let normals = view.normals_changed(id);
+            if current.len() == count && map.is_none() && !normals {
                 continue;
             }
-            if view.normals_changed(id)
-                || current.is_empty()
-                || !current.len().is_multiple_of(3)
-                || current.len() > count
-            {
+            if current.is_empty() || !current.len().is_multiple_of(3) || current.len() > count {
                 return Err(unsupported_indices());
             }
             if let Some(m) = map
@@ -202,6 +204,9 @@ fn changed_indices<'a>(
                     if rewritten && matches!(key.as_str(), "JOINTS_0" | "WEIGHTS_0") {
                         continue; // written from the values (RIG-04)
                     }
+                    if normals && key == "NORMAL" {
+                        continue; // written from the values (3c)
+                    }
                     gathers.push(gather_of(&key, None, &accessor)?);
                 }
                 for (t, target) in primitive.morph_targets().enumerate() {
@@ -214,7 +219,9 @@ fn changed_indices<'a>(
                     if let Some(a) = target.positions() {
                         gathers.push(gather_of("POSITION", Some(t), &a)?);
                     }
-                    if let Some(a) = target.normals() {
+                    if let Some(a) = target.normals()
+                        && !normals
+                    {
                         gathers.push(gather_of("NORMAL", Some(t), &a)?);
                     }
                 }
@@ -286,6 +293,8 @@ fn changed_indices<'a>(
                 indices: current,
                 map,
                 gathers,
+                indices_changed: current.len() != count || map.is_some(),
+                normals,
             });
         }
     }
@@ -311,6 +320,8 @@ enum TrackData<'a> {
     /// ADR-0070 3b: source elements gathered through a vertex map, each
     /// padded to a 4-byte stride (offset, source stride, element size).
     Gather(&'a [u32], usize, usize, usize),
+    /// ADR-0070 3c: NORMAL or a target's NORMAL deltas (float VEC3).
+    Vectors(&'a [[f32; 3]]),
 }
 impl TrackData<'_> {
     /// (count, components, accessor type, component type, bytes per component)
@@ -328,6 +339,7 @@ impl TrackData<'_> {
             Self::Gather(map, _, _, element) => {
                 (map.len(), 1, "SCALAR", 5121, element.div_ceil(4) * 4)
             }
+            Self::Vectors(values) => (values.len(), 3, "VEC3", 5126, 4),
         }
     }
 }
@@ -619,6 +631,52 @@ fn encode<'a>(
     // written into an accessor another primitive shares).
     for changed in indices {
         cancel.check()?;
+        // ADR-0070 3c: NORMAL of the base and of every target that has it.
+        if changed.normals {
+            let id = MeshId(changed.ordinal);
+            let base = view.primitive(id).normals.as_deref().ok_or_else(invalid)?;
+            let accessor = add_accessor(
+                &mut meta,
+                &mut suffix,
+                &mut bin_len,
+                max,
+                TrackData::Vectors(base),
+            )?;
+            let entry = array(&mut meta, "meshes")?
+                .get_mut(changed.mesh)
+                .and_then(|m| m.get_mut("primitives"))
+                .and_then(|p| p.get_mut(changed.primitive))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid)?;
+            entry
+                .get_mut("attributes")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid)?
+                .insert("NORMAL".into(), json!(accessor));
+            if let Some(morph) = view.morph(id) {
+                for (t, target) in morph.targets.iter().enumerate() {
+                    let Some(deltas) = target.normals.as_deref() else {
+                        continue;
+                    };
+                    let accessor = add_accessor(
+                        &mut meta,
+                        &mut suffix,
+                        &mut bin_len,
+                        max,
+                        TrackData::Vectors(deltas),
+                    )?;
+                    array(&mut meta, "meshes")?
+                        .get_mut(changed.mesh)
+                        .and_then(|m| m.get_mut("primitives"))
+                        .and_then(|p| p.get_mut(changed.primitive))
+                        .and_then(|p| p.get_mut("targets"))
+                        .and_then(|ts| ts.get_mut(t))
+                        .and_then(Value::as_object_mut)
+                        .ok_or_else(invalid)?
+                        .insert("NORMAL".into(), json!(accessor));
+                }
+            }
+        }
         if let Some(map) = changed.map {
             let primitive = view.primitive(MeshId(changed.ordinal));
             let morph = view.morph(MeshId(changed.ordinal));
@@ -650,6 +708,9 @@ fn encode<'a>(
                     .ok_or_else(invalid)?
                     .insert(g.key.clone(), json!(accessor));
             }
+        }
+        if !changed.indices_changed {
+            continue;
         }
         let inherited = index_metadata(&meta, changed.mesh, changed.primitive)?;
         let accessor = add_accessor(
@@ -768,6 +829,14 @@ fn encode<'a>(
                 for chunk in values.chunks(4096) {
                     cancel.check()?;
                     for value in chunk {
+                        bytes.extend(value.to_le_bytes());
+                    }
+                }
+            }
+            TrackData::Vectors(values) => {
+                for chunk in values.chunks(4096) {
+                    cancel.check()?;
+                    for value in chunk.iter().flatten() {
                         bytes.extend(value.to_le_bytes());
                     }
                 }

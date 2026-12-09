@@ -758,3 +758,42 @@ fn vertex_repairs_publish_and_undo_on_a_deforming_model() {
     );
     assert!(asset.is_consistent());
 }
+
+/// ADR-0070 3c: G004 and G005 on morphing, skinned primitives publish with
+/// the targets' NORMAL deltas, pass the export preflight and undo.
+#[test]
+fn normals_repairs_publish_and_undo_on_a_deforming_model() {
+    let (mut asset, mut scene) = open("Deforming_Normals.glb");
+    let c = Cancellation::default();
+    let candidate = candidate(&asset, EditKind::CreateNormals(MeshId(0)));
+    assert_eq!(candidate.info().unwrap().changed_normals, 4);
+    publish_edit(&mut asset, &mut scene, candidate, &c).unwrap();
+    apply(&mut asset, &mut scene, EditKind::FixNormals(MeshId(1)));
+    assert!(asset.is_consistent());
+    let view = asset.document().view();
+    assert!(view.morph(MeshId(0)).unwrap().targets[0].normals.is_some());
+    assert_eq!(
+        view.morph(MeshId(1)).unwrap().targets[1]
+            .normals
+            .as_ref()
+            .unwrap()[2],
+        [0.5, 0., 0.]
+    );
+    let report = asset.diagnostics().as_ref().unwrap();
+    assert!(report.findings.iter().all(|f| !matches!(
+        f.code,
+        ad_analysis::Code::MissingNormals | ad_analysis::Code::ZeroNormal
+    )));
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    assert!(asset.document().primitives()[0].normals.is_none());
+    assert!(asset.is_consistent());
+}

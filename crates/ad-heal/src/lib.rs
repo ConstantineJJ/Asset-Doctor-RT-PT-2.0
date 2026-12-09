@@ -76,11 +76,21 @@ impl RepairKind {
     pub fn moves_vertices(self) -> bool {
         matches!(self, Self::UnusedVertices | Self::DuplicateVertices)
     }
+    /// ADR-0070 §3c/§5.3: the repair rewrites NORMAL (and the morph
+    /// targets' NORMAL deltas).
+    pub fn rewrites_normals(self) -> bool {
+        matches!(self, Self::MissingNormals | Self::ZeroNormals)
+    }
     /// Whether the document allows this repair: every repair on a static
     /// model; on a model with a skin, clips or morph targets the triangle
-    /// repairs (3a) and the vertex repairs (3b) — normals wait for 3c.
+    /// repairs (3a), the vertex repairs (3b) and the normals (3c). Each
+    /// planner still refuses what its contract cannot carry, with the
+    /// reason.
     pub fn allowed_on(self, document: &ad_document::AssetDocument) -> bool {
-        self.index_only() || self.moves_vertices() || !document.is_read_only()
+        self.index_only()
+            || self.moves_vertices()
+            || self.rewrites_normals()
+            || !document.is_read_only()
     }
 }
 /// ADR-0071 (R6): whether a pose can move this primitive's vertices apart
@@ -129,6 +139,9 @@ pub struct DuplicatePlan {
     targets: Vec<u32>,
     /// For normals repairs: the complete replacement NORMAL stream.
     normals: Vec<[f32; 3]>,
+    /// ADR-0070 3c: for normals repairs on a primitive with morph targets,
+    /// every target's complete NORMAL delta stream.
+    target_normals: Option<Vec<Vec<[f32; 3]>>>,
     kind: RepairKind,
 }
 /// Kind-neutral name for the same plan type.
@@ -195,11 +208,29 @@ impl DuplicatePlan {
             let keep = self.kind == RepairKind::ZeroNormals;
             let mut normals = reserve::<[f32; 3]>(self.normals.len(), usize::MAX)?;
             normals.extend_from_slice(&self.normals);
-            let command = session.prepare_normals(tag, mesh, normals, keep, cancel)?;
+            let command = session.prepare_normals_with_targets(
+                tag,
+                mesh,
+                normals,
+                keep,
+                self.target_normals.clone(),
+                cancel,
+            )?;
             let after = command.primitive_after(doc, cancel)?;
             verify::check_normals(
                 source,
                 after.normals.as_deref().ok_or_else(mismatch)?,
+                keep,
+                || cancel.check(),
+            )?;
+            // ADR-0070 3c: the targets' NORMAL deltas, through the candidate.
+            let candidate = command.candidate(doc, cancel)?;
+            let view = doc.candidate_view(candidate, cancel)?;
+            verify::check_target_normals(
+                source,
+                doc.view().morph(mesh),
+                after.normals.as_deref().ok_or_else(mismatch)?,
+                view.morph(mesh),
                 keep,
                 || cancel.check(),
             )?;
@@ -335,6 +366,7 @@ pub fn plan_duplicates(
         removed,
         targets: Vec::new(),
         normals: Vec::new(),
+        target_normals: None,
         kind: RepairKind::DuplicateTriangles,
     })
 }
@@ -431,6 +463,7 @@ pub fn plan_degenerate(
         removed,
         targets: Vec::new(),
         normals: Vec::new(),
+        target_normals: None,
         kind: RepairKind::DegenerateTriangles,
     })
 }
@@ -494,6 +527,7 @@ pub fn plan_unused(
         removed,
         targets: Vec::new(),
         normals: Vec::new(),
+        target_normals: None,
         kind: RepairKind::UnusedVertices,
     })
 }
@@ -584,6 +618,7 @@ pub fn plan_vertex_merge(
         removed,
         targets,
         normals: Vec::new(),
+        target_normals: None,
         kind: RepairKind::DuplicateVertices,
     })
 }
@@ -681,6 +716,8 @@ fn scan(
     check()?;
     Ok(removed)
 }
+#[cfg(test)]
+mod deforming_normals_tests;
 #[cfg(test)]
 mod deforming_tests;
 #[cfg(test)]
