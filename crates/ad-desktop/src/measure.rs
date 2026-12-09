@@ -31,8 +31,6 @@ pub struct Measure {
     pub durations: Vec<f32>,
     pub round: u32,
     pub removed: Vec<PathBuf>,
-    /// Models in Compare before a round removed some (to compare after).
-    pub before: Vec<PathBuf>,
     /// Milliseconds spent per tick on the Compare poses, per redraw (UI,
     /// recording, submit and present) and on building the Compare view.
     pub pose_ms: Vec<f32>,
@@ -45,6 +43,8 @@ pub struct Measure {
     /// (phase, reason) of an operation that failed.
     failed: Vec<(String, String)>,
     pub status: Status,
+    /// Result lines written (R13: exactly one per measurement).
+    pub results: u32,
 }
 
 /// Frame phases: name, sub-mode, clips playing, comparison curtain open.
@@ -71,7 +71,6 @@ impl Measure {
             durations: Vec::new(),
             round: 0,
             removed: Vec::new(),
-            before: Vec::new(),
             pose_ms: Vec::new(),
             redraw_ms: Vec::new(),
             view_ms: Vec::new(),
@@ -79,6 +78,7 @@ impl Measure {
             incomplete: Vec::new(),
             failed: Vec::new(),
             status: Status::Running,
+            results: 0,
         };
         if !(2..=SLOTS).contains(&measure.paths.len()) {
             measure.fail(
@@ -99,45 +99,80 @@ impl Measure {
     pub fn has_failed(&self) -> bool {
         !self.failed.is_empty()
     }
-    /// Compares the models Compare holds with those wanted at `phase`.
-    pub fn check_models(&mut self, phase: &str, wanted: &[PathBuf], accepted: &[PathBuf]) {
-        let missing = missing(wanted, accepted);
+    /// R13: compares the models Compare holds at `phase` with the requested
+    /// files — always the original list, counting repeats — both ways:
+    /// a requested model missing and a model nobody asked for are both
+    /// reasons for Incomplete.
+    pub fn check_models(&mut self, phase: &str, accepted: &[PathBuf]) {
+        let wanted = self.paths.clone();
+        let missing = missing(&wanted, accepted);
+        let extra = missing_from(accepted, &wanted);
         eprintln!(
-            "measure_models phase={phase} expected={} accepted={} missing={}",
+            "measure_models phase={phase} expected={} accepted={} missing={} extra={}",
             wanted.len(),
             accepted.len(),
-            missing.len()
+            missing.len(),
+            extra.len()
         );
-        if !missing.is_empty() {
-            let names: Vec<String> = missing
-                .iter()
-                .map(|p| crate::compare::file_name(p))
-                .collect();
-            self.incomplete(
-                phase,
-                format!(
-                    "{}/{} models; missing: {}; refused: {}",
-                    wanted.len() - missing.len(),
-                    wanted.len(),
-                    names.join(", "),
-                    if self.refusals.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        self.refusals.join(" | ")
-                    }
-                ),
-            );
+        if missing.is_empty() && extra.is_empty() {
+            return;
         }
+        let names = |list: &[PathBuf]| -> String {
+            if list.is_empty() {
+                "-".to_owned()
+            } else {
+                list.iter()
+                    .map(|p| crate::compare::file_name(p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        };
+        let refused = if self.refusals.is_empty() {
+            "-".to_owned()
+        } else {
+            self.refusals.join(" | ")
+        };
+        self.incomplete(
+            phase,
+            format!(
+                "{}/{} models; missing: {}; extra: {}; refused: {refused}",
+                wanted.len() - missing.len(),
+                wanted.len(),
+                names(&missing),
+                names(&extra),
+            ),
+        );
     }
-    /// Ends the measurement: `finished` when every phase ran.
+    /// R13: the measurement ran out of time at `now` (Incomplete, ended).
+    pub fn check_timeout(&mut self, now: Instant) -> bool {
+        if now.saturating_duration_since(self.started).as_secs() <= TIMEOUT_SECONDS {
+            return false;
+        }
+        self.incomplete(
+            &format!("stage{}", self.stage),
+            format!("timeout after {TIMEOUT_SECONDS} s"),
+        );
+        self.finish(false);
+        true
+    }
+    /// R13: the program is closing: a measurement still running ends as
+    /// Incomplete (a finished one keeps its result).
+    pub fn abort(&mut self, why: &str) -> Status {
+        if self.status == Status::Running {
+            self.incomplete(&format!("stage{}", self.stage), why.to_owned());
+            self.finish(false);
+        }
+        self.status
+    }
+    /// Ends the measurement: `finished` when every phase ran. Writes the
+    /// result line once; a second call returns the first result.
     pub fn finish(&mut self, finished: bool) -> Status {
+        if self.status != Status::Running {
+            return self.status;
+        }
         self.status = verdict(finished, !self.incomplete.is_empty(), self.has_failed());
-        let reasons: Vec<String> = self
-            .failed
-            .iter()
-            .chain(&self.incomplete)
-            .map(|(phase, reason)| format!("{phase}: {reason}"))
-            .collect();
+        self.results += 1;
+        let reasons = summary(self.failed.iter().chain(&self.incomplete));
         eprintln!(
             "measure_result status={:?} expected={} rounds={}/{ROUNDS} seconds={:.1} reasons={}",
             self.status,
@@ -163,6 +198,31 @@ pub fn verdict(finished: bool, incomplete: bool, failed: bool) -> Status {
     } else {
         Status::Passed
     }
+}
+
+/// The reasons for the result line: the same reason at several checks is
+/// written once, with the first phase and how many more had it (each check
+/// has its own `measure_incomplete` line above).
+fn summary<'a>(reasons: impl Iterator<Item = &'a (String, String)>) -> Vec<String> {
+    let mut grouped: Vec<(&str, &str, usize)> = Vec::new();
+    for (phase, reason) in reasons {
+        match grouped.iter_mut().find(|g| g.1 == reason) {
+            Some(group) => group.2 += 1,
+            None => grouped.push((phase, reason, 1)),
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(phase, reason, n)| match n {
+            1 => format!("{phase}: {reason}"),
+            _ => format!("{phase} (+{} more): {reason}", n - 1),
+        })
+        .collect()
+}
+
+/// R13: the accepted paths nobody asked for (repeats counted).
+pub fn missing_from(accepted: &[PathBuf], wanted: &[PathBuf]) -> Vec<PathBuf> {
+    missing(accepted, wanted)
 }
 
 /// The wanted paths not among the accepted ones, counting repeats (the same
@@ -221,18 +281,86 @@ mod tests {
     fn half_the_models_is_incomplete() {
         let mut m = Measure::new(paths(&["valid.glb", "Bad_Truncated.glb"]));
         m.refusals.push("Bad_Truncated.glb: truncated".into());
-        let wanted = m.paths.clone();
-        m.check_models("load", &wanted, &paths(&["valid.glb"]));
+        m.check_models("load", &paths(&["valid.glb"]));
         assert_eq!(m.finish(true), Status::Incomplete);
     }
 
     #[test]
     fn all_models_and_all_phases_pass() {
         let mut m = Measure::new(paths(&["a.glb", "b.glb"]));
-        let wanted = m.paths.clone();
-        m.check_models("load", &wanted, &wanted.clone());
+        m.check_models("load", &paths(&["b.glb", "a.glb"]));
         assert_eq!(m.finish(true), Status::Passed);
         assert_eq!(Measure::new(paths(&["a.glb"])).finish(true), Status::Failed);
+    }
+
+    /// R13: the reference is the requested list (repeats counted), checked
+    /// both ways, every time — not the models before a round.
+    #[test]
+    fn the_composition_is_checked_both_ways_against_the_request() {
+        assert_eq!(
+            missing_from(
+                &paths(&["a.glb", "a.glb", "b.glb", "c.glb"]),
+                &paths(&["a.glb", "a.glb", "b.glb"])
+            ),
+            paths(&["c.glb"])
+        );
+        // An extra model C: not a pass for another composition.
+        let mut m = Measure::new(paths(&["a.glb", "b.glb"]));
+        m.check_models("load", &paths(&["a.glb", "b.glb", "c.glb"]));
+        assert_eq!(m.finish(true), Status::Incomplete);
+        // [A, A, B]: both copies of A are needed.
+        let mut m = Measure::new(paths(&["a.glb", "a.glb", "b.glb"]));
+        m.check_models("load", &paths(&["a.glb", "a.glb", "b.glb"]));
+        m.check_models("round1", &paths(&["a.glb", "b.glb"]));
+        assert_eq!(m.finish(true), Status::Incomplete);
+        // A round that loses a model stays Incomplete even if a later round
+        // has the same reduced set again.
+        let mut m = Measure::new(paths(&["a.glb", "b.glb"]));
+        m.check_models("load", &paths(&["a.glb", "b.glb"]));
+        m.check_models("round1", &paths(&["a.glb"]));
+        m.check_models("round2", &paths(&["a.glb"]));
+        assert_eq!(m.finish(true), Status::Incomplete);
+    }
+
+    /// R13: every end — passed, closed early, timed out — writes exactly
+    /// one result line; an early close is Incomplete.
+    #[test]
+    fn every_end_has_one_result_and_an_early_close_is_incomplete() {
+        let mut m = Measure::new(paths(&["a.glb", "b.glb"]));
+        assert_eq!(m.abort("closed"), Status::Incomplete);
+        assert_eq!(m.finish(true), Status::Incomplete, "the first result stays");
+        assert_eq!(m.results, 1);
+        // A finished measurement keeps its result when the window closes.
+        let mut m = Measure::new(paths(&["a.glb", "b.glb"]));
+        m.check_models("load", &paths(&["a.glb", "b.glb"]));
+        assert_eq!(m.finish(true), Status::Passed);
+        assert_eq!(m.abort("closed"), Status::Passed);
+        assert_eq!(m.results, 1);
+    }
+
+    #[test]
+    fn the_same_reason_is_written_once() {
+        let list = [
+            ("load".to_owned(), "1/2".to_owned()),
+            ("round1".to_owned(), "1/2".to_owned()),
+            ("stage9".to_owned(), "timeout".to_owned()),
+        ];
+        assert_eq!(
+            summary(list.iter()),
+            ["load (+1 more): 1/2", "stage9: timeout"]
+        );
+    }
+
+    /// R13: the timeout with a controlled clock.
+    #[test]
+    fn the_timeout_ends_the_measurement_as_incomplete() {
+        let mut m = Measure::new(paths(&["a.glb", "b.glb"]));
+        let start = m.started;
+        assert!(!m.check_timeout(start + std::time::Duration::from_secs(TIMEOUT_SECONDS)));
+        assert_eq!(m.status, Status::Running);
+        assert!(m.check_timeout(start + std::time::Duration::from_secs(TIMEOUT_SECONDS + 1)));
+        assert_eq!(m.status, Status::Incomplete);
+        assert_eq!(m.results, 1);
     }
 
     #[test]

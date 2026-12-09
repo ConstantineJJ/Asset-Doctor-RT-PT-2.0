@@ -411,6 +411,11 @@ impl App {
         if self.closed {
             return;
         }
+        // R13: closing before the measurement ended is Incomplete (one
+        // result line, a non-zero exit).
+        if let Some(m) = self.measure.as_mut() {
+            self.measure_status = Some(m.abort("closed before the measurement ended"));
+        }
         self.save_view_settings(true);
         self.closed = true;
         self.imports.cancel();
@@ -1074,12 +1079,7 @@ impl App {
             m.finish(false);
             return true;
         }
-        if m.started.elapsed().as_secs() > measure::TIMEOUT_SECONDS {
-            m.incomplete(
-                &format!("stage{}", m.stage),
-                format!("timeout after {} s", measure::TIMEOUT_SECONDS),
-            );
-            m.finish(false);
+        if m.check_timeout(now) {
             return true;
         }
         let phases = measure::PHASES.len();
@@ -1097,8 +1097,7 @@ impl App {
                     self.compare.count(),
                     m.phase_started.elapsed().as_secs_f32()
                 );
-                let wanted = m.paths.clone();
-                m.check_models("load", &wanted, &self.compare_paths());
+                m.check_models("load", &self.compare_paths());
                 let started = Instant::now();
                 for slot in 0..compare::SLOTS {
                     if let Some(asset) = self.slot_asset(slot) {
@@ -1158,8 +1157,12 @@ impl App {
                     m.pose_ms.clear();
                     m.redraw_ms.clear();
                     m.view_ms.clear();
+                    // R13: the composition at the phase's start (a model
+                    // dropped or removed meanwhile changes what is timed).
+                    m.check_models(&format!("{name}_start"), &self.compare_paths());
                     m.stage += 1;
                 } else if m.durations.len() >= measure::WARMUP + measure::FRAMES {
+                    m.check_models(&format!("{name}_end"), &self.compare_paths());
                     let mut times: Vec<f32> = m.durations[measure::WARMUP..].to_vec();
                     let average = times.iter().sum::<f32>() / times.len() as f32;
                     times.sort_by(f32::total_cmp);
@@ -1208,7 +1211,6 @@ impl App {
                     return true;
                 }
                 let phase = format!("round{}", m.round + 1);
-                m.before = self.compare_paths();
                 let slots: Vec<usize> = (0..compare::SLOTS)
                     .filter(|&s| self.compare.slots[s].is_some())
                     .take(5)
@@ -1235,8 +1237,9 @@ impl App {
             {
                 m.round += 1;
                 let phase = format!("round{}", m.round);
-                let before = std::mem::take(&mut m.before);
-                m.check_models(&phase, &before, &self.compare_paths());
+                // R13: against the requested files, not the models
+                // before the round.
+                m.check_models(&phase, &self.compare_paths());
                 self.measure_memory(&format!("{phase}_added"));
                 m.stage -= 1;
             }
@@ -7049,8 +7052,12 @@ fn run() -> GpuResult<()> {
     if let Some(error) = app.error {
         return Err(error.into());
     }
-    // R3: automation reads a measurement that did not pass as a failure.
-    if let Some(status) = app.measure_status
+    // R3/R13: automation reads a measurement that did not pass — or never
+    // wrote its result — as a failure.
+    let status = app
+        .measure_status
+        .or(app.measure.as_ref().map(|_| measure::Status::Incomplete));
+    if let Some(status) = status
         && status != measure::Status::Passed
     {
         return Err(format!("Compare measurement result: {status:?}").into());
