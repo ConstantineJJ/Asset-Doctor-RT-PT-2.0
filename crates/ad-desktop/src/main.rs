@@ -3973,7 +3973,14 @@ impl App {
             A::ToggleModelGizmo => self.ui.model_gizmo_on = !self.ui.model_gizmo_on,
             A::ToggleOutline => self.ui.outline_on = !self.ui.outline_on,
             A::DeleteObject => self.delete_selected(),
-            A::ToggleLeftPanel => self.ui.show_tree = !self.ui.show_tree,
+            // ADR-0075: Q hides the left block of the mode on screen.
+            A::ToggleLeftPanel => {
+                if self.ui.mode() == viewer_ui::Mode::Rig {
+                    self.ui.show_skeleton = !self.ui.show_skeleton;
+                } else {
+                    self.ui.show_tree = !self.ui.show_tree;
+                }
+            }
             A::ToggleSkeleton => {
                 self.ui.skeleton_on = !self.ui.skeleton_on;
                 self.ui.set_status(
@@ -4758,6 +4765,9 @@ impl App {
     /// shown, a clip chosen and paused, a joint with TRS channels.
     fn joint_gizmo(&self, width: u32, height: u32) -> Option<joint_gizmo::JointGizmo> {
         let controls = self.playback.controls;
+        if self.ui.mode() == viewer_ui::Mode::Rig {
+            return self.rest_gizmo(width, height);
+        }
         if self.ui.mode() != viewer_ui::Mode::Animation || !self.ui.skeleton_on || controls.playing
         {
             return None;
@@ -4830,6 +4840,57 @@ impl App {
             glam::Vec2::new(width.max(1) as f32, height.max(1) as f32),
             |p| camera.project(p.to_array(), width, height),
         )
+    }
+    /// ADR-0075 step 2: the Rig mode's gizmo on the selected skin joint at
+    /// rest — arrows and planes move its rest position (RIG-03).
+    fn rest_gizmo(&self, width: u32, height: u32) -> Option<joint_gizmo::JointGizmo> {
+        if !self.ui.skeleton_on {
+            return None;
+        }
+        let asset = self.current.as_ref()?;
+        let document = asset.document();
+        let id = document.id().0;
+        let node = self
+            .ui
+            .context
+            .data(|d| d.get_temp::<ad_document::NodeId>(viewer_ui::skeleton_ui::joint_id(id)))?;
+        let rig = document.rig()?;
+        if !rig.skins.iter().any(|skin| skin.joints.contains(&node)) {
+            return None;
+        }
+        let rest = document.rest_transform(node)?;
+        let worlds = document
+            .view()
+            .node_worlds(None, &ad_document::Cancellation::default())
+            .ok()?;
+        let world = glam::Mat4::from_cols_array_2d(&(*worlds.get(node.0)?)?);
+        let parent = document
+            .nodes()
+            .iter()
+            .position(|n| n.children.contains(&node))
+            .map_or_else(
+                || Some(document.placement().matrix()),
+                |p| worlds[p].map(|m| glam::Mat4::from_cols_array_2d(&m)),
+            )?;
+        let camera = &self.camera;
+        let mut gizmo = joint_gizmo::build(
+            id,
+            node,
+            0,
+            0.,
+            world,
+            parent,
+            rest.rotation,
+            rest.translation,
+            self.ui.joint_local_axes,
+            joint_gizmo::RADIUS_PX * self.ui.joint_gizmo_size,
+            None,
+            glam::Vec3::from_array(camera.view_direction()),
+            glam::Vec2::new(width.max(1) as f32, height.max(1) as f32),
+            |p| camera.project(p.to_array(), width, height),
+        )?;
+        gizmo.rest = true;
+        Some(gizmo)
     }
     /// Point lamp frame: model centre and radius (half the box diagonal).
     fn lamp_frame(&self) -> Option<([f32; 3], f32)> {

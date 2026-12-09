@@ -31,6 +31,12 @@ pub fn joint_id(document: u64) -> egui::Id {
     egui::Id::new(("rig_joint", document))
 }
 /// The node the Rigging key editor works on (set for animatable joints).
+/// ADR-0075 step 2: «Дочерние остаются» of the Rig bar (same id as the
+/// joint card's choice, `rig_ui::hold_id`).
+pub fn rest_hold_id(document: u64) -> egui::Id {
+    egui::Id::new(("joint_hold", document))
+}
+
 pub fn animation_node_id(document: u64) -> egui::Id {
     egui::Id::new(("animation_node", document))
 }
@@ -300,14 +306,23 @@ impl ViewerUi {
         let painter = root.painter().with_clip_rect(scene);
         let pointer = context.pointer_hover_pos();
         let centre = at(gizmo.center);
-        let twist_ring: Vec<Option<egui::Pos2>> =
+        // ADR-0075 step 2: the rest-pose gizmo only moves (RIG-03 keeps the
+        // joint's rotation and scale): no rings, no twist.
+        let twist_ring: Vec<Option<egui::Pos2>> = if gizmo.rest {
+            Vec::new()
+        } else {
             gizmo.twist.as_ref().map_or_else(Vec::new, |(_, ring, _)| {
                 ring.iter().map(|p| p.map(at)).collect()
-            });
-        let rings = gizmo
-            .rings
-            .clone()
-            .map(|ring| ring.into_iter().map(|p| p.map(at)).collect::<Vec<_>>());
+            })
+        };
+        let rings = if gizmo.rest {
+            [Vec::new(), Vec::new(), Vec::new()]
+        } else {
+            gizmo
+                .rings
+                .clone()
+                .map(|ring| ring.into_iter().map(|p| p.map(at)).collect::<Vec<_>>())
+        };
         let tips = gizmo.arrows.map(|t| t.map(at));
         let planes = gizmo.planes.map(|q| {
             let [a, b, c, d] = q;
@@ -416,6 +431,34 @@ impl ViewerUi {
             }
         }
         painter.circle_filled(centre, 4., Color32::WHITE);
+        // ADR-0075 step 2: while a rest move is dragged, the joint's new
+        // place (the gizmo's world axes and their screen steps).
+        if gizmo.rest
+            && let Some((JointHandle::Arrow(_) | JointHandle::Plane(_), _, value)) = self.joint_drag
+        {
+            let parent = glam::Mat4::from_cols_array_2d(&gizmo.parent_inverse).inverse();
+            let moved = parent.transform_vector3(
+                glam::Vec3::new(value[0], value[1], value[2])
+                    - glam::Vec3::from_array(gizmo.translation),
+            );
+            let mut step = [0f32; 2];
+            for axis in 0..3 {
+                let along = moved.dot(glam::Vec3::from_array(gizmo.axes[axis]));
+                step[0] += along * gizmo.per_unit[axis][0];
+                step[1] += along * gizmo.per_unit[axis][1];
+            }
+            let ghost = at([gizmo.center[0] + step[0], gizmo.center[1] + step[1]]);
+            painter.line_segment(
+                [centre, ghost],
+                egui::Stroke::new(1.5, Color32::from_rgb(255, 214, 102)),
+            );
+            painter.circle_stroke(
+                ghost,
+                7.,
+                egui::Stroke::new(2., Color32::from_rgb(255, 214, 102)),
+            );
+            painter.circle_filled(ghost, 3., Color32::from_rgb(255, 214, 102));
+        }
         self.pointer_on_gizmo |= hot.is_some();
         // One grab area for the whole gizmo, shown every frame: a new area
         // is invisible in its first frame and would miss a quick press.
@@ -505,11 +548,15 @@ impl ViewerUi {
                 };
                 if let Some((kind, value)) = update {
                     self.joint_drag = Some((handle, start, value));
-                    actions.animation_preview = Some(Some(ChannelValue {
-                        node: gizmo.node,
-                        kind,
-                        value,
-                    }));
+                    // A rest move is shown by the gizmo's ghost (below); the
+                    // mesh stays at rest (RIG-03 rebinds it).
+                    if !gizmo.rest {
+                        actions.animation_preview = Some(Some(ChannelValue {
+                            node: gizmo.node,
+                            kind,
+                            value,
+                        }));
+                    }
                 }
             }
             if response.drag_stopped_by(egui::PointerButton::Primary)
@@ -521,6 +568,19 @@ impl ViewerUi {
                     JointHandle::Ring(_) | JointHandle::Twist => TrackKind::Rotation,
                     JointHandle::Arrow(_) | JointHandle::Plane(_) => TrackKind::Translation,
                 };
+                if gizmo.rest {
+                    // ADR-0075 step 2: one rest-pose edit, as the joint card
+                    // writes it, with the bar's «Дочерние остаются».
+                    let hold = context
+                        .data(|d| d.get_temp::<bool>(rest_hold_id(gizmo.document)))
+                        .unwrap_or(false);
+                    actions.joint_edit = Some(ad_document::JointEdit::Rest {
+                        node: gizmo.node,
+                        translation: [value[0], value[1], value[2]],
+                        hold,
+                    });
+                    return;
+                }
                 actions.animation_key = Some(AnimationKey {
                     clip: gizmo.clip,
                     time: gizmo.time,
@@ -531,6 +591,10 @@ impl ViewerUi {
                     },
                     remove: false,
                 });
+            }
+            if gizmo.rest {
+                response.hint("Тяните стрелку или квадрат — сдвинуть сустав в позе покоя; отпускание — одна правка (Undo отменит). Меш остаётся на месте, суставы перепривязываются");
+                return;
             }
             response.hint(match handle {
                 JointHandle::Ring(0) => "Тяните по красному кольцу — поворот сустава вокруг X. Чем дальше мышь от центра, тем точнее; угол виден у курсора. Отпускание — ключ в текущем времени",

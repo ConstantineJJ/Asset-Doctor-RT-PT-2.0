@@ -419,6 +419,10 @@ pub struct ViewerUi {
     pub context: egui::Context,
     input: Option<egui_winit::State>,
     pub show_tree: bool,
+    /// ADR-0075 step 2: the Rig mode's left block (the skeleton), shown by
+    /// default; Q hides it in Rig as it hides the Work-Tree in Basic.
+    pub show_skeleton: bool,
+    skeleton_rect: egui::Rect,
     pub show_summary: bool,
     pub textures: bool,
     pub mr_maps: bool,
@@ -571,6 +575,8 @@ pub struct ViewerUi {
     /// The playback bar and the corner buttons (view, Undo/Redo) as drawn
     /// last frame: the bar keeps clear of the corner.
     bar_rect: egui::Rect,
+    /// ADR-0075 step 2: the Rig mode's bottom block.
+    rig_bar_rect: egui::Rect,
     corner_rect: egui::Rect,
     pub placement: ad_document::Placement,
     /// Numeric fields being edited (None: they follow the model).
@@ -718,6 +724,8 @@ impl Default for ViewerUi {
             context,
             input: None,
             show_tree: false,
+            show_skeleton: true,
+            skeleton_rect: egui::Rect::NOTHING,
             show_summary: true,
             textures: true,
             mr_maps: true,
@@ -820,6 +828,7 @@ impl Default for ViewerUi {
             #[cfg(test)]
             play_rect: egui::Rect::NOTHING,
             bar_rect: egui::Rect::NOTHING,
+            rig_bar_rect: egui::Rect::NOTHING,
             ui_scale: 1.,
             applied_scale: 1.,
             autoplay: true,
@@ -1941,6 +1950,20 @@ impl ViewerUi {
             if self.show_tree && mode==Mode::Basic {
                 self.work_tree_panel(root);
             }
+            // ADR-0075 step 2: the Rig mode's left block is the skeleton.
+            self.skeleton_rect=egui::Rect::NOTHING;
+            if self.show_skeleton && mode==Mode::Rig {
+                let panel=egui::Panel::left("skeleton_panel")
+                    .default_size(330.)
+                    .min_size(260.)
+                    .max_size(570.)
+                    .show(root, |ui| {
+                        ui.add_space(4.);
+                        let controls=self.playback;
+                        rig_ui::skeleton_panel(ui,asset,controls,&mut actions);
+                    });
+                self.skeleton_rect=panel.response.rect;
+            }
             if self.show_summary && width>=680. && basic {
                 self.right_panel(root,asset,loading,&mut actions);
             }
@@ -1970,7 +1993,7 @@ impl ViewerUi {
                     self.root_path_ui(root,&path);
                     self.root_path_uv=Some(path);
                 }
-                if mode==Mode::Animation && asset.is_some() && let Some(gizmo)=self.joint_gizmo.take() {
+                if matches!(mode,Mode::Rig|Mode::Animation) && asset.is_some() && let Some(gizmo)=self.joint_gizmo.take() {
                     self.joint_gizmo_ui(&context,root,&gizmo,&mut actions);
                     self.joint_gizmo=Some(gizmo);
                 } else {
@@ -2005,6 +2028,11 @@ impl ViewerUi {
                         self.playback_bar(&context,asset,&mut actions);
                     } else {
                         self.bar_rect=egui::Rect::NOTHING;
+                    }
+                    if mode==Mode::Rig {
+                        self.rig_bar(&context,asset);
+                    } else {
+                        self.rig_bar_rect=egui::Rect::NOTHING;
                     }
                     self.compare_button(&context,&mut actions);
                 } else {
@@ -4179,6 +4207,108 @@ FORMAT=32-bit_rle_rgbe
         assert_eq!(key.channel.kind, TrackKind::Rotation);
         let (axis, angle) = glam::Quat::from_array(key.channel.value).to_axis_angle();
         assert!(angle > 0.3 && axis.z.abs() > 0.99, "{axis} {angle}");
+    }
+    /// ADR-0075 step 2: the Rig mode's gizmo moves the joint at rest —
+    /// arrows only (no rings, no twist), no key preview, one rest edit on
+    /// release with the bar's «Дочерние остаются».
+    #[test]
+    fn the_rig_gizmo_moves_a_joint_at_rest_with_one_edit() {
+        let mut ui = ViewerUi {
+            work: Mode::Rig,
+            ..Default::default()
+        };
+        let asset = fixture("Skin_Checker.glb");
+        let size = (1400., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let scene = ui.scene;
+        let mut gizmo = crate::joint_gizmo::build(
+            asset.document().id().0,
+            ad_document::NodeId(1),
+            0,
+            0.,
+            glam::Mat4::IDENTITY,
+            glam::Mat4::IDENTITY,
+            glam::Quat::IDENTITY.to_array(),
+            [0.5, 0., 0.],
+            false,
+            crate::joint_gizmo::RADIUS_PX,
+            Some(glam::Vec3::Z),
+            glam::Vec3::NEG_Z,
+            glam::Vec2::new(scene.width(), scene.height()),
+            |p: glam::Vec3| Some([0.5 + p.x * 0.05, 0.5 - p.y * 0.05]),
+        )
+        .unwrap();
+        gizmo.rest = true;
+        let at = |p: [f32; 2]| scene.min + egui::vec2(p[0] * scene.width(), p[1] * scene.height());
+        ui.context.data_mut(|d| {
+            d.insert_temp(skeleton_ui::rest_hold_id(asset.document().id().0), true);
+        });
+        ui.joint_gizmo = Some(gizmo.clone());
+        warm(&mut ui, Some(&asset), size);
+        // A ring point is not a handle at rest.
+        let ring = at(gizmo.rings[2][0].unwrap());
+        for _ in 0..2 {
+            let mut input = raw(size.0, size.1);
+            input.events = vec![egui::Event::PointerMoved(ring)];
+            let (out, _, _) = ui.layout(input, Some(&asset), false);
+            out.drop_without_applying_deltas();
+        }
+        assert!(!ui.pointer_on_gizmo, "no rings at rest");
+        let tip = at(gizmo.arrows[1].unwrap());
+        let steps = drag(&mut ui, Some(&asset), tip, egui::vec2(0., -60.), size);
+        assert!(
+            steps
+                .iter()
+                .all(|a| a.animation_preview.is_none() && a.animation_key.is_none())
+        );
+        let edit = steps
+            .iter()
+            .find_map(|a| a.joint_edit.clone())
+            .expect("a rest edit");
+        let ad_document::JointEdit::Rest {
+            node,
+            translation,
+            hold,
+        } = edit
+        else {
+            panic!("{edit:?}");
+        };
+        assert_eq!(node, ad_document::NodeId(1));
+        assert!(hold, "the bar's choice");
+        assert!(
+            translation[1] > 0. && (translation[0] - 0.5).abs() < 1e-4,
+            "{translation:?}"
+        );
+    }
+    /// ADR-0075 step 2: Rig has the skeleton on the left and its bar at the
+    /// bottom; the other modes have neither.
+    #[test]
+    fn the_rig_mode_has_the_skeleton_left_and_its_bar_below() {
+        let asset = fixture("Skin_Checker.glb");
+        for mode in [Mode::Basic, Mode::Rig, Mode::Animation] {
+            let mut ui = ViewerUi {
+                work: mode,
+                ..Default::default()
+            };
+            warm(&mut ui, Some(&asset), (1600., 1000.));
+            let (out, _, _) = ui.layout(raw(1600., 1000.), Some(&asset), false);
+            let text = format!("{:?}", out.shapes);
+            out.drop_without_applying_deltas();
+            let rig = mode == Mode::Rig;
+            assert_eq!(ui.rig_bar_rect.is_positive(), rig, "{mode:?}: bar");
+            assert_eq!(text.contains("Дочерние остаются"), rig, "{mode:?}");
+            assert_eq!(ui.skeleton_rect.is_positive(), rig, "{mode:?}: left block");
+            if rig {
+                assert!(
+                    ui.rig_bar_rect.left() > ui.scene.left(),
+                    "inside the viewport"
+                );
+                assert!(
+                    ui.skeleton_rect.right() <= ui.scene.left() + 1.,
+                    "left of the viewport"
+                );
+            }
+        }
     }
     #[test]
     fn lamp_gizmo_captures_the_pointer_and_reports_drags() {

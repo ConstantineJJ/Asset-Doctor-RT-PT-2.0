@@ -125,6 +125,24 @@ fn skeleton_bytes(
     nodes + skins + bases * 48 + renamed * 32
 }
 
+/// An inverse bind computed from affine matrices is affine; float error
+/// leaves its bottom row near (0, 0, 0, 1), which the file and the import
+/// require exactly (owner 2026-12-09: rest moves of 23 of 78 joints of a
+/// Tripo robot were refused on read-back).
+fn affine(mut m: glam::Mat4) -> glam::Mat4 {
+    m.x_axis.w = 0.;
+    m.y_axis.w = 0.;
+    m.z_axis.w = 0.;
+    m.w_axis.w = 1.;
+    m
+}
+
+/// RIG-03: the inverse bind of a joint whose rest world moved from `old`
+/// to `new`, so the mesh stays where it was at rest.
+fn rebound(new: glam::Mat4, old: glam::Mat4, bind: glam::Mat4) -> glam::Mat4 {
+    affine(new.inverse() * old * bind)
+}
+
 fn refused(message: &str) -> AssetError {
     AssetError::new(ErrorCode::Unsupported, message.to_string())
 }
@@ -221,7 +239,7 @@ impl AssetDocument {
                     }
                     report.unused_joints.push(skin.joints.len());
                     skin.joints.push(NodeId(index));
-                    skin.inverse_bind.push(bind.to_cols_array_2d());
+                    skin.inverse_bind.push(affine(bind).to_cols_array_2d());
                     joined = true;
                 }
                 if !joined {
@@ -806,7 +824,11 @@ fn rest_joint(
                 continue;
             };
             let new = world(nodes, joint.0);
-            let bind = new.inverse() * *old * Mat4::from_cols_array_2d(&skin.inverse_bind[slot]);
+            let bind = rebound(
+                new,
+                *old,
+                Mat4::from_cols_array_2d(&skin.inverse_bind[slot]),
+            );
             if !bind.is_finite() || bind.determinant() == 0. {
                 return Err(refused("Перепривязка дала вырожденную матрицу"));
             }
@@ -1025,4 +1047,36 @@ pub(crate) fn valid_skeleton(document: &AssetDocument, skeleton: &Skeleton) -> A
         return Err(bad());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rebind_tests {
+    use super::*;
+    /// Owner 2026-12-09: a Tripo robot's root (a near half turn with the
+    /// axes swapped) moved 1 cm at rest; the rebind's bottom row must stay
+    /// exactly (0, 0, 0, 1) — the file and the import require it.
+    #[test]
+    fn a_rebind_keeps_the_bottom_row_exact() {
+        // Rest world and inverse bind of the robot's L_Thigh (from the file).
+        let old = glam::Mat4::from_cols_array_2d(&[
+            [0.017_576_016, -0.014_713_819, 0.999_737_1, 0.],
+            [0.175_764_86, -0.984_275_94, -0.017_575_99, 0.],
+            [0.984_275_76, 0.176_026_58, -0.014_713_237, 0.],
+            [0.044_899_683, 0.489_995_03, -0.001_952_029_5, 1.],
+        ]);
+        let bind = glam::Mat4::from_cols_array_2d(&[
+            [0.017_576_298, 0.175_764_8, 0.984_275_16, -0.],
+            [-0.014_713_885, -0.984_274_74, 0.176_025_96, 0.],
+            [0.999_737_3, -0.017_576_417, -0.014_714_436, -0.],
+            [0.008_372_109, 0.474_363_9, -0.130_474_18, 1.],
+        ]);
+        let mut new = old;
+        new.w_axis.x += 0.01;
+        let m = rebound(new, old, bind);
+        assert_eq!(
+            [m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w],
+            [0., 0., 0., 1.]
+        );
+        assert!((new * m).abs_diff_eq(old * bind, 1e-5));
+    }
 }

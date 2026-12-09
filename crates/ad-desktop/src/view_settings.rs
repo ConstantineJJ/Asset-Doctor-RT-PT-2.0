@@ -119,6 +119,8 @@ impl ViewerUi {
                 "mode": self.work.key(),
                 "health_page": if self.health_page == HealthPage::Repair { "repair" } else { "analysis" },
                 "tree": self.show_tree,
+                // ADR-0075 step 2: the Rig mode's skeleton block.
+                "skeleton": self.show_skeleton,
             },
         })
     }
@@ -405,6 +407,9 @@ impl ViewerUi {
         if let Some(layout) = value.get("layout") {
             flag(layout, "right_block", &mut self.show_summary, &mut bad);
             flag(layout, "tree", &mut self.show_tree, &mut bad);
+            if layout.get("skeleton").is_some() {
+                flag(layout, "skeleton", &mut self.show_skeleton, &mut bad);
+            }
             match layout.get("tab").and_then(Value::as_str) {
                 Some("info") => self.tab = Tab::Info,
                 // ADR-0075: the old Rigging tab opens the Rig mode.

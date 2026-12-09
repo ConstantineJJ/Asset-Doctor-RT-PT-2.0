@@ -401,3 +401,52 @@ fn a_placed_joint_root_keeps_its_edited_rest_pose() {
     same_worlds(&before, &after, placement.matrix());
     same_worlds(&after, &poses(&save(&doc)), Mat4::IDENTITY);
 }
+
+/// Owner 2026-12-09 (rest moves refused on a Tripo robot): every joint of a
+/// skeleton turned through its root (ADR-0074) moves at rest, the inverse
+/// binds keep an exact bottom row and the copy reads back. The float case
+/// itself is pinned by `joint_edit::a_rebind_keeps_the_bottom_row_exact`.
+#[test]
+fn rest_moves_under_a_turned_skeleton_save_and_read_back() {
+    let cancel = Cancellation::default();
+    for source in [NORMALS, OBJECTS] {
+        let mut doc = open(source);
+        let joints = doc.rig().unwrap().skins[0].joints.clone();
+        let root = joints[0];
+        // Turn the skeleton root by an odd angle (ADR-0074 keyed move).
+        let local = Mat4::from_cols_array_2d(&doc.node_edits().local(&doc, root));
+        // Turned and scaled like a centimetre armature.
+        // A Tripo robot's root (owner 2026-12-09): nearly a half turn with
+        // the axes swapped.
+        let turn = Mat4::from_cols_array_2d(&[
+            [-0.998_415_1, -0.023_026_835, -0.051_397_163, 0.],
+            [-0.051_901_504, 0.021_873_055, 0.998_412_6, 0.],
+            [-0.021_866_025, 0.999_495_9, -0.023_033_567, 0.],
+            [0., 0., 0., 1.],
+        ]);
+        let op = NodeOp::Local(root, (turn * local).to_cols_array_2d());
+        let plan = doc.prepare_node_op(doc.tag(), op, &cancel).unwrap();
+        apply(&mut doc, plan);
+        for joint in joints {
+            let rest = doc.rest_transform(joint).unwrap();
+            let edit = ad_document::JointEdit::Rest {
+                node: joint,
+                translation: [
+                    rest.translation[0] + 0.0137,
+                    rest.translation[1] - 0.0291,
+                    rest.translation[2] + 0.0071,
+                ],
+                hold: false,
+            };
+            let plan = doc.prepare_joint_edit(doc.tag(), &edit, &cancel).unwrap();
+            apply(&mut doc, plan);
+            for bind in &doc.rig().unwrap().skins[0].inverse_bind {
+                assert_eq!(
+                    [bind[0][3], bind[1][3], bind[2][3], bind[3][3]],
+                    [0., 0., 0., 1.]
+                );
+            }
+        }
+        save(&doc);
+    }
+}

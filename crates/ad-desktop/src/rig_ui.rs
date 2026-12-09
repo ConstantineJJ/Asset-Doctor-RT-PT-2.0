@@ -434,16 +434,16 @@ fn form(id: egui::Id) -> egui::Grid {
 fn rig_section(
     ui: &mut egui::Ui,
     document: &AssetDocument,
-    controls: Controls,
+    _controls: Controls,
     fit: &mut crate::joint_fit::FitState,
     morph: Option<&ad_document::MorphPreview>,
     actions: &mut Actions,
 ) {
     morph_card(ui, document, morph, actions);
-    let Some(rig) = document.rig() else {
+    if document.rig().is_none() {
         ui.label("У этой модели нет скина.");
         return;
-    };
+    }
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Скин и веса").strong());
         if rig_changed(document) {
@@ -452,7 +452,36 @@ fn rig_section(
             });
         }
     });
-    let selector_id = ui.id().with(("skin", document.id().0));
+    ui.weak("Суставы — в левой панели «Скелет» и во вьюпорте; ПКМ — меню.");
+    ui.add_space(6.);
+    egui::ScrollArea::vertical()
+        .id_salt(("rig_cards", document.id().0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            joint_card(ui, document, actions);
+            ui.add_space(6.);
+            fit_card(ui, document, fit, actions);
+        });
+}
+
+/// ADR-0075 step 2: the Rig mode's left block — the skin, its numbers and
+/// the joint hierarchy (selection is shared with the viewport).
+pub(super) fn skeleton_panel(
+    ui: &mut egui::Ui,
+    asset: Option<&PreparedAsset>,
+    controls: Controls,
+    actions: &mut Actions,
+) {
+    ui.strong("Скелет");
+    let Some(document) = asset.map(PreparedAsset::document) else {
+        ui.weak("Откройте GLB со скином.");
+        return;
+    };
+    let Some(rig) = document.rig() else {
+        ui.weak("У этой модели нет скина.");
+        return;
+    };
+    let selector_id = egui::Id::new(("rig_skin", document.id().0));
     let mut selected = ui
         .ctx()
         .data(|data| data.get_temp::<usize>(selector_id))
@@ -473,7 +502,6 @@ fn rig_section(
     selected = accent::wheel_choice(ui, &combo, selected, rig.skins.len());
     ui.ctx()
         .data_mut(|data| data.insert_temp(selector_id, selected));
-
     let skin = &rig.skins[selected];
     let report = &rig.reports[selected];
     ui.horizontal_wrapped(|ui| {
@@ -504,16 +532,10 @@ fn rig_section(
             pastel::PEACH,
         );
     }
-    ui.add_space(6.);
-    joint_card(ui, document, actions);
-    ui.add_space(6.);
-    fit_card(ui, document, fit, actions);
-    ui.add_space(6.);
     ui.separator();
-
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Суставы").strong());
-        ui.weak("· клик во вьюпорте тоже выбирает · ПКМ — меню");
+        ui.weak("· клик во вьюпорте тоже выбирает");
     });
     egui::ScrollArea::vertical()
         .id_salt((selector_id, selected))
@@ -1017,8 +1039,8 @@ struct JointDraft {
 }
 
 /// RIG-02: where the «Дочерние» choice is kept for this document.
-fn hold_id(document: &AssetDocument) -> egui::Id {
-    egui::Id::new(("joint_hold", document.id().0))
+pub(super) fn hold_id(document: &AssetDocument) -> egui::Id {
+    crate::viewer_ui::skeleton_ui::rest_hold_id(document.id().0)
 }
 
 /// World length of the bone from the parent node to `node` at rest.

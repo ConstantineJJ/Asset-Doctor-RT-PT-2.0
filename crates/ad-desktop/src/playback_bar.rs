@@ -30,6 +30,71 @@ enum Icon {
 }
 
 impl ViewerUi {
+    /// ADR-0075 step 2: the Rig mode's bottom block — what the joint gizmo
+    /// shows and how a rest move treats the children.
+    pub(super) fn rig_bar(&mut self, context: &egui::Context, asset: Option<&PreparedAsset>) {
+        let scene = self.scene;
+        let Some(document) = asset.map(PreparedAsset::document) else {
+            self.rig_bar_rect = Rect::NOTHING;
+            return;
+        };
+        if document.rig().is_none() || scene.width() < 420. || scene.height() < 200. {
+            self.rig_bar_rect = Rect::NOTHING;
+            return;
+        }
+        let corner = self.corner_rect;
+        let beside = if corner.is_positive() {
+            corner.left() - MARGIN
+        } else {
+            scene.right() - MARGIN
+        };
+        // Centred, left of the corner buttons, by last frame's width.
+        let half = (self.rig_bar_rect.width() / 2.).max(200.);
+        let x = scene
+            .center()
+            .x
+            .min(beside - half)
+            .max(scene.left() + MARGIN + half);
+        let hold_id = rig_ui::hold_id(document);
+        let mut hold = context
+            .data(|d| d.get_temp::<bool>(hold_id))
+            .unwrap_or(false);
+        let area = egui::Area::new(egui::Id::new("rig_bar"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(pos2(x, scene.bottom() - 10.))
+            .show(context, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(14, 16, 22, 236))
+                    .stroke(Stroke::new(
+                        1.,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                    ))
+                    .corner_radius(10.)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.skeleton_on, "Скелет")
+                                .hint("Показать скелет и гизмо сустава · Z");
+                            ui.separator();
+                            ui.checkbox(&mut self.joint_local_axes, "Локальные оси")
+                                .hint("Стрелки гизмо по осям сустава; выключено — по осям сцены");
+                            ui.add(
+                                egui::Slider::new(&mut self.joint_gizmo_size, 0.5..=2.)
+                                    .text("Размер")
+                                    .fixed_decimals(1),
+                            )
+                            .hint("Размер гизмо сустава");
+                            ui.separator();
+                            ui.checkbox(&mut hold, "Дочерние остаются")
+                                .hint("Сдвиг сустава в позе покоя не двигает его дочерние суставы (их положение в мире сохраняется); выключено — они идут следом");
+                        });
+                    });
+            });
+        context.data_mut(|d| d.insert_temp(hold_id, hold));
+        self.rig_bar_rect = area.response.rect;
+    }
+
     pub(super) fn playback_bar(
         &mut self,
         context: &egui::Context,
