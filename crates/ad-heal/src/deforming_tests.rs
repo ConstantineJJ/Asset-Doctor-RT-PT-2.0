@@ -46,15 +46,17 @@ fn triangle_repairs_on_a_deforming_model_keep_skin_clips_and_morphs() {
     assert_eq!(d.animation_clips().len(), 1);
     assert_eq!(count(d, ad_analysis::Code::DuplicateTriangle), 1);
     assert_eq!(count(d, ad_analysis::Code::ZeroArea), 1);
-    // Only the triangle repairs are open on this model.
-    assert!(RepairKind::DuplicateTriangles.allowed_on(d));
-    assert!(RepairKind::DegenerateTriangles.allowed_on(d));
+    // Triangle repairs (3a) and vertex repairs (3b) are open on this
+    // model; normals wait for 3c.
     for kind in [
+        RepairKind::DuplicateTriangles,
+        RepairKind::DegenerateTriangles,
         RepairKind::UnusedVertices,
         RepairKind::DuplicateVertices,
-        RepairKind::MissingNormals,
-        RepairKind::ZeroNormals,
     ] {
+        assert!(kind.allowed_on(d), "{kind:?} is open");
+    }
+    for kind in [RepairKind::MissingNormals, RepairKind::ZeroNormals] {
         assert!(!kind.allowed_on(d), "{kind:?} stays closed");
     }
     let original = d.primitives()[0].indices.clone();
@@ -141,8 +143,8 @@ fn a_deforming_model_still_refuses_vertex_edits() {
     let c = Cancellation::default();
     let d = open(Arc::from(SOURCE));
     let limits = ImportLimits::default();
-    // Normals and vertex remaps change vertex streams: closed until
-    // ADR-0070 §3b/§3c, with the read-only message.
+    // Normals change vertex streams: closed until ADR-0070 §3c, with the
+    // read-only message.
     let normals = vec![[0., 0., 1.]; 5];
     let error = d
         .prepare_normals(d.tag(), MeshId(0), normals, false, limits, &c)

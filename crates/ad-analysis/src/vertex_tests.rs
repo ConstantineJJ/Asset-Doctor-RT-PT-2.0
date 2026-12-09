@@ -61,7 +61,7 @@ fn g012_counts_later_vertices_equal_on_every_stream() {
     assert!(report.is_complete());
     // The shared ordering is exact: v1 < v3 is a tie broken by ordinal.
     let mesh = &doc.primitives()[0];
-    let streams = VertexStreams::new(mesh, None, None, MeshId(0)).unwrap();
+    let streams = VertexStreams::new(mesh, None, None).unwrap();
     assert!(streams.same(1, 3) && streams.same(1, 6));
     assert!(!streams.same(0, 4) && !streams.same(0, 5));
     assert_eq!(streams.order(1, 3), std::cmp::Ordering::Equal);

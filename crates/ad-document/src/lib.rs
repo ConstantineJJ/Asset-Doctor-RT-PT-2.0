@@ -204,6 +204,9 @@ pub struct AssetDocument {
     pristine: Option<Arc<joint_edit::Pristine>>,
     /// ADR-0065 morph targets (view-only).
     morphs: Option<Arc<morph::Morphs>>,
+    /// ADR-0070 3b: per primitive, the source vertex pairs [removed, kept]
+    /// merged by G012 so far (RIG-06 checks the file's influences of each).
+    merged: Vec<Option<Arc<[[u32; 2]]>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -425,8 +428,10 @@ impl AssetDocument {
             })?;
         vertex_maps.resize_with(parts.meshes.len(), || None);
         let normals_changed = vec![false; parts.meshes.len()];
+        let merged = vec![None; parts.meshes.len()];
         Ok(Self {
             normals_changed,
+            merged,
             placement: Placement::IDENTITY,
             node_edits: NodeEdits::default(),
             rig: None,
@@ -685,7 +690,7 @@ impl DocumentView<'_> {
                 }
                 Some((
                     palettes[skin].as_deref().expect("initialized skin palette"),
-                    rig.weights(mesh_id).expect("validated skin influences"),
+                    self.influences(mesh_id).expect("validated skin influences"),
                 ))
             } else {
                 None
@@ -693,7 +698,7 @@ impl DocumentView<'_> {
             // ADR-0065: the node's morph weights, when the primitive has
             // targets and any weight is not zero.
             let morph = document.morphs().and_then(|morphs| {
-                let primitive = morphs.primitive(mesh_id)?;
+                let primitive = self.morph(mesh_id)?;
                 let animated = weights
                     .and_then(|w| w.get(node_id.0))
                     .and_then(|w| w.as_deref());

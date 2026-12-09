@@ -47,6 +47,16 @@ impl RigInspection {
     /// weights may differ by 1e-6 (an export writes rewritten weights as
     /// floats and the import normalises them again).
     pub fn matches(&self, other: &Self, cancel: &Cancellation) -> AssetResult<bool> {
+        self.matches_with(other, |mesh| self.influences.get(mesh)?.as_deref(), cancel)
+    }
+    /// `matches` with this side's influences per primitive from `influences`
+    /// (ADR-0070 3b: a candidate view's own influences).
+    pub(crate) fn matches_with<'a>(
+        &'a self,
+        other: &Self,
+        influences: impl Fn(usize) -> Option<&'a [Influence]>,
+        cancel: &Cancellation,
+    ) -> AssetResult<bool> {
         if self.skins.len() != other.skins.len()
             || self.node_skins != other.node_skins
             || self.influences.len() != other.influences.len()
@@ -63,9 +73,9 @@ impl RigInspection {
                 return Ok(false);
             }
         }
-        for (a, b) in self.influences.iter().zip(other.influences.iter()) {
+        for (mesh, b) in other.influences.iter().enumerate() {
             cancel.check()?;
-            match (a, b) {
+            match (influences(mesh), b.as_deref()) {
                 (None, None) => {}
                 (Some(a), Some(b)) if a.len() == b.len() => {
                     for (a, b) in a.chunks(4096).zip(b.chunks(4096)) {

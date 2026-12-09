@@ -79,7 +79,7 @@ impl DocumentView<'_> {
                 let mesh = self.primitive(*mesh_id);
                 let skinned = rig.and_then(|rig| {
                     let skin = rig.skin_at(id)?;
-                    Some((skin, rig.weights(*mesh_id)?))
+                    Some((skin, self.influences(*mesh_id)?))
                 });
                 if let Some((skin, _)) = skinned {
                     skins[skin] = Some(palette_start[skin]);

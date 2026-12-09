@@ -32,11 +32,38 @@ pub struct RemovalPreview {
     pub before_vertices: usize,
     pub after_vertices: usize,
 }
+/// ADR-0070 3b: a primitive's deformation data that changes with its
+/// vertices — its skin influences, its morph targets and the source vertex
+/// pairs merged so far (RIG-06 maps the file's influences through them).
+pub(crate) struct Deform {
+    pub influences: Option<Arc<[crate::Influence]>>,
+    pub morph: Option<Arc<crate::MorphPrimitive>>,
+    pub merged: Option<Arc<[[u32; 2]]>>,
+}
+impl Deform {
+    pub(crate) fn bytes(&self) -> usize {
+        let influences = self.influences.as_ref().map_or(0, |v| v.len() * 24);
+        let morph = self.morph.as_ref().map_or(0, |m| {
+            m.targets
+                .iter()
+                .map(|t| t.positions.len() * 12 + t.normals.as_ref().map_or(0, |n| n.len() * 12))
+                .sum()
+        });
+        influences + morph + self.merged.as_ref().map_or(0, |m| m.len() * 8)
+    }
+}
+
 /// What a command publishes for its primitive: only new indices, or (ADR-0033)
-/// a complete replacement primitive with its source-vertex map.
+/// a complete replacement primitive with its source-vertex map (and, ADR-0070
+/// 3b, its deformation data when it has any).
 pub(crate) enum Alternate {
     Indices(Vec<u32>),
-    Primitive(Box<MeshPrimitive>, Option<Vec<u32>>, bool),
+    Primitive(
+        Box<MeshPrimitive>,
+        Option<Vec<u32>>,
+        bool,
+        Option<Box<Deform>>,
+    ),
     /// ADR-0041: the other model placement.
     Placement(crate::Placement),
     /// ADR-0048: the other object edit state.
@@ -49,8 +76,8 @@ impl Alternate {
     fn data(&self) -> CandidateData<'_> {
         match self {
             Self::Indices(v) => CandidateData::Indices(v),
-            Self::Primitive(p, map, normals) => {
-                CandidateData::Primitive(p, map.as_deref(), *normals)
+            Self::Primitive(p, map, normals, deform) => {
+                CandidateData::Primitive(p, map.as_deref(), *normals, deform.as_deref())
             }
             Self::Placement(p) => CandidateData::Placement(*p),
             Self::Nodes(e) => CandidateData::Nodes(e),
@@ -73,7 +100,8 @@ impl Alternate {
     fn retained(&self) -> AssetResult<usize> {
         match self {
             Self::Indices(v) => v.capacity().checked_mul(4).ok_or_else(budget),
-            Self::Primitive(p, map, _) => crate::vertices::primitive_bytes(p, map.as_ref()),
+            Self::Primitive(p, map, _, deform) => crate::vertices::primitive_bytes(p, map.as_ref())
+                .map(|b| b + deform.as_ref().map_or(0, |d| d.bytes())),
             Self::Placement(_) => Ok(std::mem::size_of::<crate::Placement>()),
             Self::Animation(clips) => {
                 Ok(clips.capacity() * std::mem::size_of::<Arc<crate::AnimationClip>>())
@@ -133,7 +161,7 @@ impl PreparedRemoval {
     /// identity. Index-only commands keep the current map.
     pub fn source_vertices_after<'a>(&'a self, document: &'a AssetDocument) -> Option<&'a [u32]> {
         match &self.replacement {
-            Some(Alternate::Primitive(_, map, _)) => map.as_deref(),
+            Some(Alternate::Primitive(_, map, ..)) => map.as_deref(),
             _ => document.source_vertices(self.preview.mesh),
         }
     }
@@ -451,10 +479,14 @@ impl AssetDocument {
         limits: ImportLimits,
         cancel: &Cancellation,
     ) -> AssetResult<StagedExchange<'a>> {
-        // ADR-0070 §3a: index exchanges are open to deforming documents.
+        // ADR-0070 §3a/§3b: index and vertex exchanges are open to deforming
+        // documents (an entry exists only if its edit was allowed when made).
         if !matches!(
             change.alternate,
-            Alternate::Animation(..) | Alternate::Skeleton(_) | Alternate::Indices(_)
+            Alternate::Animation(..)
+                | Alternate::Skeleton(_)
+                | Alternate::Indices(_)
+                | Alternate::Primitive(..)
         ) {
             self.require_editable()?;
         }
@@ -539,10 +571,20 @@ impl StagedExchange<'_> {
 fn swap_in(document: &mut AssetDocument, mesh: MeshId, alternate: &mut Alternate) {
     match alternate {
         Alternate::Indices(v) => std::mem::swap(&mut document.parts.meshes[mesh.0].indices, v),
-        Alternate::Primitive(p, map, normals) => {
+        Alternate::Primitive(p, map, normals, deform) => {
             std::mem::swap(&mut document.parts.meshes[mesh.0], &mut **p);
             std::mem::swap(&mut document.vertex_maps[mesh.0], map);
             std::mem::swap(&mut document.normals_changed[mesh.0], normals);
+            // ADR-0070 3b: influences, targets and merged pairs go with them.
+            if let Some(d) = deform.as_deref_mut() {
+                if let Some(rig) = document.rig.as_mut() {
+                    std::mem::swap(&mut rig.influences[mesh.0], &mut d.influences);
+                }
+                if let Some(morphs) = document.morphs.as_mut() {
+                    std::mem::swap(&mut Arc::make_mut(morphs).primitives[mesh.0], &mut d.morph);
+                }
+                std::mem::swap(&mut document.merged[mesh.0], &mut d.merged);
+            }
         }
         Alternate::Placement(p) => std::mem::swap(&mut document.placement, p),
         Alternate::Nodes(e) => std::mem::swap(&mut document.node_edits, &mut **e),

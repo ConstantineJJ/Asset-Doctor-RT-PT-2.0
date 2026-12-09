@@ -14,7 +14,7 @@ use crate::{
     AssetResult, Cancellation, Code, DocumentView, Element, LimitReason, Limits, MeshId, Report,
     Tally,
 };
-use ad_document::{AssetDocument, Influence, MeshPrimitive, MorphPrimitive, RigInspection};
+use ad_document::{AssetDocument, Influence, MeshPrimitive, MorphPrimitive};
 use std::cmp::Ordering;
 
 fn bits<const N: usize>(values: &[[f32; N]], i: u32) -> [u32; N] {
@@ -60,12 +60,10 @@ impl<'a> VertexStreams<'a> {
     /// be compared exactly.
     pub fn new(
         mesh: &'a MeshPrimitive,
-        rig: Option<&'a RigInspection>,
+        influences: Option<&'a [Influence]>,
         morph: Option<&'a MorphPrimitive>,
-        id: MeshId,
     ) -> Result<Self, StreamGap> {
         let n = mesh.positions.len();
-        let influences = rig.and_then(|r| r.influences(id));
         let fits = influences.is_none_or(|v| v.len() == n)
             && morph.is_none_or(|m| {
                 m.targets.iter().all(|t| {
@@ -87,12 +85,14 @@ impl<'a> VertexStreams<'a> {
     /// The document's own primitive `id` with its deformation data (None:
     /// no such primitive).
     pub fn of(document: &'a AssetDocument, id: MeshId) -> Option<Result<Self, StreamGap>> {
-        let mesh = document.primitives().get(id.0)?;
+        let view = document.view();
+        if id.0 >= view.primitives().len() {
+            return None;
+        }
         Some(Self::new(
-            mesh,
-            document.rig(),
-            document.morphs().and_then(|m| m.primitive(id)),
-            id,
+            view.primitive(id),
+            view.influences(id),
+            view.morph(id),
         ))
     }
     /// Total order over the bit patterns of every stream of two vertices:
@@ -148,14 +148,12 @@ pub(crate) fn analyze(
     limits: Limits,
     cancel: &Cancellation,
 ) -> AssetResult<()> {
-    let rig = view.rig();
-    let morphs = view.document().morphs();
     for (i, mesh) in view.primitives().iter().enumerate() {
         cancel.check()?;
         let id = MeshId(i);
         let n = mesh.positions.len();
-        let streams = match VertexStreams::new(mesh, rig, morphs.and_then(|m| m.primitive(id)), id)
-        {
+        // ADR-0070 3b: a candidate's own influences and targets.
+        let streams = match VertexStreams::new(mesh, view.influences(id), view.morph(id)) {
             Ok(streams) => streams,
             // No exact comparison is possible, so no G012 for this
             // primitive, with the reason in its coverage.

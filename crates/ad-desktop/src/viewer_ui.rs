@@ -3462,7 +3462,7 @@ FORMAT=32-bit_rle_rgbe
     /// ADR-0070 §3a: on a model with a skin, clips and a morph target the
     /// triangle repairs open their preview; the normals repair stays off.
     #[test]
-    fn a_deforming_model_offers_only_the_triangle_repairs() {
+    fn a_deforming_model_offers_the_repairs_its_rule_allows() {
         let asset = crate::imports::prepare(&crate::worker::Request {
             ticket: 1,
             input: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3489,7 +3489,7 @@ FORMAT=32-bit_rle_rgbe
         for (kind, rect) in rects {
             let actions = click(&mut ui, Some(&asset), rect, (1400., 1000.));
             let offered = actions.preview.map(|(_, k)| k);
-            if kind.index_only() {
+            if kind.allowed_on(asset.document()) {
                 assert_eq!(offered, Some(kind), "{kind:?} opens its preview");
             } else {
                 assert_eq!(offered, None, "{kind:?} stays off");

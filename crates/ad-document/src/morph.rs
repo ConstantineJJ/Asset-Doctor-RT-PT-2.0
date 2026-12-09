@@ -32,6 +32,7 @@ pub struct MorphPrimitive {
     pub names: Arc<[String]>,
 }
 
+#[derive(Clone)]
 pub struct Morphs {
     /// Per primitive (document order); None for primitives without targets.
     pub primitives: Vec<Option<Arc<MorphPrimitive>>>,

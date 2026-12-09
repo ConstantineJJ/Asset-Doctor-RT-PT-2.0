@@ -127,7 +127,7 @@ pub(crate) fn compare(
     compare_with_nodes(
         a,
         a.nodes(),
-        &|mesh| &a.primitives()[mesh].indices,
+        &|mesh| (&a.primitives()[mesh], &a.primitives()[mesh].indices),
         b,
         roots,
         c,
@@ -136,12 +136,13 @@ pub(crate) fn compare(
 
 /// `compare` against `nodes` (RIG-03: the skeleton the export wrote, which
 /// may have more nodes and other names than `a` itself).
-/// `indices`: each primitive's triangle list as expected in the file (a
-/// candidate view's, ADR-0070 §3a).
+/// `primitive`: each primitive and its triangle list as expected in the
+/// file (a candidate view's, ADR-0070 §3a/§3b).
+#[allow(clippy::type_complexity)]
 pub(crate) fn compare_with_nodes<'a>(
     a: &'a AssetDocument,
     nodes: &[ad_document::Node],
-    indices: &dyn Fn(usize) -> &'a [u32],
+    primitive: &dyn Fn(usize) -> (&'a ad_document::MeshPrimitive, &'a [u32]),
     b: &AssetDocument,
     roots: &[(usize, [[f32; 4]; 4])],
     c: &Cancellation,
@@ -196,9 +197,10 @@ pub(crate) fn compare_with_nodes<'a>(
         equal(&a.meshes, &b.meshes, c)?;
     }
     let mut images = Images { pairs: Vec::new() };
-    for (mesh, (a, b)) in a.primitives().iter().zip(b.primitives()).enumerate() {
+    for (mesh, b) in b.primitives().iter().enumerate() {
         c.check()?;
-        equal(indices(mesh), &b.indices, c)?;
+        let (a, indices) = primitive(mesh);
+        equal(indices, &b.indices, c)?;
         equal(&a.positions, &b.positions, c)?;
         optional(a.normals.as_deref(), b.normals.as_deref(), c)?;
         optional(a.tangents.as_deref(), b.tangents.as_deref(), c)?;

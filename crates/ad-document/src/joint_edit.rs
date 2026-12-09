@@ -252,11 +252,12 @@ impl AssetDocument {
                     .as_ref()
                     .ok_or_else(|| refused("Исходный скелет файла не сохранён"))?;
                 reset_clips(self, pristine, &mut clips, cancel)?;
+                let rig = self.reset_influences(&pristine.rig, cancel)?;
                 return self.skeleton_plan(
                     expected,
                     Some(Skeleton {
                         nodes: pristine.nodes.clone(),
-                        rig: Some(pristine.rig.clone()),
+                        rig: Some(rig),
                         bases: pristine.bases.clone(),
                         renamed: BTreeSet::new(),
                         clips,
@@ -777,6 +778,50 @@ fn rest_parent_world(nodes: &[Node], node: NodeId) -> Option<glam::Mat4> {
     Some(chain.iter().rev().fold(glam::Mat4::IDENTITY, |m, i| {
         m * glam::Mat4::from_cols_array_2d(&nodes[*i].local)
     }))
+}
+
+impl AssetDocument {
+    /// ADR-0070 3b / owner 2026-12-09: RIG-06 brings back the file's
+    /// influences in the primitives' current vertex count — each current
+    /// vertex takes its source vertex's influence. Refused when two source
+    /// vertices merged by G012 had different influences in the file (the
+    /// merged one would take the other's).
+    fn reset_influences(
+        &self,
+        pristine: &RigInspection,
+        cancel: &Cancellation,
+    ) -> AssetResult<RigInspection> {
+        let mut rig = pristine.clone();
+        for (mesh, slot) in rig.influences.iter_mut().enumerate() {
+            cancel.check()?;
+            let Some(map) = self.vertex_maps.get(mesh).and_then(|m| m.as_deref()) else {
+                continue;
+            };
+            let Some(file) = slot.as_deref() else {
+                continue;
+            };
+            for &[a, b] in self.merged[mesh].as_deref().unwrap_or(&[]) {
+                if file.get(a as usize) != file.get(b as usize) {
+                    return Err(refused(
+                        "Сброс рига отклонён: слитые вершины в файле имели разные веса — сначала отмените слияние вершин",
+                    ));
+                }
+            }
+            let mut mapped = Vec::new();
+            mapped
+                .try_reserve_exact(map.len())
+                .map_err(|_| crate::indices::budget())?;
+            for &source in map {
+                mapped.push(
+                    file.get(source as usize)
+                        .ok_or_else(|| refused("Карта вершин не совпадает с весами файла"))?
+                        .clone(),
+                );
+            }
+            *slot = Some(Arc::from(mapped));
+        }
+        Ok(rig)
+    }
 }
 
 /// RIG-06: the current clips made to fit the file's skeleton again:

@@ -71,11 +71,16 @@ impl RepairKind {
     pub fn index_only(self) -> bool {
         matches!(self, Self::DuplicateTriangles | Self::DegenerateTriangles)
     }
+    /// ADR-0070 §3b/§5.2: the repair changes the vertex set; the influences
+    /// and every morph target delta move with the vertices.
+    pub fn moves_vertices(self) -> bool {
+        matches!(self, Self::UnusedVertices | Self::DuplicateVertices)
+    }
     /// Whether the document allows this repair: every repair on a static
-    /// model; on a model with a skin, clips or morph targets only the
-    /// index-only ones.
+    /// model; on a model with a skin, clips or morph targets the triangle
+    /// repairs (3a) and the vertex repairs (3b) — normals wait for 3c.
     pub fn allowed_on(self, document: &ad_document::AssetDocument) -> bool {
-        self.index_only() || !document.is_read_only()
+        self.index_only() || self.moves_vertices() || !document.is_read_only()
     }
 }
 /// ADR-0071 (R6): whether a pose can move this primitive's vertices apart
@@ -83,14 +88,30 @@ impl RepairKind {
 /// animation moves a whole primitive rigidly (an affine map), which keeps a
 /// line a line, so such a primitive does not count.
 pub fn deforms(document: &AssetDocument, mesh: MeshId) -> bool {
-    document
-        .rig()
-        .and_then(|rig| rig.influences(mesh))
-        .is_some()
-        || document
-            .morphs()
-            .and_then(|morphs| morphs.primitive(mesh))
+    let view = document.view();
+    view.influences(mesh).is_some()
+        || view
+            .morph(mesh)
             .is_some_and(|primitive| !primitive.targets.is_empty())
+}
+/// ADR-0070 3b: the candidate's influences and targets against the
+/// document's, through the candidate view the command would publish.
+fn check_deformation_moved(
+    document: &AssetDocument,
+    command: &PreparedRemoval,
+    mesh: MeshId,
+    removed: (&[u32], Option<&[u32]>),
+    cancel: &Cancellation,
+) -> AssetResult<()> {
+    let current = document.view();
+    let candidate = command.candidate(document, cancel)?;
+    let after = document.candidate_view(candidate, cancel)?;
+    verify::check_deformation(
+        (current.influences(mesh), current.morph(mesh)),
+        removed,
+        (after.influences(mesh), after.morph(mesh)),
+        || cancel.check(),
+    )
 }
 /// A triangle that repeats an index: zero area in every pose.
 pub(crate) fn repeats_index(face: &[u32; 3]) -> bool {
@@ -202,6 +223,13 @@ impl DuplicatePlan {
                 limits,
                 || cancel.check(),
             )?;
+            check_deformation_moved(
+                doc,
+                &command,
+                mesh,
+                (&self.removed, Some(&self.targets)),
+                cancel,
+            )?;
             return Ok(command);
         }
         if self.kind == RepairKind::UnusedVertices {
@@ -215,6 +243,7 @@ impl DuplicatePlan {
                 limits,
                 || cancel.check(),
             )?;
+            check_deformation_moved(doc, &command, mesh, (&self.removed, None), cancel)?;
             return Ok(command);
         }
         let command = session.prepare_removal(tag, mesh, &self.removed, cancel)?;
@@ -654,6 +683,8 @@ fn scan(
 }
 #[cfg(test)]
 mod deforming_tests;
+#[cfg(test)]
+mod deforming_weld_tests;
 #[cfg(test)]
 mod degenerate_tests;
 #[cfg(test)]
