@@ -479,17 +479,8 @@ impl AssetDocument {
         limits: ImportLimits,
         cancel: &Cancellation,
     ) -> AssetResult<StagedExchange<'a>> {
-        // ADR-0070 §3a/§3b: index and vertex exchanges are open to deforming
-        // documents (an entry exists only if its edit was allowed when made).
-        if !matches!(
-            change.alternate,
-            Alternate::Animation(..)
-                | Alternate::Skeleton(_)
-                | Alternate::Indices(_)
-                | Alternate::Primitive(..)
-        ) {
-            self.require_editable()?;
-        }
+        // ADR-0070 §3a–§3d: every kind of exchange is open to deforming
+        // documents; an entry exists only if its edit was allowed when made.
         self.verify_tag(expected, cancel)?;
         if !Arc::ptr_eq(&self.origin, &change.owner) {
             return Err(conflict());

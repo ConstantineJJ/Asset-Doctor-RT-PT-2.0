@@ -1869,6 +1869,8 @@ impl ViewerUi {
             let width=root.max_rect().width();
             let height=root.max_rect().height();
             let read_only = asset.is_some_and(|asset| asset.document().is_read_only());
+            // ADR-0070 3d: the model gizmo follows the placement rule.
+            let can_place = asset.is_some_and(|asset| asset.document().can_place());
             self.top_bar(root, width, loading, read_only, &mut actions);
             // ADR-0068: Compare has its slots and its own bottom block, and
             // none of the Basic panels, gizmos or the playback bar.
@@ -1920,7 +1922,7 @@ impl ViewerUi {
                 }
                 // ADR-0068: the simplified gizmo of «Свободный» too.
                 let free=compare.as_ref().is_some_and(|v| v.submode==crate::compare::SubMode::Free);
-                if ((basic && !read_only) || free) && asset.is_some() && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
+                if ((basic && can_place) || free) && asset.is_some() && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
                     self.model_gizmo_ui(&context,root,gizmo,&mut actions);
                 } else {
                     self.model_turn=None;

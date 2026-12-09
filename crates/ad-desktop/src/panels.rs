@@ -1333,8 +1333,8 @@ impl ViewerUi {
             ui.label("Откройте модель.");
             return;
         };
-        if asset.document().is_read_only() {
-            ui.label("Объекты модели со скином, клипами или морф-целями пока не двигаются; из ремонтов доступны только ремонты треугольников (G001, G002).");
+        if !asset.document().can_place() {
+            ui.label("Корень модели анимирован клипом (сдвиг, поворот или масштаб): клип перезапишет размещение, поэтому модель не размещается. Объекты вне скина, суставов и анимации двигаются гизмо объекта.");
             return;
         }
         ui.horizontal(|ui| {
@@ -1706,7 +1706,15 @@ impl ViewerUi {
                             })
                             .strong(),
                         );
-                        let editable = !asset.document().is_read_only();
+                        // ADR-0070 3d: objects in the influence graph of a
+                        // deforming model are not moved or deleted.
+                        let editable = !asset.document().is_read_only()
+                            || !asset
+                                .document()
+                                .protected_nodes()
+                                .get(node.0)
+                                .copied()
+                                .unwrap_or(true);
                         if ui
                             .add_enabled(
                                 editable,

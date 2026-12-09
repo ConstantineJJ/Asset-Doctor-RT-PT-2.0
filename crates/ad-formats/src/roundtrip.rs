@@ -128,6 +128,7 @@ pub(crate) fn compare(
         a,
         a.nodes(),
         &|mesh| (&a.primitives()[mesh], &a.primitives()[mesh].indices),
+        (a.node_edits(), a.placement()),
         b,
         roots,
         c,
@@ -137,12 +138,14 @@ pub(crate) fn compare(
 /// `compare` against `nodes` (RIG-03: the skeleton the export wrote, which
 /// may have more nodes and other names than `a` itself).
 /// `primitive`: each primitive and its triangle list as expected in the
-/// file (a candidate view's, ADR-0070 §3a/§3b).
+/// file (a candidate view's, ADR-0070 §3a/§3b). `edits`: the object edits
+/// and placement as expected (a candidate view's, ADR-0070 §3d).
 #[allow(clippy::type_complexity)]
 pub(crate) fn compare_with_nodes<'a>(
     a: &'a AssetDocument,
     nodes: &[ad_document::Node],
     primitive: &dyn Fn(usize) -> (&'a ad_document::MeshPrimitive, &'a [u32]),
+    (edits, placement): (&ad_document::NodeEdits, ad_document::Placement),
     b: &AssetDocument,
     roots: &[(usize, [[f32; 4]; 4])],
     c: &Cancellation,
@@ -155,19 +158,24 @@ pub(crate) fn compare_with_nodes<'a>(
         return Err(mismatch());
     }
     // ADR-0048: nodes taken out of the scene leave the lists, not the file.
-    equal(&a.scene_roots(), b.roots(), c)?;
-    if !a.node_edits().detached.is_empty() {
+    let shown = |list: &[ad_document::NodeId]| {
+        list.iter()
+            .copied()
+            .filter(|n| !edits.is_detached(*n))
+            .collect::<Vec<_>>()
+    };
+    equal(&shown(a.roots()), b.roots(), c)?;
+    if !edits.detached.is_empty() {
         check_scene_metadata(a, b, c)?;
     }
-    let expects = !a.placement().is_identity() || !a.node_edits().locals.is_empty();
+    let expects = !placement.is_identity() || !edits.locals.is_empty();
     if b.placement() != ad_document::Placement::IDENTITY
         || !b.node_edits().is_empty()
         || roots.is_empty() == expects
     {
         return Err(mismatch());
     }
-    let document = a;
-    let detached = !a.node_edits().detached.is_empty();
+    let detached = !edits.detached.is_empty();
     for (index, (a, b)) in nodes.iter().zip(b.nodes()).enumerate() {
         c.check()?;
         let local = roots
@@ -186,11 +194,7 @@ pub(crate) fn compare_with_nodes<'a>(
             return Err(mismatch());
         }
         if detached {
-            equal(
-                &document.scene_children(ad_document::NodeId(index)),
-                &b.children,
-                c,
-            )?;
+            equal(&shown(&a.children), &b.children, c)?;
         } else {
             equal(&a.children, &b.children, c)?;
         }

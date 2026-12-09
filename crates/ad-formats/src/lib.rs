@@ -36,6 +36,8 @@ mod morph;
 #[cfg(test)]
 mod morph_tests;
 #[cfg(test)]
+mod objects_tests;
+#[cfg(test)]
 mod rig_tests;
 mod skin;
 mod skin_animation;

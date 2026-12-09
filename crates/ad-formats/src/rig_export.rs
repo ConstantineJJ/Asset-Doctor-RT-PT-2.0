@@ -1,5 +1,6 @@
 use super::{
-    ExportLimits, Limited, array, budget, metadata, padded, roundtrip, source, strict_chunks,
+    ExportLimits, Limited, array, budget, detach_scene, metadata, padded, placed_roots_with,
+    roundtrip, source, strict_chunks, write_detached, write_roots,
 };
 use ad_document::{
     AssetDocument, AssetError, AssetResult, Cancellation, DocumentView, ErrorCode, ImportLimits,
@@ -41,12 +42,24 @@ pub(super) fn verify(
     }
     let parsed = source::parse(source_bytes, import, cancel)?;
     let indices = changed_indices(&parsed, view, limits, cancel)?;
-    let bytes = if view.animations_changed() || view.skeleton_changed() || !indices.is_empty() {
+    // ADR-0070 3d: placement and object edits, as the static export writes
+    // them; a joint root keeps its edited rest pose under the placement.
+    let objects = Objects {
+        roots: object_roots(view, &parsed, cancel)?,
+        detached: detach_scene(&parsed.document, &view.node_edits().detached, cancel)?,
+    };
+    let bytes = if view.animations_changed()
+        || view.skeleton_changed()
+        || !indices.is_empty()
+        || !objects.roots.is_empty()
+        || objects.detached.is_some()
+    {
         encode(
             view,
             &parsed,
             source_bytes,
             &indices,
+            &objects,
             max,
             limits,
             import,
@@ -62,8 +75,49 @@ pub(super) fn verify(
         import,
         cancel,
     )?;
-    compare(view, &decoded, cancel)?;
+    let roots: Vec<_> = objects
+        .roots
+        .iter()
+        .map(|(i, t)| (*i, t.clone().matrix()))
+        .collect();
+    compare_with_roots(view, &decoded, &roots, cancel)?;
     Ok(bytes)
+}
+
+/// ADR-0070 3d: what the export writes for placement and object edits.
+struct Objects {
+    roots: Vec<(usize, gltf::scene::Transform)>,
+    detached: Option<usize>,
+}
+
+fn object_roots(
+    view: &DocumentView<'_>,
+    parsed: &source::Parsed<'_>,
+    cancel: &Cancellation,
+) -> AssetResult<Vec<(usize, gltf::scene::Transform)>> {
+    let edits = view.node_edits();
+    if view.placement().is_identity() && edits.locals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rest = |index: usize| {
+        if !view.rested().contains(&index) {
+            return None;
+        }
+        let rest = view.rest_transform(ad_document::NodeId(index))?;
+        Some(gltf::scene::Transform::Decomposed {
+            translation: rest.translation,
+            rotation: rest.rotation,
+            scale: rest.scale,
+        })
+    };
+    placed_roots_with(
+        parsed,
+        view.document(),
+        view.placement(),
+        edits,
+        &rest,
+        cancel,
+    )
 }
 
 /// ADR-0070 §3a/§3b: a primitive whose triangles were removed or whose
@@ -481,6 +535,7 @@ fn encode<'a>(
     parsed: &source::Parsed<'_>,
     source_bytes: &[u8],
     indices: &[ChangedIndices<'a>],
+    objects: &Objects,
     max: usize,
     limits: ExportLimits,
     import: ImportLimits,
@@ -624,6 +679,12 @@ fn encode<'a>(
     }
     if view.skeleton_changed() {
         write_skeleton(view, &mut meta, &mut suffix, &mut bin_len, max, cancel)?;
+    }
+    // ADR-0070 3d: after the skeleton, so a placed joint root's written
+    // transform is the placed rest pose.
+    write_roots(&mut meta, &objects.roots)?;
+    if let Some(scene) = objects.detached {
+        write_detached(&mut meta, scene, &view.node_edits().detached, cancel)?;
     }
     // ADR-0070 §3a: removed triangles — a new index accessor per changed
     // primitive; ADR-0070 3b: a compacted / merged primitive also gets every
@@ -1002,17 +1063,35 @@ fn write_skeleton<'a>(
     Ok(())
 }
 
+/// A saved copy read back from disk against the view it was saved from.
 pub(crate) fn compare(
     view: &DocumentView<'_>,
     loaded: &AssetDocument,
+    cancel: &Cancellation,
+) -> AssetResult<()> {
+    let parsed = source::parse(view.document().source(), ImportLimits::default(), cancel)?;
+    let roots: Vec<_> = object_roots(view, &parsed, cancel)?
+        .into_iter()
+        .map(|(i, t)| (i, t.matrix()))
+        .collect();
+    compare_with_roots(view, loaded, &roots, cancel)
+}
+
+/// `roots`: the local transforms the export wrote for placed roots and
+/// edited nodes (ADR-0070 3d).
+fn compare_with_roots(
+    view: &DocumentView<'_>,
+    loaded: &AssetDocument,
+    roots: &[(usize, [[f32; 4]; 4])],
     cancel: &Cancellation,
 ) -> AssetResult<()> {
     roundtrip::compare_with_nodes(
         view.document(),
         view.nodes(),
         &|mesh| (view.primitive(MeshId(mesh)), view.indices(MeshId(mesh))),
+        (view.node_edits(), view.placement()),
         loaded,
-        &[],
+        roots,
         cancel,
     )?;
     // ADR-0070 3b: influences as the view has them (a candidate's own).

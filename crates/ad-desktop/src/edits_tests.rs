@@ -797,3 +797,51 @@ fn normals_repairs_publish_and_undo_on_a_deforming_model() {
     assert!(asset.document().primitives()[0].normals.is_none());
     assert!(asset.is_consistent());
 }
+
+#[test]
+fn placement_and_object_edits_publish_and_undo_on_a_deforming_model() {
+    let c = Cancellation::default();
+    // ADR-0070 3d: a skinned, morphing model whose roots no clip moves.
+    let (mut asset, mut scene) = open("Deforming_Normals.glb");
+    let placement = ad_document::Placement::IDENTITY.then([0.; 3], 2., [1., 0., 0.]);
+    apply(&mut asset, &mut scene, EditKind::Place(placement));
+    assert_eq!(asset.document().placement(), placement);
+    assert!(asset.is_consistent());
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    assert!(asset.document().placement().is_identity());
+    // The influence graph: Twin moves; Rig (above the joints) does not;
+    // taking Prop out would change the second scene — refused before Apply.
+    let (mut asset, mut scene) = open("Deforming_Objects.glb");
+    let moved = |node: usize| {
+        let mut local = asset.document().nodes()[node].local;
+        local[3][1] += 1.;
+        ad_document::NodeOp::Local(ad_document::NodeId(node), local)
+    };
+    let twin = moved(6);
+    let rig = moved(0);
+    apply(&mut asset, &mut scene, EditKind::Node(twin));
+    assert!(asset.document().node_edits().locals.contains_key(&6));
+    for kind in [
+        EditKind::Node(rig),
+        EditKind::Node(ad_document::NodeOp::Detach(ad_document::NodeId(8))),
+        EditKind::Place(placement),
+    ] {
+        let before = asset.document().tag();
+        assert!(
+            prepare_edit(&asset.session, &asset.generation.stamp, kind.clone(), &c).is_err(),
+            "{kind:?}"
+        );
+        assert_eq!(asset.document().tag(), before);
+    }
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    assert!(asset.document().node_edits().is_empty());
+    assert!(asset.is_consistent());
+}

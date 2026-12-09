@@ -2515,13 +2515,16 @@ impl App {
         if self.importing || self.editing || self.saving || self.parked.is_some() {
             return false;
         }
-        // ADR-0070 §3a: on a model with a skin, clips or morph targets only
-        // the triangle repairs (G001, G002) edit geometry.
+        // ADR-0070 §3a–§3d: on a model with a skin, clips or morph targets
+        // each repair asks its own rule; placement and object edits are
+        // checked by the document (influence graph, animated roots).
         // Undo / Redo: the document checks each history entry itself.
-        let allowed = matches!(kind, EditKind::Undo | EditKind::Redo)
-            || kind
-                .repair()
-                .is_some_and(|(_, repair)| repair.allowed_on(asset.document()));
+        let allowed = matches!(
+            kind,
+            EditKind::Undo | EditKind::Redo | EditKind::Place(_) | EditKind::Node(_)
+        ) || kind
+            .repair()
+            .is_some_and(|(_, repair)| repair.allowed_on(asset.document()));
         if matches!(kind, EditKind::Animation(..)) {
             self.playback.pause_for_edit();
         } else if !allowed && let Err(error) = asset.document().require_editable() {
@@ -2851,11 +2854,18 @@ impl App {
             return Ok(());
         }
         if self.edit_mesh.is_none() && self.smoke_object {
-            // ADR-0048 smoke: move node 1, Undo, Redo, delete node 2.
+            // ADR-0048 smoke: move node 1, Undo, Redo, delete node 2. ADR-0070
+            // 3d (Deforming_Objects): Twin (6) and Holder (7), outside the
+            // influence graph.
             self.ensure_pick_cache();
+            let deforming = self
+                .current
+                .as_ref()
+                .is_some_and(|asset| asset.document().is_read_only());
+            let (move_node, delete_node) = if deforming { (6, 7) } else { (1, 2) };
             let moved = self
                 .object_edit(
-                    ad_document::NodeId(1),
+                    ad_document::NodeId(move_node),
                     glam::Mat4::from_translation(glam::Vec3::new(0.25, 0.5, -0.125))
                         * glam::Mat4::from_rotation_y(0.3),
                 )
@@ -2865,12 +2875,27 @@ impl App {
                 moved,
                 EditKind::Undo,
                 EditKind::Redo,
-                EditKind::Node(ad_document::NodeOp::Detach(ad_document::NodeId(2))),
+                EditKind::Node(ad_document::NodeOp::Detach(ad_document::NodeId(
+                    delete_node,
+                ))),
             ]);
         }
         if self.edit_mesh.is_none() && self.smoke_place {
             let asset = self.current.as_ref().ok_or("Place smoke has no model")?;
-            let bounds = asset.snapshot().bounds;
+            // ADR-0070 3d: an animated model shows its playing clip; a
+            // placement publishes the rest pose, so the expected bounds are
+            // the rest pose's.
+            let bounds = if asset.document().is_read_only() {
+                asset
+                    .document()
+                    .snapshot(
+                        ad_document::ImportLimits::default(),
+                        &Cancellation::default(),
+                    )?
+                    .bounds
+            } else {
+                asset.snapshot().bounds
+            };
             let mut delta = model_gizmo::Delta::new(model_gizmo::pivot(bounds));
             delta.factor = 1.5;
             delta.offset = [model_gizmo::handle_length(bounds), 0., 0.];
@@ -4225,12 +4250,6 @@ impl App {
         if self.model_pending || self.editing || self.object_drag.is_some() {
             return;
         }
-        if let Some(asset) = self.current.as_ref()
-            && let Err(error) = asset.document().require_editable()
-        {
-            self.ui.set_status(error.to_string(), true);
-            return;
-        }
         if self.ui.tree.all_selected().is_empty() {
             let picked = self.pick_at(x, y);
             self.ui.tree.select_only(picked);
@@ -4241,6 +4260,23 @@ impl App {
                 .set_status("Захват: наведите на объект или выделите объекты", true);
             return;
         };
+        // ADR-0070 3d: objects in the influence graph of a deforming model
+        // stay where they are.
+        if let Some(asset) = self.current.as_ref()
+            && asset.document().is_read_only()
+        {
+            let protected = asset.document().protected_nodes();
+            if nodes
+                .iter()
+                .any(|n| protected.get(n.0).copied().unwrap_or(false))
+            {
+                self.ui.set_status(
+                    "Захват: объект связан со скином, суставом или анимацией — его нельзя двигать",
+                    true,
+                );
+                return;
+            }
+        }
         // The objects' centre sticks to the pointer.
         self.ensure_pick_cache();
         let Some(cache) = self.pick_cache.as_ref() else {
