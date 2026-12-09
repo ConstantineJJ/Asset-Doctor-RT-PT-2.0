@@ -2,7 +2,7 @@
 //! nested foldable groups, a lamp switch, the right block with tabs
 //! («Здоровье», «Инфо», «Rigging», «Параметры»), the scene tree under its button in
 //! the viewport's top-left corner and Undo/Redo in its bottom-right corner.
-use super::{Actions, HealthPage, Tab, TopMenu, ViewerUi};
+use super::{Actions, HealthPage, StatusStyle, Tab, TopMenu, ViewerUi};
 use crate::diagnostic_ui::triangle;
 use crate::hint::Hint;
 use crate::icons::Icon;
@@ -591,6 +591,174 @@ impl ViewerUi {
             });
     }
 
+    /// Owner 2026-12-09: the status line and notifications at the top of
+    /// the viewport (right of «Work-Tree» in Basic, under the slots in
+    /// Compare) in a rounded, contrasting frame: loading or edit progress
+    /// with its cancel button, the status (warnings in orange), an error on
+    /// a second line, the renderer and the log button at the right end.
+    /// Its backing, opacity, colour and font size are set in «Настройки».
+    pub(super) fn status_line(
+        &mut self,
+        context: &egui::Context,
+        basic: bool,
+        loading: bool,
+        width: f32,
+        actions: &mut Actions,
+    ) {
+        let style = self.status_style;
+        let left = if basic && self.strip_rect.is_positive() {
+            self.strip_rect.right() + 10.
+        } else if basic {
+            self.scene.left() + 124.
+        } else {
+            self.scene.left() + 10.
+        };
+        let right = self.scene.right() - 10.;
+        let top = if basic {
+            TOP_BAR + 2.
+        } else {
+            self.scene.top() + 6.
+        };
+        if right - left < 120. {
+            self.status_rect = egui::Rect::NOTHING;
+            return;
+        }
+        let font = style.font_size;
+        let line = (font * 1.45).max(22.);
+        let [r, g, b] = style.color;
+        let fill = if style.backing {
+            Color32::from_rgba_unmultiplied(r, g, b, (style.opacity * 255.).round() as u8)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let ink = Color32::from_rgb(238, 240, 246);
+        let area = egui::Area::new(egui::Id::new("status_line"))
+            .order(egui::Order::Middle)
+            .fixed_pos(egui::pos2(left, top))
+            .interactable(true)
+            .show(context, |ui| {
+                egui::Frame::new()
+                    .fill(fill)
+                    .stroke(egui::Stroke::new(
+                        1.5,
+                        Color32::from_rgba_unmultiplied(236, 238, 244, 230),
+                    ))
+                    .corner_radius(10.)
+                    .inner_margin(egui::Margin::symmetric(10, 3))
+                    .show(ui, |ui| {
+                        ui.set_width(right - left - 20.);
+                        ui.style_mut().override_font_id = Some(egui::FontId::proportional(font));
+                        if let Some(error) = &self.error {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(error).color(Color32::from_rgb(255, 173, 173)),
+                                )
+                                .truncate(),
+                            )
+                            .hint(error);
+                        }
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(line);
+                            if loading {
+                                ui.spinner();
+                                if width >= 430. {
+                                    ui.label(RichText::new("Загрузка GLB…").color(ink));
+                                }
+                                actions.cancel |= ui
+                                    .button(if width >= 430. {
+                                        "Отменить · Esc"
+                                    } else {
+                                        "Отменить"
+                                    })
+                                    .hint("Отменить загрузку · Esc")
+                                    .clicked();
+                            } else if let Some(busy) = &self.edit.busy {
+                                ui.spinner();
+                                if width >= 430. {
+                                    ui.label(RichText::new(busy).color(ink));
+                                }
+                                actions.cancel_edit |= ui
+                                    .button("Отменить подготовку")
+                                    .hint("Модель не изменится · Esc")
+                                    .clicked();
+                            }
+                            // The log button and the renderer at the right
+                            // end; the status takes what is left.
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    self.bug_button(ui);
+                                    if ui.available_width() > 520. {
+                                        ui.label(
+                                            RichText::new("Vulkan · геометрия и базовые цвета")
+                                                .color(Color32::from_rgb(170, 176, 190)),
+                                        );
+                                        ui.separator();
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            if !loading && self.edit.busy.is_none() {
+                                                let color = if self.status_warning {
+                                                    Color32::from_rgb(255, 190, 120)
+                                                } else {
+                                                    ink
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&self.status).color(color),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .hint(&self.status);
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                    });
+            });
+        self.status_rect = area.response.rect;
+    }
+
+    /// Owner 2026-12-09: «Строка состояния» in «Настройки».
+    fn status_settings(&mut self, ui: &mut egui::Ui) {
+        Self::heading(ui, "Строка состояния");
+        let style = &mut self.status_style;
+        ui.checkbox(&mut style.backing, "Подложка").hint(
+            "Залитый фон под строкой состояния и уведомлениями; без неё видна только рамка и текст",
+        );
+        ui.add_enabled_ui(style.backing, |ui| {
+            let mut percent = (style.opacity * 100.).round();
+            if ui
+                .add(
+                    egui::Slider::new(&mut percent, 0.0..=100.0)
+                        .suffix(" %")
+                        .text("непрозрачность"),
+                )
+                .changed()
+            {
+                style.opacity = percent / 100.;
+            }
+            ui.horizontal(|ui| {
+                ui.label("Цвет подложки");
+                ui.color_edit_button_srgb(&mut style.color);
+            });
+        });
+        ui.add(
+            egui::Slider::new(
+                &mut style.font_size,
+                StatusStyle::FONT_MIN..=StatusStyle::FONT_MAX,
+            )
+            .suffix(" pt")
+            .text("размер шрифта"),
+        );
+        if ui.button("По умолчанию").clicked() {
+            *style = StatusStyle::default();
+        }
+    }
+
     fn settings_menu(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
         Self::heading(ui, "Сцена");
         if ui
@@ -601,6 +769,8 @@ impl ViewerUi {
             self.confirm_clear = true;
             self.menu = None;
         }
+        ui.separator();
+        self.status_settings(ui);
         ui.separator();
         Self::heading(ui, "Управление");
         ui.weak("Клавиши и кнопки мыши, включая боковые: переназначение, конфликты, сброс.");
@@ -1773,19 +1943,17 @@ impl ViewerUi {
         self.show_log &= open;
     }
 
-    /// Light grey strip under the top bar (room for future tools) with the
-    /// black «Work-Tree» button that opens the left block. It is part of the
-    /// background, like the panels (owner 2026-11-28): drawn in the root
-    /// layer without taking room, so windows and menus always cover it; the
-    /// camera ignores the pointer over it (`camera_at`).
+    /// The black «Work-Tree» button under the top bar that opens the left
+    /// block, drawn in the root layer without taking room, so windows and
+    /// menus always cover it; the camera ignores the pointer over it
+    /// (`camera_at`). Owner 2026-12-09: no grey strip behind it any more —
+    /// the status line takes that row.
     pub(super) fn work_tree_strip(&mut self, root: &mut egui::Ui, width: f32) {
         let strip = egui::Rect::from_min_size(
             egui::pos2(0., TOP_BAR),
             egui::vec2((width * 0.405).max(160.), STRIP_HEIGHT),
         );
-        self.strip_rect = strip;
-        root.painter()
-            .rect_filled(strip, 0., Color32::from_rgb(196, 198, 204));
+        self.strip_rect = egui::Rect::NOTHING;
         let mut child = root.new_child(
             egui::UiBuilder::new()
                 .id_salt("work_tree_strip")
@@ -1824,6 +1992,7 @@ impl ViewerUi {
                         {
                             self.tree_rect = response.rect;
                         }
+                        self.strip_rect = response.rect.expand(2.);
                         if response
                             .hint("Work-Tree: структура сцены — узлы, порядок, вложенность; скрыть объект или пометить его цветом (только вид)")
                             .clicked()

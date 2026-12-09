@@ -334,6 +334,20 @@ struct CompareClip {
     layout: Option<Option<std::sync::Arc<ad_document::SkinLayout>>>,
 }
 
+/// Files dropped or chosen together: true when they open in Basic (a single
+/// file with nothing open, or — «авто-Compare» off, owner 2026-12-09 —
+/// replacing the open model); false when Multi Compare takes them (Compare
+/// open, several files, or «авто-Compare» on with a model open).
+fn opens_in_basic(
+    compare_open: bool,
+    model_open: bool,
+    files: usize,
+    importing: bool,
+    auto_compare: bool,
+) -> bool {
+    !compare_open && files == 1 && !importing && (!model_open || !auto_compare)
+}
+
 /// Owner 2026-12-01: two clicks on the same Compare model within this time
 /// open it in Basic (the usual Windows double-click time).
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -569,8 +583,23 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        if self.parked.is_none() && self.current.is_none() && paths.len() == 1 && !self.importing {
+        // A single file opens in Basic when nothing is open, and — owner
+        // 2026-12-09, «авто-Compare» off (the default) — replaces the open
+        // model (after the unsaved-edits question). With it on, or with
+        // several files, Multi Compare takes them.
+        if opens_in_basic(
+            self.parked.is_some(),
+            self.current.is_some(),
+            paths.len(),
+            self.importing,
+            self.ui.auto_compare,
+        ) {
             let path = paths.into_iter().next().expect("One path");
+            eprintln!(
+                "route_single replace={} auto_compare={}",
+                self.current.is_some(),
+                self.ui.auto_compare
+            );
             self.pending_guard = Some(AfterSave::Open(path));
             return;
         }
@@ -5419,6 +5448,18 @@ impl App {
         if actions.open {
             self.open_requested();
         }
+        if actions.auto_compare_changed {
+            let on = self.ui.auto_compare;
+            eprintln!("auto_compare {on}");
+            self.ui.set_status(
+                if on {
+                    "Авто-Compare включён: новая модель при открытой уйдёт в Multi Compare"
+                } else {
+                    "Авто-Compare выключен: новая модель заменит текущую"
+                },
+                false,
+            );
+        }
         // Owner 2026-12-01: «Очистить сцену» (confirmed in its dialog); the
         // unsaved guard runs first for the Basic model.
         if actions.clear_scene {
@@ -6826,5 +6867,24 @@ fn main() {
             native::show_error(&error.to_string());
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::opens_in_basic;
+
+    #[test]
+    fn a_single_model_replaces_unless_auto_compare_is_on() {
+        // Nothing open: Basic either way.
+        assert!(opens_in_basic(false, false, 1, false, false));
+        assert!(opens_in_basic(false, false, 1, false, true));
+        // A model open: replaced with «авто-Compare» off, to Compare with it on.
+        assert!(opens_in_basic(false, true, 1, false, false));
+        assert!(!opens_in_basic(false, true, 1, false, true));
+        // Several files, Compare open or a load running: Compare / queue.
+        assert!(!opens_in_basic(false, true, 2, false, false));
+        assert!(!opens_in_basic(true, true, 1, false, false));
+        assert!(!opens_in_basic(false, false, 1, true, false));
     }
 }

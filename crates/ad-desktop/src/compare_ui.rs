@@ -28,7 +28,14 @@ impl ViewerUi {
             ),
         ] {
             let selected = compare == to_compare;
-            let button = match self.icons.image(icon, 40.) {
+            // Owner 2026-12-09: with «авто-Compare» off the Compare icon is
+            // black and white (the mode still opens with a click).
+            let image = if to_compare && !self.auto_compare {
+                self.icons.image_grey(icon, 40.)
+            } else {
+                self.icons.image(icon, 40.)
+            };
+            let button = match image {
                 Some(image) => egui::Button::image(image),
                 None => egui::Button::new(if to_compare { "Compare" } else { "Basic" }),
             };
@@ -40,6 +47,28 @@ impl ViewerUi {
             if response.clicked() && !selected {
                 actions.compare_mode = Some(to_compare);
             }
+        }
+        // Owner 2026-12-09: «авто-Compare» — a model dropped or opened while
+        // another is open goes to Multi Compare (on) or replaces it (off).
+        let on = self.auto_compare;
+        let button = match self.icons.image(Icon::AutoCompare, 30.) {
+            Some(image) => egui::Button::image(image),
+            None => egui::Button::new("Авто"),
+        };
+        let response = ui
+            .add(button.selected(on).min_size(egui::vec2(48., 48.)))
+            .hint(if on {
+                "Авто-Compare включён: новая модель (перетаскиванием или «Открыть…») при открытой модели уходит в Multi Compare. Нажмите — выключить: новая модель заменит текущую."
+            } else {
+                "Авто-Compare выключен: новая модель (перетаскиванием или «Открыть…») заменяет текущую. Нажмите — включить: она пойдёт в Multi Compare. Несколько файлов сразу всегда открывают Compare."
+            });
+        #[cfg(test)]
+        {
+            self.auto_compare_rect = response.rect;
+        }
+        if response.clicked() {
+            self.auto_compare = !on;
+            actions.auto_compare_changed = true;
         }
     }
 

@@ -1,5 +1,5 @@
 //! Hover hints (owner 2026-11-29): a little bolder than the interface text
-//! and shown half a second after the pointer stops.
+//! and shown 0.1 s after the pointer stops (owner 2026-12-09; was 0.5 s).
 //!
 //! The bolder face is Windows' own Segoe UI Semibold, read from the system
 //! fonts folder at start (never bundled or downloaded). Without it the hint
@@ -37,7 +37,7 @@ pub fn install(context: &egui::Context) {
         .insert(FontFamily::Name(FAMILY.into()), family);
     context.set_fonts(fonts);
     context.all_styles_mut(|style| {
-        style.interaction.tooltip_delay = 0.5;
+        style.interaction.tooltip_delay = 0.1;
         style.interaction.tooltip_grace_time = 0.2;
     });
 }
@@ -80,10 +80,10 @@ impl Hint for egui::Response {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn hints_wait_half_a_second_and_use_their_own_family() {
+    fn hints_wait_a_tenth_of_a_second_and_use_their_own_family() {
         let context = egui::Context::default();
         super::install(&context);
-        assert_eq!(context.global_style().interaction.tooltip_delay, 0.5);
+        assert_eq!(context.global_style().interaction.tooltip_delay, 0.1);
         let out = context.run_ui(egui::RawInput::default(), |_| {});
         out.drop_without_applying_deltas();
         assert!(context.fonts(|f| {

@@ -68,6 +68,13 @@ impl ViewerUi {
             "outline_width": self.outline_width,
             "ui_scale": self.ui_scale,
             "autoplay": self.autoplay,
+            "auto_compare": self.auto_compare,
+            "status_bar": {
+                "backing": self.status_style.backing,
+                "opacity": self.status_style.opacity,
+                "color": self.status_style.color,
+                "font_size": self.status_style.font_size,
+            },
             "root_path": self.root_path.show,
             "window": self.window_mode.key(),
             "frameless": self.frameless,
@@ -369,6 +376,30 @@ impl ViewerUi {
                 Some(i) if i < super::OUTLINE_COLORS.len() => self.outline_color = Some(i),
                 _ => bad.push("outline_color".into()),
             },
+        }
+        flag(value, "auto_compare", &mut self.auto_compare, &mut bad);
+        if let Some(bar) = value.get("status_bar") {
+            let style = &mut self.status_style;
+            flag(bar, "backing", &mut style.backing, &mut bad);
+            number(bar, "opacity", 0.0..=1.0, &mut style.opacity, &mut bad);
+            number(
+                bar,
+                "font_size",
+                super::StatusStyle::FONT_MIN..=super::StatusStyle::FONT_MAX,
+                &mut style.font_size,
+                &mut bad,
+            );
+            match bar.get("color") {
+                None => {}
+                Some(v) => match v.as_array().map(|a| {
+                    a.iter()
+                        .map(|c| c.as_u64().filter(|c| *c <= 255).map(|c| c as u8))
+                        .collect::<Option<Vec<u8>>>()
+                }) {
+                    Some(Some(c)) if c.len() == 3 => style.color = [c[0], c[1], c[2]],
+                    _ => bad.push("status_bar.color".into()),
+                },
+            }
         }
         if let Some(layout) = value.get("layout") {
             flag(layout, "right_block", &mut self.show_summary, &mut bad);
