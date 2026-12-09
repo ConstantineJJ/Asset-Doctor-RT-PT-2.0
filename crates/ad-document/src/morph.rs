@@ -18,6 +18,10 @@ fn invalid(message: &str) -> AssetError {
 pub struct MorphTarget {
     pub positions: Vec<[f32; 3]>,
     pub normals: Option<Vec<[f32; 3]>>,
+    /// R9: the file's target also moves TANGENT, which is not read (the
+    /// pose uses the base tangents). Rules that compare vertices exactly
+    /// cannot see those deltas and must skip the primitive.
+    pub tangents: bool,
 }
 
 pub struct MorphPrimitive {
@@ -28,6 +32,7 @@ pub struct MorphPrimitive {
     pub names: Arc<[String]>,
 }
 
+#[derive(Clone)]
 pub struct Morphs {
     /// Per primitive (document order); None for primitives without targets.
     pub primitives: Vec<Option<Arc<MorphPrimitive>>>,
@@ -445,10 +450,12 @@ mod tests {
                 MorphTarget {
                     positions: vec![[0., 1., 0.]],
                     normals: Some(vec![[1., 0., 0.]]),
+                    tangents: false,
                 },
                 MorphTarget {
                     positions: vec![[2., 0., 0.]],
                     normals: None,
+                    tangents: false,
                 },
             ],
             weights: Arc::from([0.5, 0.]),

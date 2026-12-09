@@ -62,9 +62,12 @@ pub enum Icon {
     Diagnostics,
     Tools,
     VersionControl,
+    /// Owner 2026-12-09: «авто-Compare» switch (refresh.png from the
+    /// Crimson_Minimal_Style set).
+    AutoCompare,
 }
 
-const ALL: [(Icon, &str, &[u8]); 35] = [
+const ALL: [(Icon, &str, &[u8]); 36] = [
     (
         Icon::Basic,
         "basic",
@@ -240,31 +243,58 @@ const ALL: [(Icon, &str, &[u8]); 35] = [
         "version-control",
         include_bytes!("../../../assets/icons/version-control.png"),
     ),
+    (
+        Icon::AutoCompare,
+        "refresh",
+        include_bytes!("../../../assets/icons/refresh.png"),
+    ),
 ];
 
-/// Decoded icon textures, in `ALL` order (None if one failed to decode).
+/// Decoded icon textures, in `ALL` order (None if one failed to decode),
+/// and the same icons in black and white (a switched-off state).
 #[derive(Clone)]
 pub struct Icons {
     textures: Vec<Option<egui::TextureHandle>>,
+    greys: Vec<Option<egui::TextureHandle>>,
 }
 
 impl Icons {
     pub fn load(context: &egui::Context) -> Self {
-        let textures = ALL
-            .iter()
-            .map(|(_, name, bytes)| match decode(bytes) {
-                Ok(image) => Some(context.load_texture(
-                    format!("icon_{name}"),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                )),
+        let mut textures = Vec::with_capacity(ALL.len());
+        let mut greys = Vec::with_capacity(ALL.len());
+        for (_, name, bytes) in ALL {
+            match decode(bytes) {
+                Ok(image) => {
+                    let grey = grey(&image);
+                    textures.push(Some(context.load_texture(
+                        format!("icon_{name}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    )));
+                    greys.push(Some(context.load_texture(
+                        format!("icon_{name}_grey"),
+                        grey,
+                        egui::TextureOptions::LINEAR,
+                    )));
+                }
                 Err(error) => {
                     eprintln!("icon_failed name={name} error={error}");
-                    None
+                    textures.push(None);
+                    greys.push(None);
                 }
-            })
-            .collect();
-        Self { textures }
+            }
+        }
+        Self { textures, greys }
+    }
+    /// The icon in black and white, `side` points (a switched-off state).
+    pub fn image_grey(&self, icon: Icon, side: f32) -> Option<egui::Image<'static>> {
+        let index = ALL.iter().position(|(i, _, _)| *i == icon)?;
+        self.greys.get(index)?.as_ref().map(|t| {
+            egui::Image::new(egui::load::SizedTexture::new(
+                t.id(),
+                egui::vec2(side, side),
+            ))
+        })
     }
     pub fn texture(&self, icon: Icon) -> Option<egui::TextureId> {
         let index = ALL.iter().position(|(i, _, _)| *i == icon)?;
@@ -295,6 +325,19 @@ impl Icons {
     pub fn loaded(&self) -> usize {
         self.textures.iter().flatten().count()
     }
+}
+
+/// The image in shades of grey (Rec. 709 luma), alpha kept.
+fn grey(image: &egui::ColorImage) -> egui::ColorImage {
+    let mut out = image.clone();
+    for pixel in &mut out.pixels {
+        let [r, g, b, a] = pixel.to_srgba_unmultiplied();
+        let y = (0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b))
+            .round()
+            .clamp(0., 255.) as u8;
+        *pixel = egui::Color32::from_rgba_unmultiplied(y, y, y, a);
+    }
+    out
 }
 
 fn decode(bytes: &[u8]) -> Result<egui::ColorImage, String> {
@@ -331,5 +374,13 @@ mod tests {
         let icons = Icons::load(&context);
         assert_eq!(icons.loaded(), ALL.len());
         assert!(icons.texture(Icon::VersionControl).is_some());
+        assert!(icons.image_grey(Icon::Compare, 40.).is_some());
+        // Black and white: every pixel's channels are equal.
+        let compare =
+            decode(ALL[ALL.iter().position(|e| e.0 == Icon::Compare).unwrap()].2).unwrap();
+        assert!(grey(&compare).pixels.iter().all(|p| {
+            let [r, g, b, _] = p.to_srgba_unmultiplied();
+            r == g && g == b
+        }));
     }
 }

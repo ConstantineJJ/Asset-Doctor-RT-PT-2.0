@@ -51,7 +51,9 @@ pub(crate) fn read_targets(
     let reader = primitive.reader(|_| Some(bin));
     let mut out = Vec::new();
     out.try_reserve_exact(targets).map_err(|_| budget())?;
-    for (positions, normals, _tangents) in reader.read_morph_targets() {
+    for (positions, normals, tangents) in reader.read_morph_targets() {
+        // R9: TANGENT deltas are not read; the target says it has them.
+        let tangents = tangents.is_some();
         cancel.check()?;
         let read = |iter: gltf::accessor::Iter<'_, [f32; 3]>| -> AssetResult<Vec<[f32; 3]>> {
             let mut values = Vec::new();
@@ -72,7 +74,11 @@ pub(crate) fn read_targets(
             None => vec![[0.; 3]; count],
         };
         let normals = normals.map(read).transpose()?;
-        out.push(MorphTarget { positions, normals });
+        out.push(MorphTarget {
+            positions,
+            normals,
+            tangents,
+        });
     }
     let weights: Arc<[f32]> = match mesh.weights() {
         Some(w) if w.len() == targets => Arc::from(w),

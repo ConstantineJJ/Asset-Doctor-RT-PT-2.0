@@ -6,11 +6,15 @@
 //! deforms — its skin influences (joint slots and weights) and its delta in
 //! every morph target — so two vertices that look alike at rest but move
 //! differently are not duplicates.
+//!
+//! R9 (review of 98326c7, ADR-0071): a morph target with TANGENT deltas is
+//! not read, so vertices of its primitive cannot be compared exactly; G012
+//! skips that primitive with its reason and the weld refuses it.
 use crate::{
     AssetResult, Cancellation, Code, DocumentView, Element, LimitReason, Limits, MeshId, Report,
     Tally,
 };
-use ad_document::{AssetDocument, Influence, MeshPrimitive, MorphPrimitive, RigInspection};
+use ad_document::{AssetDocument, Influence, MeshPrimitive, MorphPrimitive};
 use std::cmp::Ordering;
 
 fn bits<const N: usize>(values: &[[f32; N]], i: u32) -> [u32; N] {
@@ -32,38 +36,64 @@ pub struct VertexStreams<'a> {
     pub morph: Option<&'a MorphPrimitive>,
 }
 
+/// Why the vertices of a primitive cannot be compared exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamGap {
+    /// Deformation data does not cover every vertex.
+    Uncovered,
+    /// R9: a morph target moves TANGENT, which is not read.
+    MorphTangents,
+}
+impl StreamGap {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Uncovered => "данные деформации не покрывают вершины",
+            Self::MorphTangents => {
+                "у морф-цели есть дельты касательных (TANGENT), их программа пока не читает"
+            }
+        }
+    }
+}
+
 impl<'a> VertexStreams<'a> {
-    /// The primitive's streams with its deformation data; None when that
-    /// data does not cover every vertex (it then cannot be compared).
+    /// The primitive's streams with its deformation data, or why they cannot
+    /// be compared exactly.
     pub fn new(
         mesh: &'a MeshPrimitive,
-        rig: Option<&'a RigInspection>,
+        influences: Option<&'a [Influence]>,
         morph: Option<&'a MorphPrimitive>,
-        id: MeshId,
-    ) -> Option<Self> {
+    ) -> Result<Self, StreamGap> {
         let n = mesh.positions.len();
-        let influences = rig.and_then(|r| r.influences(id));
         let fits = influences.is_none_or(|v| v.len() == n)
             && morph.is_none_or(|m| {
                 m.targets.iter().all(|t| {
                     t.positions.len() == n && t.normals.as_ref().is_none_or(|v| v.len() == n)
                 })
             });
-        fits.then_some(Self {
+        if !fits {
+            return Err(StreamGap::Uncovered);
+        }
+        if morph.is_some_and(|m| m.targets.iter().any(|t| t.tangents)) {
+            return Err(StreamGap::MorphTangents);
+        }
+        Ok(Self {
             mesh,
             influences,
             morph,
         })
     }
-    /// The document's own primitive `id` with its deformation data.
-    pub fn of(document: &'a AssetDocument, id: MeshId) -> Option<Self> {
-        let mesh = document.primitives().get(id.0)?;
-        Self::new(
-            mesh,
-            document.rig(),
-            document.morphs().and_then(|m| m.primitive(id)),
-            id,
-        )
+    /// The document's own primitive `id` with its deformation data (None:
+    /// no such primitive).
+    pub fn of(document: &'a AssetDocument, id: MeshId) -> Option<Result<Self, StreamGap>> {
+        let view = document.view();
+        if id.0 >= view.primitives().len() {
+            return None;
+        }
+        Some(Self::new(
+            view.primitive(id),
+            view.influences(id),
+            view.morph(id),
+        ))
     }
     /// Total order over the bit patterns of every stream of two vertices:
     /// position, normal, tangent, color, UV channels, skin influences, morph
@@ -118,18 +148,23 @@ pub(crate) fn analyze(
     limits: Limits,
     cancel: &Cancellation,
 ) -> AssetResult<()> {
-    let rig = view.rig();
-    let morphs = view.document().morphs();
     for (i, mesh) in view.primitives().iter().enumerate() {
         cancel.check()?;
         let id = MeshId(i);
         let n = mesh.positions.len();
-        let Some(streams) = VertexStreams::new(mesh, rig, morphs.and_then(|m| m.primitive(id)), id)
-        else {
-            // Deformation data that does not cover the vertices: no exact
-            // comparison is possible, so no G012 for this primitive.
-            report.omit(Code::DuplicateVertex, id, LimitReason::Unsupported);
-            continue;
+        // ADR-0070 3b: a candidate's own influences and targets.
+        let streams = match VertexStreams::new(mesh, view.influences(id), view.morph(id)) {
+            Ok(streams) => streams,
+            // No exact comparison is possible, so no G012 for this
+            // primitive, with the reason in its coverage.
+            Err(gap) => {
+                let reason = match gap {
+                    StreamGap::Uncovered => LimitReason::Unsupported,
+                    StreamGap::MorphTangents => LimitReason::MorphTangents,
+                };
+                report.omit(Code::DuplicateVertex, id, reason);
+                continue;
+            }
         };
         if n.checked_mul(4).is_none_or(|b| b > limits.scratch_bytes) {
             report.omit(Code::DuplicateVertex, id, LimitReason::Scratch);

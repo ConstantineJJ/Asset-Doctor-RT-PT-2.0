@@ -71,11 +71,26 @@ impl RepairKind {
     pub fn index_only(self) -> bool {
         matches!(self, Self::DuplicateTriangles | Self::DegenerateTriangles)
     }
+    /// ADR-0070 §3b/§5.2: the repair changes the vertex set; the influences
+    /// and every morph target delta move with the vertices.
+    pub fn moves_vertices(self) -> bool {
+        matches!(self, Self::UnusedVertices | Self::DuplicateVertices)
+    }
+    /// ADR-0070 §3c/§5.3: the repair rewrites NORMAL (and the morph
+    /// targets' NORMAL deltas).
+    pub fn rewrites_normals(self) -> bool {
+        matches!(self, Self::MissingNormals | Self::ZeroNormals)
+    }
     /// Whether the document allows this repair: every repair on a static
-    /// model; on a model with a skin, clips or morph targets only the
-    /// index-only ones.
+    /// model; on a model with a skin, clips or morph targets the triangle
+    /// repairs (3a), the vertex repairs (3b) and the normals (3c). Each
+    /// planner still refuses what its contract cannot carry, with the
+    /// reason.
     pub fn allowed_on(self, document: &ad_document::AssetDocument) -> bool {
-        self.index_only() || !document.is_read_only()
+        self.index_only()
+            || self.moves_vertices()
+            || self.rewrites_normals()
+            || !document.is_read_only()
     }
 }
 /// ADR-0071 (R6): whether a pose can move this primitive's vertices apart
@@ -83,14 +98,30 @@ impl RepairKind {
 /// animation moves a whole primitive rigidly (an affine map), which keeps a
 /// line a line, so such a primitive does not count.
 pub fn deforms(document: &AssetDocument, mesh: MeshId) -> bool {
-    document
-        .rig()
-        .and_then(|rig| rig.influences(mesh))
-        .is_some()
-        || document
-            .morphs()
-            .and_then(|morphs| morphs.primitive(mesh))
+    let view = document.view();
+    view.influences(mesh).is_some()
+        || view
+            .morph(mesh)
             .is_some_and(|primitive| !primitive.targets.is_empty())
+}
+/// ADR-0070 3b: the candidate's influences and targets against the
+/// document's, through the candidate view the command would publish.
+fn check_deformation_moved(
+    document: &AssetDocument,
+    command: &PreparedRemoval,
+    mesh: MeshId,
+    removed: (&[u32], Option<&[u32]>),
+    cancel: &Cancellation,
+) -> AssetResult<()> {
+    let current = document.view();
+    let candidate = command.candidate(document, cancel)?;
+    let after = document.candidate_view(candidate, cancel)?;
+    verify::check_deformation(
+        (current.influences(mesh), current.morph(mesh)),
+        removed,
+        (after.influences(mesh), after.morph(mesh)),
+        || cancel.check(),
+    )
 }
 /// A triangle that repeats an index: zero area in every pose.
 pub(crate) fn repeats_index(face: &[u32; 3]) -> bool {
@@ -108,6 +139,9 @@ pub struct DuplicatePlan {
     targets: Vec<u32>,
     /// For normals repairs: the complete replacement NORMAL stream.
     normals: Vec<[f32; 3]>,
+    /// ADR-0070 3c: for normals repairs on a primitive with morph targets,
+    /// every target's complete NORMAL delta stream.
+    target_normals: Option<Vec<Vec<[f32; 3]>>>,
     kind: RepairKind,
 }
 /// Kind-neutral name for the same plan type.
@@ -174,11 +208,29 @@ impl DuplicatePlan {
             let keep = self.kind == RepairKind::ZeroNormals;
             let mut normals = reserve::<[f32; 3]>(self.normals.len(), usize::MAX)?;
             normals.extend_from_slice(&self.normals);
-            let command = session.prepare_normals(tag, mesh, normals, keep, cancel)?;
+            let command = session.prepare_normals_with_targets(
+                tag,
+                mesh,
+                normals,
+                keep,
+                self.target_normals.clone(),
+                cancel,
+            )?;
             let after = command.primitive_after(doc, cancel)?;
             verify::check_normals(
                 source,
                 after.normals.as_deref().ok_or_else(mismatch)?,
+                keep,
+                || cancel.check(),
+            )?;
+            // ADR-0070 3c: the targets' NORMAL deltas, through the candidate.
+            let candidate = command.candidate(doc, cancel)?;
+            let view = doc.candidate_view(candidate, cancel)?;
+            verify::check_target_normals(
+                source,
+                doc.view().morph(mesh),
+                after.normals.as_deref().ok_or_else(mismatch)?,
+                view.morph(mesh),
                 keep,
                 || cancel.check(),
             )?;
@@ -202,6 +254,13 @@ impl DuplicatePlan {
                 limits,
                 || cancel.check(),
             )?;
+            check_deformation_moved(
+                doc,
+                &command,
+                mesh,
+                (&self.removed, Some(&self.targets)),
+                cancel,
+            )?;
             return Ok(command);
         }
         if self.kind == RepairKind::UnusedVertices {
@@ -215,6 +274,7 @@ impl DuplicatePlan {
                 limits,
                 || cancel.check(),
             )?;
+            check_deformation_moved(doc, &command, mesh, (&self.removed, None), cancel)?;
             return Ok(command);
         }
         let command = session.prepare_removal(tag, mesh, &self.removed, cancel)?;
@@ -306,6 +366,7 @@ pub fn plan_duplicates(
         removed,
         targets: Vec::new(),
         normals: Vec::new(),
+        target_normals: None,
         kind: RepairKind::DuplicateTriangles,
     })
 }
@@ -402,6 +463,7 @@ pub fn plan_degenerate(
         removed,
         targets: Vec::new(),
         normals: Vec::new(),
+        target_normals: None,
         kind: RepairKind::DegenerateTriangles,
     })
 }
@@ -465,6 +527,7 @@ pub fn plan_unused(
         removed,
         targets: Vec::new(),
         normals: Vec::new(),
+        target_normals: None,
         kind: RepairKind::UnusedVertices,
     })
 }
@@ -495,12 +558,19 @@ pub fn plan_vertex_merge(
     order.extend(0..count as u32);
     cancel.check()?;
     // R2: the same streams as G012, deformation data included.
-    let streams = ad_analysis::VertexStreams::of(document, mesh).ok_or_else(|| {
-        AssetError::new(
-            ErrorCode::InvalidGeometry,
-            "Vertex-merge deformation data does not cover the primitive",
-        )
-    })?;
+    let streams = ad_analysis::VertexStreams::of(document, mesh)
+        .ok_or_else(|| {
+            AssetError::new(
+                ErrorCode::InvalidGeometry,
+                "Unknown vertex-merge source primitive",
+            )
+        })?
+        .map_err(|gap| {
+            AssetError::new(
+                ErrorCode::Unsupported,
+                format!("Слияние вершин отклонено: {}", gap.reason()),
+            )
+        })?;
     order.sort_unstable_by(|&a, &b| streams.order(a, b).then(a.cmp(&b)));
     cancel.check()?;
     let mut pairs = 0usize;
@@ -548,6 +618,7 @@ pub fn plan_vertex_merge(
         removed,
         targets,
         normals: Vec::new(),
+        target_normals: None,
         kind: RepairKind::DuplicateVertices,
     })
 }
@@ -646,7 +717,11 @@ fn scan(
     Ok(removed)
 }
 #[cfg(test)]
+mod deforming_normals_tests;
+#[cfg(test)]
 mod deforming_tests;
+#[cfg(test)]
+mod deforming_weld_tests;
 #[cfg(test)]
 mod degenerate_tests;
 #[cfg(test)]

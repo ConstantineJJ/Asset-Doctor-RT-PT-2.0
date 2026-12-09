@@ -22,6 +22,16 @@ pub enum NodeOp {
     Many(std::sync::Arc<[NodeOp]>),
 }
 
+impl NodeOp {
+    /// Every node this edit moves or takes out.
+    pub fn nodes(&self) -> Box<dyn Iterator<Item = NodeId> + '_> {
+        match self {
+            Self::Local(node, _) | Self::Detach(node) => Box::new(std::iter::once(*node)),
+            Self::Many(ops) => Box::new(ops.iter().flat_map(NodeOp::nodes)),
+        }
+    }
+}
+
 /// All object edits of a document.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeEdits {
@@ -63,6 +73,48 @@ impl NodeEdits {
 }
 
 impl AssetDocument {
+    /// ADR-0070 3d influence graph: every joint, every skin's skeleton
+    /// root, every node holding a skinned mesh, every target of an
+    /// animation channel (TRS and morph weights) and all their ancestors —
+    /// moving any of them moves a deforming part. A node whose subtree holds
+    /// such a node is therefore itself protected.
+    pub fn protected_nodes(&self) -> Vec<bool> {
+        let nodes = self.nodes();
+        let mut marked = vec![false; nodes.len()];
+        let mut mark = |node: NodeId| {
+            if let Some(slot) = marked.get_mut(node.0) {
+                *slot = true;
+            }
+        };
+        if let Some(rig) = self.rig() {
+            for skin in &rig.skins {
+                skin.joints.iter().copied().for_each(&mut mark);
+                skin.skeleton.into_iter().for_each(&mut mark);
+            }
+            for (index, skin) in rig.node_skins.iter().enumerate() {
+                if skin.is_some() {
+                    mark(NodeId(index));
+                }
+            }
+        }
+        for clip in self.animation_clips() {
+            clip.tracks().iter().for_each(|t| mark(t.node()));
+            clip.weights().iter().for_each(|w| mark(w.node()));
+        }
+        with_ancestors(nodes, marked)
+    }
+    /// Nodes a clip animates in translation, rotation or scale.
+    pub(crate) fn trs_targets(&self) -> Vec<bool> {
+        let mut marked = vec![false; self.nodes().len()];
+        for clip in self.animation_clips() {
+            for track in clip.tracks() {
+                if let Some(slot) = marked.get_mut(track.node().0) {
+                    *slot = true;
+                }
+            }
+        }
+        marked
+    }
     pub fn node_edits(&self) -> &NodeEdits {
         &self.node_edits
     }
@@ -94,9 +146,21 @@ impl AssetDocument {
         op: NodeOp,
         cancel: &Cancellation,
     ) -> AssetResult<PreparedRemoval> {
-        self.require_editable()?;
         self.verify_tag(expected, cancel)?;
         let refused = |m: &str| AssetError::new(ErrorCode::Unsupported, m.to_string());
+        // ADR-0070 3d: on a deforming model only nodes outside the influence
+        // graph move or leave the scene.
+        if self.is_read_only() {
+            let protected = self.protected_nodes();
+            if op
+                .nodes()
+                .any(|node| protected.get(node.0).copied().unwrap_or(false))
+            {
+                return Err(refused(
+                    "Объект связан со скином, суставом или анимацией (сам или в своей ветке); у модели с ригом, клипами или морф-целями его нельзя двигать или удалять.",
+                ));
+            }
+        }
         let mut edits = self.node_edits.clone();
         self.apply_node_op(&mut edits, &op, 0, cancel)?;
         // Something must stay in the scene.
@@ -197,9 +261,61 @@ impl AssetDocument {
     }
 }
 
+/// `marked` plus every ancestor of a marked node. Walks parent links at
+/// most once per node, so a malformed cycle cannot loop.
+fn with_ancestors(nodes: &[crate::Node], mut marked: Vec<bool>) -> Vec<bool> {
+    let mut parents = vec![None; nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
+        for child in &node.children {
+            if let Some(slot) = parents.get_mut(child.0) {
+                slot.get_or_insert(index);
+            }
+        }
+    }
+    let mut visited = vec![false; nodes.len()];
+    for start in 0..nodes.len() {
+        if !marked[start] || visited[start] {
+            continue;
+        }
+        let mut node = start;
+        while !std::mem::replace(&mut visited[node], true) {
+            marked[node] = true;
+            match parents[node] {
+                Some(parent) => node = parent,
+                None => break,
+            }
+        }
+    }
+    marked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ancestors_of_marked_nodes_are_marked_once() {
+        let node = |children: &[usize]| crate::Node {
+            name: String::new(),
+            local: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            children: children.iter().map(|c| NodeId(*c)).collect(),
+            meshes: std::sync::Arc::from([]),
+        };
+        // 0 → 1 → 2, 0 → 3; 4 alone; 5 ↔ 6 a malformed cycle.
+        let nodes = [
+            node(&[1, 3]),
+            node(&[2]),
+            node(&[]),
+            node(&[]),
+            node(&[]),
+            node(&[6]),
+            node(&[5]),
+        ];
+        let mut marked = vec![false; 7];
+        marked[2] = true;
+        marked[6] = true;
+        let got = with_ancestors(&nodes, marked);
+        assert_eq!(got, [true, true, true, false, false, true, true]);
+    }
     #[test]
     fn locals_must_be_storable_transforms() {
         let trs = glam::Mat4::from_scale_rotation_translation(

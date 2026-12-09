@@ -5,7 +5,7 @@ use ad_render_vulkan::{
     lighting::ViewLighting,
     ui::{UiFrame, ViewportRect},
 };
-use egui::{Color32, RichText};
+use egui::Color32;
 use winit::{event::WindowEvent, window::Window};
 
 #[path = "compare_ui.rs"]
@@ -83,6 +83,33 @@ pub enum HealthPage {
     Repair,
 }
 
+/// Owner 2026-12-09: how the status line looks (kept in the view settings).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StatusStyle {
+    /// A filled backing under the text (off: the frame and text only).
+    pub backing: bool,
+    /// Backing opacity, 0…1.
+    pub opacity: f32,
+    /// Backing colour (sRGB).
+    pub color: [u8; 3],
+    /// Text size, points.
+    pub font_size: f32,
+}
+impl StatusStyle {
+    pub const FONT_MIN: f32 = 10.;
+    pub const FONT_MAX: f32 = 24.;
+}
+impl Default for StatusStyle {
+    fn default() -> Self {
+        Self {
+            backing: true,
+            opacity: 0.85,
+            color: [22, 24, 30],
+            font_size: 14.,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Actions {
     pub(crate) playback: Option<crate::rig_playback::Controls>,
@@ -100,6 +127,8 @@ pub struct Actions {
     pub(crate) morph_reset: bool,
     /// Owner 2026-12-01: «Очистить сцену» confirmed in its dialog.
     pub clear_scene: bool,
+    /// Owner 2026-12-09: «авто-Compare» was switched (saved with the view).
+    pub auto_compare_changed: bool,
     pub open: bool,
     /// ADR-0068: switch Basic / Multi Compare, or go to the given mode;
     /// show or remove a slot's model.
@@ -471,6 +500,16 @@ pub struct ViewerUi {
     pub skeleton: Option<skeleton_ui::SkeletonOverlay>,
     /// ANIM-01: start the first clip when a model with clips opens.
     pub autoplay: bool,
+    /// Owner 2026-12-09: a single model dropped or opened while one is open
+    /// goes to Multi Compare (on) or replaces it (off, the default).
+    pub auto_compare: bool,
+    /// Owner 2026-12-09: the status line at the top of the viewport — its
+    /// backing on/off, opacity (0…1), colour and font size (points).
+    pub status_style: StatusStyle,
+    /// Where the status line was drawn (the camera ignores the pointer there).
+    status_rect: egui::Rect,
+    #[cfg(test)]
+    auto_compare_rect: egui::Rect,
     /// RIG-05: joint fit results and their viewport projection (current,
     /// suggested, selected).
     pub fit: crate::joint_fit::FitState,
@@ -483,6 +522,8 @@ pub struct ViewerUi {
     /// the «Очистить сцену?» dialog is open.
     pub can_clear: bool,
     pub confirm_clear: bool,
+    /// Owner 2026-12-08: the curtain's sizes at rest or in the shown pose.
+    pub compare_size_mode: crate::compare::SizeMode,
     #[cfg(test)]
     clear_rect: egui::Rect,
     #[cfg(test)]
@@ -746,11 +787,17 @@ impl Default for ViewerUi {
             ui_scale: 1.,
             applied_scale: 1.,
             autoplay: true,
+            auto_compare: false,
+            status_style: StatusStyle::default(),
+            status_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            auto_compare_rect: egui::Rect::NOTHING,
             fit: Default::default(),
             fit_uv: Vec::new(),
             morph_preview: None,
             can_clear: false,
             confirm_clear: false,
+            compare_size_mode: Default::default(),
             #[cfg(test)]
             clear_rect: egui::Rect::NOTHING,
             #[cfg(test)]
@@ -1712,7 +1759,7 @@ impl ViewerUi {
     pub fn camera_at(&self, x: f64, y: f64) -> bool {
         let scale = self.context.pixels_per_point() as f64;
         let p = egui::pos2((x / scale) as f32, (y / scale) as f32);
-        self.scene.contains(p) && !self.strip_rect.contains(p)
+        self.scene.contains(p) && !self.strip_rect.contains(p) && !self.status_rect.contains(p)
     }
     pub fn help(&mut self) {
         self.help = true;
@@ -1822,6 +1869,8 @@ impl ViewerUi {
             let width=root.max_rect().width();
             let height=root.max_rect().height();
             let read_only = asset.is_some_and(|asset| asset.document().is_read_only());
+            // ADR-0070 3d: the model gizmo follows the placement rule.
+            let can_place = asset.is_some_and(|asset| asset.document().can_place());
             self.top_bar(root, width, loading, read_only, &mut actions);
             // ADR-0068: Compare has its slots and its own bottom block, and
             // none of the Basic panels, gizmos or the playback bar.
@@ -1830,29 +1879,6 @@ impl ViewerUi {
             if let Some(view)=compare.as_ref() {
                 self.compare_slots(root,view,&mut actions);
             }
-            egui::Panel::bottom("status").exact_size(if self.error.is_some(){64.}else{32.}).resizable(false).show(root,|ui| {
-                if let Some(error)=&self.error {
-                    ui.add(egui::Label::new(RichText::new(error).color(Color32::from_rgb(255,173,173))).truncate()).hint(error);
-                }
-                ui.horizontal(|ui| {
-                    if loading {
-                        ui.spinner();
-                        if width>=430. {ui.label("Загрузка GLB…");}
-                        actions.cancel|=ui.button(if width>=430. {"Отменить · Esc"} else {"Отменить"}).hint("Отменить загрузку · Esc").clicked();
-                    }
-                    else if let Some(busy)=&self.edit.busy {
-                        ui.spinner();
-                        if width>=430. {ui.label(busy);}
-                        actions.cancel_edit|=ui.button("Отменить подготовку").hint("Модель не изменится · Esc").clicked();
-                    }
-                    else if self.status_warning {ui.add(egui::Label::new(RichText::new(&self.status).color(Color32::from_rgb(255,190,120))).truncate()).hint(&self.status);}
-                    else {ui.label(&self.status);}
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
-                        self.bug_button(ui);
-                        if ui.available_width()>220. {ui.weak("Vulkan · геометрия и базовые цвета");ui.separator();}
-                    });
-                });
-            });
             if let Some(view)=compare.as_ref() {
                 self.compare_block(root,view,&mut actions);
             }
@@ -1896,7 +1922,7 @@ impl ViewerUi {
                 }
                 // ADR-0068: the simplified gizmo of «Свободный» too.
                 let free=compare.as_ref().is_some_and(|v| v.submode==crate::compare::SubMode::Free);
-                if ((basic && !read_only) || free) && asset.is_some() && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
+                if ((basic && can_place) || free) && asset.is_some() && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
                     self.model_gizmo_ui(&context,root,gizmo,&mut actions);
                 } else {
                     self.model_turn=None;
@@ -1909,6 +1935,8 @@ impl ViewerUi {
                     self.lamp_hot=None;
                 }
                 self.pointer_on_gizmo |= self.lamp_hot.is_some();
+                // Owner 2026-12-09: the status line at the top of the viewport.
+                self.status_line(&context,basic,loading,width,&mut actions);
                 if basic {
                     self.work_tree_strip(root,width);
                     self.corner_overlay(&context,width,loading,&mut actions);
@@ -2114,7 +2142,9 @@ mod tests {
         for (w, h) in [(1200., 760.), (320., 240.)] {
             let (out, rect, _) = ui.layout(raw(w, h), None, false);
             assert!(rect.width() > 100. && rect.height() > 100.);
-            assert!(rect.top() >= 48. && rect.bottom() <= h - 32.);
+            // Owner 2026-12-09: no bottom status bar — the viewport reaches
+            // the window's bottom edge; the status line sits at its top.
+            assert!(rect.top() >= 48. && rect.bottom() <= h);
             if w > 680. {
                 assert!(rect.right() < w - 200.);
             }
@@ -2731,15 +2761,81 @@ FORMAT=32-bit_rle_rgbe
         let actions = click(&mut ui, None, top, size);
         assert_eq!(actions.camera_view, Some(crate::camera::View::Top));
         assert!(ui.undo_rect.width() < 50., "Undo is an icon now");
+        // Owner 2026-12-09: the log button ends the status line at the top.
         let bug = ui.bug_rect;
         assert!(
-            bug.is_positive() && bug.right() > size.0 - 40. && bug.bottom() > size.1 - 40.,
-            "{bug:?}"
+            bug.is_positive() && ui.status_rect.contains_rect(bug) && bug.top() < 120.,
+            "{bug:?} {:?}",
+            ui.status_rect
         );
         click(&mut ui, None, bug, size);
         assert!(ui.show_log);
         crate::log::push("test line for the log window");
         warm(&mut ui, None, size);
+    }
+    /// Owner 2026-12-09: the status line sits at the top of the viewport,
+    /// right of «Work-Tree» (no grey strip behind it) and left of the right
+    /// block; the camera ignores the pointer over it; its style is kept in
+    /// the view settings; the backing can be switched off.
+    #[test]
+    fn the_status_line_sits_at_the_top_and_keeps_its_style() {
+        let mut ui = ViewerUi::default();
+        let size = (1600., 900.);
+        ui.set_status("Открыт Twin_Cubes.glb", false);
+        warm(&mut ui, None, size);
+        let line = ui.status_rect;
+        assert!(line.is_positive(), "{line:?}");
+        assert!(line.top() >= super::panels::TOP_BAR && line.top() < super::panels::TOP_BAR + 20.);
+        assert!(line.left() > ui.tree_rect.right(), "right of Work-Tree");
+        assert!(line.right() <= ui.scene.right(), "inside the viewport");
+        assert!(ui.strip_rect.width() < 160., "only the button, no strip");
+        let scale = ui.context.pixels_per_point() as f64;
+        let c = line.center();
+        assert!(!ui.camera_at(c.x as f64 * scale, c.y as f64 * scale));
+        // Larger text makes a taller line.
+        ui.status_style.font_size = 22.;
+        warm(&mut ui, None, size);
+        assert!(ui.status_rect.height() > line.height());
+        // Style and «авто-Compare» are saved and read back.
+        ui.status_style = StatusStyle {
+            backing: false,
+            opacity: 0.4,
+            color: [10, 60, 120],
+            font_size: 18.,
+        };
+        ui.auto_compare = true;
+        let saved = ui.view_settings();
+        let mut back = ViewerUi::default();
+        let mut warnings = Vec::new();
+        back.apply_view_settings(&saved, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back.status_style, ui.status_style);
+        assert!(back.auto_compare);
+        // Out-of-range values keep the defaults and are reported.
+        let mut bad = saved.clone();
+        bad["status_bar"]["opacity"] = serde_json::json!(3.0);
+        bad["status_bar"]["color"] = serde_json::json!([1, 2]);
+        let mut other = ViewerUi::default();
+        other.apply_view_settings(&bad, &mut warnings);
+        assert_eq!(other.status_style.opacity, StatusStyle::default().opacity);
+        assert_eq!(other.status_style.color, StatusStyle::default().color);
+        assert!(!warnings.is_empty());
+    }
+    /// Owner 2026-12-09: «авто-Compare» is off by default; its button next to
+    /// the mode buttons switches it.
+    #[test]
+    fn the_auto_compare_button_switches_and_starts_off() {
+        let mut ui = ViewerUi::default();
+        assert!(!ui.auto_compare);
+        let size = (1600., 900.);
+        warm(&mut ui, None, size);
+        let button = ui.auto_compare_rect;
+        let compare = ui.mode_rects.iter().find(|m| m.0).unwrap().1;
+        assert!(button.is_positive() && button.left() >= compare.right());
+        let actions = click(&mut ui, None, button, size);
+        assert!(ui.auto_compare && actions.auto_compare_changed);
+        let actions = click(&mut ui, None, button, size);
+        assert!(!ui.auto_compare && actions.auto_compare_changed);
     }
     #[test]
     fn work_tree_strip_opens_the_left_block_and_the_eye_hides_a_node() {
@@ -3368,7 +3464,7 @@ FORMAT=32-bit_rle_rgbe
     /// ADR-0070 §3a: on a model with a skin, clips and a morph target the
     /// triangle repairs open their preview; the normals repair stays off.
     #[test]
-    fn a_deforming_model_offers_only_the_triangle_repairs() {
+    fn a_deforming_model_offers_the_repairs_its_rule_allows() {
         let asset = crate::imports::prepare(&crate::worker::Request {
             ticket: 1,
             input: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3395,7 +3491,7 @@ FORMAT=32-bit_rle_rgbe
         for (kind, rect) in rects {
             let actions = click(&mut ui, Some(&asset), rect, (1400., 1000.));
             let offered = actions.preview.map(|(_, k)| k);
-            if kind.index_only() {
+            if kind.allowed_on(asset.document()) {
                 assert_eq!(offered, Some(kind), "{kind:?} opens its preview");
             } else {
                 assert_eq!(offered, None, "{kind:?} stays off");

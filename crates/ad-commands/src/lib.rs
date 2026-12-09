@@ -193,13 +193,26 @@ impl Session {
         keep_authored: bool,
         cancel: &Cancellation,
     ) -> AssetResult<PreparedRemoval> {
+        self.prepare_normals_with_targets(expected, mesh, normals, keep_authored, None, cancel)
+    }
+    /// ADR-0070 3c: normals with the NORMAL deltas of every morph target.
+    pub fn prepare_normals_with_targets(
+        &self,
+        expected: DocumentTag,
+        mesh: MeshId,
+        normals: Vec<[f32; 3]>,
+        keep_authored: bool,
+        target_normals: Option<Vec<Vec<[f32; 3]>>>,
+        cancel: &Cancellation,
+    ) -> AssetResult<PreparedRemoval> {
         self.document.verify_tag(expected, cancel)?;
         self.admit(self.document.primitive_capacity_bytes(mesh)?)?;
-        let plan = self.document.prepare_normals(
+        let plan = self.document.prepare_normals_with_targets(
             expected,
             mesh,
             normals,
             keep_authored,
+            target_normals,
             self.import_limits,
             cancel,
         )?;

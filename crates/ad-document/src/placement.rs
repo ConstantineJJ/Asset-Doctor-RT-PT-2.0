@@ -118,6 +118,19 @@ impl Placement {
 }
 
 impl AssetDocument {
+    /// ADR-0070 3d: the placement is written into the scene roots; a root a
+    /// clip animates in TRS would have it overwritten, so such a model is not
+    /// placed (owner 2026-12-09).
+    pub fn can_place(&self) -> bool {
+        if !self.is_read_only() {
+            return true;
+        }
+        let animated = self.trs_targets();
+        !self
+            .scene_roots()
+            .iter()
+            .any(|root| animated.get(root.0).copied().unwrap_or(false))
+    }
     /// Current placement of the model (identity after import).
     pub fn placement(&self) -> Placement {
         self.placement
@@ -131,8 +144,13 @@ impl AssetDocument {
         placement: Placement,
         cancel: &Cancellation,
     ) -> AssetResult<PreparedRemoval> {
-        self.require_editable()?;
         self.verify_tag(expected, cancel)?;
+        if placement != self.placement && !self.can_place() {
+            return Err(AssetError::new(
+                ErrorCode::Unsupported,
+                "Корень модели анимирован клипом (сдвиг, поворот или масштаб): клип перезапишет размещение. Размещение модели недоступно.",
+            ));
+        }
         if !placement.valid() {
             return Err(AssetError::new(
                 ErrorCode::Unsupported,

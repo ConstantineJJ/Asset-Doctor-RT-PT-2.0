@@ -299,13 +299,17 @@ struct App {
     compare_open_basic: Option<usize>,
     compare_highlight: Option<bool>,
     basic_posed: bool,
-    /// Smoke: the last pose shown per slot (clip, time).
+    /// The last pose shown per slot (clip, time); None: the rest pose.
+    /// ADR-0071 (R11): clicks and the curtain's posed size use it too.
     compare_shown_pose: Vec<Option<(usize, f32)>>,
+    /// R11: per slot, the shown pose's triangles for picking, with the
+    /// pose they belong to (document, revision, clip, time bits).
+    compare_pose_picks: std::collections::HashMap<usize, PosePick>,
     /// ADR-0068 step 8: the Compare measurement (models, stage, timings).
     measure: Option<measure::Measure>,
-    /// Owner 2026-12-01: the last click on a Compare model (slot, when):
-    /// a second one on the same model soon after opens it in Basic.
-    compare_last_click: Option<(usize, Instant)>,
+    /// Owner 2026-12-01: the last click that hit a Compare model; a second
+    /// hit on the same model, soon and near it, opens it in Basic (R11).
+    compare_last_click: Option<CompareClick>,
     /// R5: the curtain table's statistics, kept per model state.
     stats_cache: std::cell::RefCell<compare::StatsCache>,
     /// R3: the measurement's result once it ended (None: no measurement).
@@ -334,9 +338,59 @@ struct CompareClip {
     layout: Option<Option<std::sync::Arc<ad_document::SkinLayout>>>,
 }
 
+/// Files dropped or chosen together: true when they open in Basic (a single
+/// file with nothing open, or — «авто-Compare» off, owner 2026-12-09 —
+/// replacing the open model); false when Multi Compare takes them (Compare
+/// open, several files, or «авто-Compare» on with a model open).
+fn opens_in_basic(
+    compare_open: bool,
+    model_open: bool,
+    files: usize,
+    importing: bool,
+    auto_compare: bool,
+) -> bool {
+    !compare_open && files == 1 && !importing && (!model_open || !auto_compare)
+}
+
 /// Owner 2026-12-01: two clicks on the same Compare model within this time
 /// open it in Basic (the usual Windows double-click time).
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// ADR-0071 (R11): the second click of a double click lands this near the
+/// first (logical points; scaled by the window's DPI).
+const DOUBLE_CLICK_DISTANCE: f64 = 8.;
+
+/// A scene ray in a Compare model's own frame (its place: offset, scale and
+/// turn about Y); the ray parameter t stays the scene's.
+fn local_ray(
+    place: ad_render_vulkan::renderer::ScenePlace,
+    origin: glam::Vec3,
+    direction: glam::Vec3,
+) -> (glam::Vec3, glam::Vec3) {
+    let (s, c) = place.yaw.sin_cos();
+    let back = |v: glam::Vec3| glam::Vec3::new(c * v.x - s * v.z, v.y, s * v.x + c * v.z);
+    (
+        back((origin - glam::Vec3::from_array(place.offset)) / place.scale),
+        back(direction / place.scale),
+    )
+}
+
+/// R11: a slot's posed triangles for picking, keyed by the pose they belong
+/// to (document, revision, clip, time bits).
+type PosePick = (
+    (ad_document::DocumentId, u64, usize, u32),
+    std::sync::Arc<ad_document::GeometrySnapshot>,
+    picking::PickData,
+);
+
+/// ADR-0071 (R11): a click in Compare that hit a model's shown triangles.
+#[derive(Clone, Copy)]
+struct CompareClick {
+    slot: usize,
+    document: ad_document::DocumentId,
+    at: Instant,
+    x: f64,
+    y: f64,
+}
 
 /// ADR-0068: the Basic state put aside while Compare is open. The Basic
 /// model, its history and unsaved edits are not changed; Compare may show
@@ -356,6 +410,11 @@ impl App {
     fn finish(&mut self, event_loop: &ActiveEventLoop) {
         if self.closed {
             return;
+        }
+        // R13: closing before the measurement ended is Incomplete (one
+        // result line, a non-zero exit).
+        if let Some(m) = self.measure.as_mut() {
+            self.measure_status = Some(m.abort("closed before the measurement ended"));
         }
         self.save_view_settings(true);
         self.closed = true;
@@ -569,8 +628,23 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        if self.parked.is_none() && self.current.is_none() && paths.len() == 1 && !self.importing {
+        // A single file opens in Basic when nothing is open, and — owner
+        // 2026-12-09, «авто-Compare» off (the default) — replaces the open
+        // model (after the unsaved-edits question). With it on, or with
+        // several files, Multi Compare takes them.
+        if opens_in_basic(
+            self.parked.is_some(),
+            self.current.is_some(),
+            paths.len(),
+            self.importing,
+            self.ui.auto_compare,
+        ) {
             let path = paths.into_iter().next().expect("One path");
+            eprintln!(
+                "route_single replace={} auto_compare={}",
+                self.current.is_some(),
+                self.ui.auto_compare
+            );
             self.pending_guard = Some(AfterSave::Open(path));
             return;
         }
@@ -808,8 +882,14 @@ impl App {
         // ADR-0068 step 7: the table only when its curtain is open.
         if self.ui.curtain_open() {
             let mut cache = self.stats_cache.borrow_mut();
+            // Owner 2026-12-08: sizes at rest or in the pose each model shows.
+            let posed = self.ui.compare_size_mode == compare::SizeMode::Pose;
             view.stats = (0..compare::SLOTS)
-                .filter_map(|slot| self.slot_asset(slot).map(|a| cache.get(slot, a)))
+                .filter_map(|slot| {
+                    let pose = self.compare_shown_pose[slot].filter(|_| posed);
+                    self.slot_asset(slot)
+                        .map(|a| cache.get_posed(slot, a, pose))
+                })
                 .collect();
         }
         for (slot, entry) in view.slots.iter_mut().enumerate() {
@@ -999,12 +1079,7 @@ impl App {
             m.finish(false);
             return true;
         }
-        if m.started.elapsed().as_secs() > measure::TIMEOUT_SECONDS {
-            m.incomplete(
-                &format!("stage{}", m.stage),
-                format!("timeout after {} s", measure::TIMEOUT_SECONDS),
-            );
-            m.finish(false);
+        if m.check_timeout(now) {
             return true;
         }
         let phases = measure::PHASES.len();
@@ -1022,8 +1097,7 @@ impl App {
                     self.compare.count(),
                     m.phase_started.elapsed().as_secs_f32()
                 );
-                let wanted = m.paths.clone();
-                m.check_models("load", &wanted, &self.compare_paths());
+                m.check_models("load", &self.compare_paths());
                 let started = Instant::now();
                 for slot in 0..compare::SLOTS {
                     if let Some(asset) = self.slot_asset(slot) {
@@ -1083,8 +1157,12 @@ impl App {
                     m.pose_ms.clear();
                     m.redraw_ms.clear();
                     m.view_ms.clear();
+                    // R13: the composition at the phase's start (a model
+                    // dropped or removed meanwhile changes what is timed).
+                    m.check_models(&format!("{name}_start"), &self.compare_paths());
                     m.stage += 1;
                 } else if m.durations.len() >= measure::WARMUP + measure::FRAMES {
+                    m.check_models(&format!("{name}_end"), &self.compare_paths());
                     let mut times: Vec<f32> = m.durations[measure::WARMUP..].to_vec();
                     let average = times.iter().sum::<f32>() / times.len() as f32;
                     times.sort_by(f32::total_cmp);
@@ -1133,7 +1211,6 @@ impl App {
                     return true;
                 }
                 let phase = format!("round{}", m.round + 1);
-                m.before = self.compare_paths();
                 let slots: Vec<usize> = (0..compare::SLOTS)
                     .filter(|&s| self.compare.slots[s].is_some())
                     .take(5)
@@ -1160,8 +1237,9 @@ impl App {
             {
                 m.round += 1;
                 let phase = format!("round{}", m.round);
-                let before = std::mem::take(&mut m.before);
-                m.check_models(&phase, &before, &self.compare_paths());
+                // R13: against the requested files, not the models
+                // before the round.
+                m.check_models(&phase, &self.compare_paths());
                 self.measure_memory(&format!("{phase}_added"));
                 m.stage -= 1;
             }
@@ -1172,19 +1250,42 @@ impl App {
     /// ADR-0068: a click in Compare chooses the model under the pointer —
     /// its viewport in «Вьюпорты», otherwise the nearest triangle hit.
     fn compare_click(&mut self, x: f64, y: f64) {
-        let slot = if self.in_viewports() {
-            self.viewport_slot_at(x, y)
+        // ADR-0071 (R11): a click chooses a viewport by its cell, but only a
+        // hit on a model's shown triangles counts toward a double click.
+        let (slot, hit) = if self.in_viewports() {
+            let slot = self.viewport_slot_at(x, y);
+            (slot, slot.filter(|&s| self.viewport_pick(s, x, y)))
         } else {
-            self.compare_pick(x, y)
+            let hit = self.compare_pick(x, y);
+            (hit, hit)
         };
-        // Owner 2026-12-01: a double click on a model opens it in Basic.
+        // Owner 2026-12-01: a double click on a model opens it in Basic:
+        // the same model hit twice, soon, and near the first click.
         let now = Instant::now();
-        let double = slot.is_some()
-            && self
-                .compare_last_click
-                .is_some_and(|(last, at)| Some(last) == slot && now - at <= DOUBLE_CLICK);
-        self.compare_last_click = if double { None } else { slot.map(|s| (s, now)) };
-        if double && let Some(slot) = slot {
+        let near = DOUBLE_CLICK_DISTANCE * f64::from(self.ui.context.pixels_per_point());
+        let document = hit
+            .and_then(|s| self.slot_asset(s))
+            .map(|a| a.document().id());
+        let double = match (hit, document, self.compare_last_click) {
+            (Some(slot), Some(document), Some(last)) => {
+                last.slot == slot
+                    && last.document == document
+                    && now - last.at <= DOUBLE_CLICK
+                    && (last.x - x).hypot(last.y - y) <= near
+            }
+            _ => false,
+        };
+        self.compare_last_click = match (hit, document) {
+            (Some(slot), Some(document)) if !double => Some(CompareClick {
+                slot,
+                document,
+                at: now,
+                x,
+                y,
+            }),
+            _ => None,
+        };
+        if double && let Some(slot) = hit {
             eprintln!("compare_double_click slot={slot}");
             self.compare_open_basic = Some(slot);
             return;
@@ -1198,43 +1299,104 @@ impl App {
         }
     }
     /// The Compare model hit first by the pointer's ray (each model's own
-    /// triangles, seen where it stands).
+    /// triangles, seen where it stands, in the pose it shows — R11).
     fn compare_pick(&mut self, x: f64, y: f64) -> Option<usize> {
         let uv = self.ui.viewport_uv(x, y)?;
         let (w, h) = self.last_view;
         let (origin, direction) = picking::ray(&self.camera, uv, w, h)?;
-        let models: Vec<(
-            usize,
-            ad_document::DocumentId,
-            std::sync::Arc<ad_document::GeometrySnapshot>,
-            ad_render_vulkan::renderer::ScenePlace,
-        )> = self
+        let models: Vec<(usize, ad_render_vulkan::renderer::ScenePlace)> = self
             .compare_layout()
             .into_iter()
-            .filter_map(|(slot, id, _, place, _)| {
-                self.slot_snapshot(slot)
-                    .map(|snapshot| (slot, id, snapshot, place))
-            })
+            .map(|(slot, _, _, place, _)| (slot, place))
             .collect();
         let mut best: Option<(usize, f32)> = None;
-        for (slot, id, snapshot, place) in models {
-            let data = self
-                .compare_picks
-                .entry(id.0)
-                .or_insert_with(|| picking::PickData::new(&snapshot));
-            // The ray in the model's own frame (same t as in the scene).
-            let (s, c) = place.yaw.sin_cos();
-            let back = |v: glam::Vec3| glam::Vec3::new(c * v.x - s * v.z, v.y, s * v.x + c * v.z);
-            let local_origin = back((origin - glam::Vec3::from_array(place.offset)) / place.scale);
-            let local_direction = back(direction / place.scale);
-            if let Some((_, t)) =
-                picking::pick(&snapshot, data, local_origin, local_direction, |_| false)
+        for (slot, place) in models {
+            let (o, d) = local_ray(place, origin, direction);
+            if let Some(t) = self.compare_pick_hit(slot, o, d)
                 && best.is_none_or(|b| t < b.1)
             {
                 best = Some((slot, t));
             }
         }
         best.map(|b| b.0)
+    }
+    /// ADR-0071 (R11): whether the pointer in a viewport hits that
+    /// viewport's model (its own camera and cell).
+    fn viewport_pick(&mut self, slot: usize, x: f64, y: f64) -> bool {
+        let Some(&(_, cell)) = self.compare_cells.iter().find(|(s, _)| *s == slot) else {
+            return false;
+        };
+        let (w, h) = (
+            cell[2].max(1.).round() as u32,
+            cell[3].max(1.).round() as u32,
+        );
+        let uv = [
+            (x as f32 - cell[0]) / cell[2].max(1.),
+            (y as f32 - cell[1]) / cell[3].max(1.),
+        ];
+        let Some((origin, direction)) = picking::ray(&self.compare_cameras[slot], uv, w, h) else {
+            return false;
+        };
+        let Some(place) = self
+            .compare_layout()
+            .into_iter()
+            .find(|m| m.0 == slot)
+            .map(|m| m.3)
+        else {
+            return false;
+        };
+        let (o, d) = local_ray(place, origin, direction);
+        self.compare_pick_hit(slot, o, d).is_some()
+    }
+    /// ADR-0071 (R11): the ray parameter of a slot's hit, tested against the
+    /// triangles on screen — the pose its clip shows (playing or paused), or
+    /// the rest snapshot. The posed triangles are kept per slot until the
+    /// pose changes.
+    fn compare_pick_hit(
+        &mut self,
+        slot: usize,
+        origin: glam::Vec3,
+        direction: glam::Vec3,
+    ) -> Option<f32> {
+        let asset = self.slot_asset(slot)?;
+        let document = asset.document();
+        let id = document.id();
+        if let Some((clip, time)) = self.compare_shown_pose.get(slot).copied().flatten() {
+            let key = (id, document.revision(), clip, time.to_bits());
+            let fresh = self
+                .compare_pose_picks
+                .get(&slot)
+                .is_none_or(|(k, _, _)| *k != key);
+            let posed = if fresh {
+                Some(
+                    document
+                        .view()
+                        .animated_snapshot(
+                            clip,
+                            time,
+                            None,
+                            ad_document::ImportLimits::default(),
+                            &ad_document::Cancellation::default(),
+                        )
+                        .ok()?,
+                )
+            } else {
+                None
+            };
+            if let Some(snapshot) = posed {
+                let snapshot = std::sync::Arc::new(snapshot);
+                let data = picking::PickData::new(&snapshot);
+                self.compare_pose_picks.insert(slot, (key, snapshot, data));
+            }
+            let (_, snapshot, data) = self.compare_pose_picks.get(&slot)?;
+            return picking::pick(snapshot, data, origin, direction, |_| false).map(|(_, t)| t);
+        }
+        let snapshot = asset.snapshot().clone();
+        let data = self
+            .compare_picks
+            .entry(id.0)
+            .or_insert_with(|| picking::PickData::new(&snapshot));
+        picking::pick(&snapshot, data, origin, direction, |_| false).map(|(_, t)| t)
     }
     /// The snapshot of a slot's model, wherever it is kept.
     fn slot_snapshot(&self, slot: usize) -> Option<std::sync::Arc<ad_document::GeometrySnapshot>> {
@@ -1503,6 +1665,7 @@ impl App {
         if self.compare.remove(slot) {
             if let Some(document) = document {
                 self.compare_picks.remove(&document.0);
+                self.compare_pose_picks.remove(&slot);
             }
             self.compare_clips[slot] = CompareClip::default();
             self.compare_shown_pose[slot] = None;
@@ -1551,6 +1714,7 @@ impl App {
         self.camera = parked.camera;
         self.camera.reach_bounds(None);
         self.compare_picks.clear();
+        self.compare_pose_picks.clear();
         self.playback.reset();
         if parked.playback.clip.is_some() {
             self.playback.apply(parked.playback);
@@ -1623,6 +1787,7 @@ impl App {
             self.free_preview = None;
             self.free_turning = None;
             self.compare.submode = submode;
+            self.compare_last_click = None;
             self.compare_fit = true;
             eprintln!("compare_submode {submode:?}");
         }
@@ -1850,6 +2015,35 @@ impl App {
                     if opened != Some(slot) {
                         return Err("Compare smoke: a double click did not open the model".into());
                     }
+                    // ADR-0071 (R11): a second hit far from the first does not
+                    // open; two clicks on the background do not either.
+                    let document = self.slot_asset(slot).map(|a| a.document().id());
+                    if let Some(document) = document {
+                        let far = 100. * f64::from(self.ui.context.pixels_per_point());
+                        self.compare_last_click = Some(CompareClick {
+                            slot,
+                            document,
+                            at: Instant::now(),
+                            x: x + far,
+                            y,
+                        });
+                    }
+                    self.compare_click(x, y);
+                    let far_opened = self.compare_open_basic.take();
+                    let (bx, by) = self.ui.viewport_pixel([0.01, 0.01]);
+                    let background = self.compare_pick(bx, by);
+                    self.compare_click(bx, by);
+                    self.compare_click(bx, by);
+                    let background_opened = self.compare_open_basic.take();
+                    eprintln!(
+                        "compare_smoke double_click far_opened={far_opened:?} background={background:?} background_opened={background_opened:?}"
+                    );
+                    if far_opened.is_some() || background.is_some() || background_opened.is_some() {
+                        return Err(
+                            "Compare smoke: a double click opened a model it did not hit twice"
+                                .into(),
+                        );
+                    }
                 }
                 self.compare_submode = Some(compare::SubMode::Lineup);
                 self.compare_smoke = Some(20);
@@ -1920,6 +2114,33 @@ impl App {
                     return Err(
                         "Compare smoke: the clip pose on the GPU differs from the CPU".into(),
                     );
+                }
+                // ADR-0071 (R11): a click is tested against the pose on
+                // screen — aimed at the middle of the posed first triangle.
+                let (w, h) = self.last_view;
+                let target = self
+                    .compare_layout()
+                    .into_iter()
+                    .find(|m| m.0 == slot)
+                    .and_then(|(_, _, _, place, _)| {
+                        let corner = |k: usize| {
+                            let i = *expected.indices.get(k)? as usize;
+                            expected
+                                .positions
+                                .get(i)
+                                .map(|p| glam::Vec3::from_array(*p))
+                        };
+                        let middle = (corner(0)? + corner(1)? + corner(2)?) / 3.;
+                        let centre = place.apply(middle.to_array());
+                        self.camera.project(centre, w, h)
+                    });
+                if let Some(uv) = target {
+                    let (x, y) = self.ui.viewport_pixel(uv);
+                    let picked = self.compare_pick(x, y);
+                    eprintln!("compare_smoke pose_pick slot={slot} picked={picked:?}");
+                    if picked != Some(slot) {
+                        return Err("Compare smoke: a click missed the posed model".into());
+                    }
                 }
                 self.compare_play_all = Some(true);
                 self.compare_smoke = Some(23);
@@ -2294,13 +2515,16 @@ impl App {
         if self.importing || self.editing || self.saving || self.parked.is_some() {
             return false;
         }
-        // ADR-0070 §3a: on a model with a skin, clips or morph targets only
-        // the triangle repairs (G001, G002) edit geometry.
+        // ADR-0070 §3a–§3d: on a model with a skin, clips or morph targets
+        // each repair asks its own rule; placement and object edits are
+        // checked by the document (influence graph, animated roots).
         // Undo / Redo: the document checks each history entry itself.
-        let allowed = matches!(kind, EditKind::Undo | EditKind::Redo)
-            || kind
-                .repair()
-                .is_some_and(|(_, repair)| repair.allowed_on(asset.document()));
+        let allowed = matches!(
+            kind,
+            EditKind::Undo | EditKind::Redo | EditKind::Place(_) | EditKind::Node(_)
+        ) || kind
+            .repair()
+            .is_some_and(|(_, repair)| repair.allowed_on(asset.document()));
         if matches!(kind, EditKind::Animation(..)) {
             self.playback.pause_for_edit();
         } else if !allowed && let Err(error) = asset.document().require_editable() {
@@ -2630,11 +2854,18 @@ impl App {
             return Ok(());
         }
         if self.edit_mesh.is_none() && self.smoke_object {
-            // ADR-0048 smoke: move node 1, Undo, Redo, delete node 2.
+            // ADR-0048 smoke: move node 1, Undo, Redo, delete node 2. ADR-0070
+            // 3d (Deforming_Objects): Twin (6) and Holder (7), outside the
+            // influence graph.
             self.ensure_pick_cache();
+            let deforming = self
+                .current
+                .as_ref()
+                .is_some_and(|asset| asset.document().is_read_only());
+            let (move_node, delete_node) = if deforming { (6, 7) } else { (1, 2) };
             let moved = self
                 .object_edit(
-                    ad_document::NodeId(1),
+                    ad_document::NodeId(move_node),
                     glam::Mat4::from_translation(glam::Vec3::new(0.25, 0.5, -0.125))
                         * glam::Mat4::from_rotation_y(0.3),
                 )
@@ -2644,12 +2875,27 @@ impl App {
                 moved,
                 EditKind::Undo,
                 EditKind::Redo,
-                EditKind::Node(ad_document::NodeOp::Detach(ad_document::NodeId(2))),
+                EditKind::Node(ad_document::NodeOp::Detach(ad_document::NodeId(
+                    delete_node,
+                ))),
             ]);
         }
         if self.edit_mesh.is_none() && self.smoke_place {
             let asset = self.current.as_ref().ok_or("Place smoke has no model")?;
-            let bounds = asset.snapshot().bounds;
+            // ADR-0070 3d: an animated model shows its playing clip; a
+            // placement publishes the rest pose, so the expected bounds are
+            // the rest pose's.
+            let bounds = if asset.document().is_read_only() {
+                asset
+                    .document()
+                    .snapshot(
+                        ad_document::ImportLimits::default(),
+                        &Cancellation::default(),
+                    )?
+                    .bounds
+            } else {
+                asset.snapshot().bounds
+            };
             let mut delta = model_gizmo::Delta::new(model_gizmo::pivot(bounds));
             delta.factor = 1.5;
             delta.offset = [model_gizmo::handle_length(bounds), 0., 0.];
@@ -3409,6 +3655,7 @@ impl App {
             .collect();
         self.compare_shown_pose = vec![None; compare::SLOTS];
         self.compare_picks.clear();
+        self.compare_pose_picks.clear();
         self.compare_last_click = None;
         *self.stats_cache.borrow_mut() = Default::default();
         self.imports.cancel();
@@ -3453,6 +3700,7 @@ impl App {
         };
         self.compare_clips[slot] = CompareClip::default();
         self.compare_picks.clear();
+        self.compare_pose_picks.clear();
         self.playback.reset();
         self.ui.playback = self.playback.controls;
         self.reset_gizmo_state();
@@ -4002,12 +4250,6 @@ impl App {
         if self.model_pending || self.editing || self.object_drag.is_some() {
             return;
         }
-        if let Some(asset) = self.current.as_ref()
-            && let Err(error) = asset.document().require_editable()
-        {
-            self.ui.set_status(error.to_string(), true);
-            return;
-        }
         if self.ui.tree.all_selected().is_empty() {
             let picked = self.pick_at(x, y);
             self.ui.tree.select_only(picked);
@@ -4018,6 +4260,23 @@ impl App {
                 .set_status("Захват: наведите на объект или выделите объекты", true);
             return;
         };
+        // ADR-0070 3d: objects in the influence graph of a deforming model
+        // stay where they are.
+        if let Some(asset) = self.current.as_ref()
+            && asset.document().is_read_only()
+        {
+            let protected = asset.document().protected_nodes();
+            if nodes
+                .iter()
+                .any(|n| protected.get(n.0).copied().unwrap_or(false))
+            {
+                self.ui.set_status(
+                    "Захват: объект связан со скином, суставом или анимацией — его нельзя двигать",
+                    true,
+                );
+                return;
+            }
+        }
         // The objects' centre sticks to the pointer.
         self.ensure_pick_cache();
         let Some(cache) = self.pick_cache.as_ref() else {
@@ -5419,6 +5678,18 @@ impl App {
         if actions.open {
             self.open_requested();
         }
+        if actions.auto_compare_changed {
+            let on = self.ui.auto_compare;
+            eprintln!("auto_compare {on}");
+            self.ui.set_status(
+                if on {
+                    "Авто-Compare включён: новая модель при открытой уйдёт в Multi Compare"
+                } else {
+                    "Авто-Compare выключен: новая модель заменит текущую"
+                },
+                false,
+            );
+        }
         // Owner 2026-12-01: «Очистить сцену» (confirmed in its dialog); the
         // unsaved guard runs first for the Basic model.
         if actions.clear_scene {
@@ -5882,6 +6153,8 @@ impl ApplicationHandler for App {
                 self.mouse = None;
                 self.mouse_drag = None;
                 self.cursor = None;
+                // R11: a double click does not span a focus change.
+                self.compare_last_click = None;
                 self.modifiers = ModifiersState::default();
                 Ok(())
             }
@@ -6065,6 +6338,15 @@ impl ApplicationHandler for App {
                 Ok(())
             }
             WindowEvent::CursorMoved { position, .. } => {
+                // R11: a drag (camera, gizmo) between two clicks breaks the
+                // double click.
+                if self.mouse_drag.is_some()
+                    || self
+                        .press
+                        .is_some_and(|(px, py)| (px - position.x).hypot(py - position.y) >= 5.)
+                {
+                    self.compare_last_click = None;
+                }
                 if let Some((x, y)) = self.cursor {
                     let dx = (position.x - x) as f32;
                     let dy = (position.y - y) as f32;
@@ -6716,6 +6998,7 @@ fn run() -> GpuResult<()> {
         free_turning: None,
         compare_free_reset: false,
         compare_picks: std::collections::HashMap::new(),
+        compare_pose_picks: std::collections::HashMap::new(),
         compare_clips: (0..compare::SLOTS)
             .map(|_| CompareClip::default())
             .collect(),
@@ -6805,8 +7088,12 @@ fn run() -> GpuResult<()> {
     if let Some(error) = app.error {
         return Err(error.into());
     }
-    // R3: automation reads a measurement that did not pass as a failure.
-    if let Some(status) = app.measure_status
+    // R3/R13: automation reads a measurement that did not pass — or never
+    // wrote its result — as a failure.
+    let status = app
+        .measure_status
+        .or(app.measure.as_ref().map(|_| measure::Status::Incomplete));
+    if let Some(status) = status
         && status != measure::Status::Passed
     {
         return Err(format!("Compare measurement result: {status:?}").into());
@@ -6826,5 +7113,24 @@ fn main() {
             native::show_error(&error.to_string());
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::opens_in_basic;
+
+    #[test]
+    fn a_single_model_replaces_unless_auto_compare_is_on() {
+        // Nothing open: Basic either way.
+        assert!(opens_in_basic(false, false, 1, false, false));
+        assert!(opens_in_basic(false, false, 1, false, true));
+        // A model open: replaced with «авто-Compare» off, to Compare with it on.
+        assert!(opens_in_basic(false, true, 1, false, false));
+        assert!(!opens_in_basic(false, true, 1, false, true));
+        // Several files, Compare open or a load running: Compare / queue.
+        assert!(!opens_in_basic(false, true, 2, false, false));
+        assert!(!opens_in_basic(true, true, 1, false, false));
+        assert!(!opens_in_basic(false, false, 1, true, false));
     }
 }

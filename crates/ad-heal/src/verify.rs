@@ -1,6 +1,6 @@
 //! Rebuild verification data from source/candidate, not planner working records.
 use super::{VerificationLimits, budget, mismatch, reserve};
-use ad_document::{AssetResult, MaterialKey, MeshPrimitive};
+use ad_document::{AssetResult, Influence, MaterialKey, MeshPrimitive, MorphPrimitive};
 
 fn bits<const N: usize>(v: &[f32; N]) -> [u32; N] {
     v.map(f32::to_bits)
@@ -94,6 +94,161 @@ pub(crate) fn check_normals(
         if bits(&expected) != bits(got) {
             return Err(mismatch());
         }
+    }
+    cancel()
+}
+/// ADR-0070 3c postcheck: every target's NORMAL delta of the candidate is
+/// the shape's normal (recomputed here from positions + deltas) minus the
+/// candidate's base normal at the repaired vertices, and the source's own
+/// delta (zero without any) everywhere else; positions and weights of the
+/// targets are unchanged.
+pub(crate) fn check_target_normals(
+    source: &MeshPrimitive,
+    before: Option<&MorphPrimitive>,
+    base: &[[f32; 3]],
+    after: Option<&MorphPrimitive>,
+    keep_authored: bool,
+    mut cancel: impl FnMut() -> AssetResult<()>,
+) -> AssetResult<()> {
+    let (before, after) = match (before, after) {
+        (None, None) => return Ok(()),
+        (Some(a), Some(b)) => (a, b),
+        _ => return Err(mismatch()),
+    };
+    if before.targets.len() != after.targets.len() || before.weights != after.weights {
+        return Err(mismatch());
+    }
+    for (old, new) in before.targets.iter().zip(&after.targets) {
+        cancel()?;
+        let deltas = new.normals.as_deref().ok_or_else(mismatch)?;
+        if old.positions != new.positions || deltas.len() != base.len() {
+            return Err(mismatch());
+        }
+        let shape: Vec<[f32; 3]> = source
+            .positions
+            .iter()
+            .zip(&old.positions)
+            .map(|(p, d)| [p[0] + d[0], p[1] + d[1], p[2] + d[2]])
+            .collect();
+        let sums = crate::normals::face_sums(&shape, &source.indices, usize::MAX, &mut cancel)?;
+        for (v, (sum, got)) in sums.iter().zip(deltas).enumerate() {
+            if v % 4096 == 0 {
+                cancel()?;
+            }
+            let masked = !keep_authored || source.normals.as_ref().is_some_and(|n| n[v] == [0.; 3]);
+            let expected = if masked {
+                let n = crate::normals::unit(*sum).ok_or_else(mismatch)?;
+                [n[0] - base[v][0], n[1] - base[v][1], n[2] - base[v][2]]
+            } else {
+                old.normals.as_ref().map_or([0.; 3], |d| d[v])
+            };
+            if bits(&expected) != bits(got) {
+                return Err(mismatch());
+            }
+        }
+    }
+    cancel()
+}
+/// ADR-0070 3b postcheck, independent of the document's gather: every kept
+/// source vertex carries its own influence and its own delta in every
+/// target into its candidate rank, bit for bit; a merged vertex deformed
+/// exactly like its twin. Presence of influences and of each target's
+/// NORMAL deltas is unchanged.
+pub(crate) fn check_deformation(
+    source: (Option<&[Influence]>, Option<&MorphPrimitive>),
+    (removed, targets): (&[u32], Option<&[u32]>),
+    candidate: (Option<&[Influence]>, Option<&MorphPrimitive>),
+    mut cancel: impl FnMut() -> AssetResult<()>,
+) -> AssetResult<()> {
+    let influence =
+        |v: &[Influence], i: usize| v.get(i).map(|x| (x.joints, x.weights.map(f32::to_bits)));
+    let delta = |v: &[[f32; 3]], i: usize| v.get(i).map(|x| x.map(f32::to_bits));
+    let same_source = |a: usize, b: usize| {
+        source
+            .0
+            .is_none_or(|v| influence(v, a).is_some() && influence(v, a) == influence(v, b))
+            && source.1.is_none_or(|m| {
+                m.targets.iter().all(|t| {
+                    delta(&t.positions, a) == delta(&t.positions, b)
+                        && t.normals
+                            .as_deref()
+                            .is_none_or(|n| delta(n, a) == delta(n, b))
+                })
+            })
+    };
+    match (source, candidate) {
+        ((None, None), (None, None)) => return Ok(()),
+        ((a, b), (c, d)) if a.is_some() != c.is_some() || b.is_some() != d.is_some() => {
+            return Err(mismatch());
+        }
+        _ => {}
+    }
+    if let (Some(a), Some(b)) = (source.1, candidate.1)
+        && (a.targets.len() != b.targets.len()
+            || a.weights != b.weights
+            || a.targets.iter().zip(&b.targets).any(|(x, y)| {
+                x.normals.is_some() != y.normals.is_some() || x.tangents || y.tangents
+            }))
+    {
+        return Err(mismatch());
+    }
+    if let Some(targets) = targets {
+        for (i, (&r, &t)) in removed.iter().zip(targets).enumerate() {
+            if i % 4096 == 0 {
+                cancel()?;
+            }
+            if !same_source(r as usize, t as usize) {
+                return Err(mismatch());
+            }
+        }
+    }
+    let n = source
+        .0
+        .map(<[Influence]>::len)
+        .or_else(|| {
+            source
+                .1
+                .and_then(|m| m.targets.first())
+                .map(|t| t.positions.len())
+        })
+        .unwrap_or(0);
+    let mut next = 0usize;
+    let mut k = 0usize;
+    for v in 0..n {
+        if v % 4096 == 0 {
+            cancel()?;
+        }
+        if removed.get(next) == Some(&(v as u32)) {
+            next += 1;
+            continue;
+        }
+        let ok = match (source.0, candidate.0) {
+            (Some(a), Some(b)) => influence(a, v).is_some() && influence(a, v) == influence(b, k),
+            _ => true,
+        } && match (source.1, candidate.1) {
+            (Some(a), Some(b)) => a.targets.iter().zip(&b.targets).all(|(x, y)| {
+                delta(&x.positions, v).is_some()
+                    && delta(&x.positions, v) == delta(&y.positions, k)
+                    && match (&x.normals, &y.normals) {
+                        (Some(p), Some(q)) => delta(p, v) == delta(q, k),
+                        _ => true,
+                    }
+            }),
+            _ => true,
+        };
+        if !ok {
+            return Err(mismatch());
+        }
+        k += 1;
+    }
+    let len = |c: (Option<&[Influence]>, Option<&MorphPrimitive>)| {
+        c.0.map(<[Influence]>::len).or_else(|| {
+            c.1.and_then(|m| m.targets.first())
+                .map(|t| t.positions.len())
+        })
+    };
+    if len(candidate).is_some_and(|l| l != k) {
+        return Err(mismatch());
     }
     cancel()
 }

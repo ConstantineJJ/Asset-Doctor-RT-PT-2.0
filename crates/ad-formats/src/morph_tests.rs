@@ -5,6 +5,11 @@ use ad_document::{ClipEdit, JointEdit};
 use serde_json::json;
 
 fn glb() -> Arc<[u8]> {
+    glb_with(json!([{"POSITION": 2}]))
+}
+
+/// The triangle with the given `targets` (R9: a target may move TANGENT).
+fn glb_with(targets: serde_json::Value) -> Arc<[u8]> {
     let json = json!({
         "asset": {"version": "2.0"},
         "buffers": [{"byteLength": 96}],
@@ -23,7 +28,7 @@ fn glb() -> Arc<[u8]> {
             {"bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR"}
         ],
         "meshes": [{
-            "primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "targets": [{"POSITION": 2}]}],
+            "primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "targets": targets}],
             "weights": [0.0],
             "extras": {"targetNames": ["Lift"]}
         }],
@@ -228,4 +233,31 @@ fn slider_weights_preview_the_target_and_are_not_saved() {
     preview.set(0, 0, None);
     assert!((y(Some(1.), &preview) - 2.).abs() < 1e-6);
     assert_eq!(&*save(&doc), &*source, "the document is unchanged");
+}
+
+/// R9: a target that also moves TANGENT opens and says so (the deltas are
+/// not read); an unchanged copy keeps it as it is. (G012 skipping such a
+/// primitive is tested in ad-analysis.)
+#[test]
+fn a_target_with_tangent_deltas_is_marked_and_kept() {
+    let source = glb_with(json!([{"POSITION": 2, "TANGENT": 2}]));
+    let doc = open(source.clone());
+    let target = &doc
+        .morphs()
+        .unwrap()
+        .primitive(ad_document::MeshId(0))
+        .unwrap()
+        .targets[0];
+    assert!(target.tangents);
+    assert_eq!(&*save(&doc), &*source, "unchanged: written as it is");
+    // Without TANGENT the same target is not marked.
+    assert!(
+        !open(glb())
+            .morphs()
+            .unwrap()
+            .primitive(ad_document::MeshId(0))
+            .unwrap()
+            .targets[0]
+            .tangents
+    );
 }

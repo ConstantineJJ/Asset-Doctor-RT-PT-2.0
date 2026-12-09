@@ -5,7 +5,7 @@
 Native Windows application for diagnosing, repairing and preparing 3D assets,
 written from scratch in Rust with a Vulkan renderer. Engineering prototype.
 
-Current build: **AD RT-PT v2.17.1**. Versions are MAJOR.MINOR.PATCH by
+Current build: **AD RT-PT v2.18.0**. Versions are MAJOR.MINOR.PATCH by
 significance: major reworks, notable features or large sets of fixes, and
 hotfixes.
 
@@ -54,14 +54,22 @@ hotfixes.
     them back).
   - Bottom-right corner: Undo/Redo and the views Front, Back, Left, Right, Top,
     Bottom (orthographic) and 3/4.
-  - Status bar: the bug icon opens the program log. The window title and
-    «Справка» show the version.
+  - Status line and notifications at the top of the viewport (right of
+    «Work-Tree»; under the slots in Compare), in a rounded frame; its
+    backing (on/off), opacity, colour and font size are in «Настройки».
+    The bug icon at its right end opens the program log. The window title
+    and «Справка» show the version. Button names appear 0.1 s after the
+    pointer stops.
 - **Multi Compare (ADR-0068, in progress).** A second mode next to Basic for
   up to 10 models, view only (no repairs, rig, saving or Undo there).
-  - Dropping two or more GLB files into the window, or opening more models
-    while one is open (**Ctrl+O** takes several files), starts Compare;
-    the Basic model keeps its edits and history and is shown read-only in
-    its slot.
+  - Dropping two or more GLB files into the window, or opening several
+    with **Ctrl+O**, starts Compare; the Basic model keeps its edits and
+    history and is shown read-only in its slot.
+  - «Авто-Compare» (the circular-arrows button next to the mode buttons,
+    off by default): on — a single model dropped or opened while another
+    is open goes to Compare; off — it replaces the open model (after the
+    usual question about unsaved edits), and the Compare icon is black and
+    white.
   - Ten coloured slots in two rows under the top bar: a click shows that
     model, the right button opens its menu (show, remove).
   - Switch modes with the Basic / Multi Compare buttons in the top bar,

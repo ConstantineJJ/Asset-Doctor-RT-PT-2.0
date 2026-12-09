@@ -1,5 +1,5 @@
 {
-  "source": "Owner-supplied UI icons (2026-11-28, 2026-11-29)",
+  "source": "Owner-supplied UI icons (2026-11-28, 2026-11-29, 2026-12-09)",
   "conversion": "cropped to content, padded square, 96x96 RGBA (Lanczos)",
   "icons": {
     "import.png": {
@@ -281,6 +281,14 @@
         256
       ],
       "png_sha256": "fb7b6e145f04d7e3f6ac590ca36ec370233a5ed891dd4976fd30f2f76713379e"
+    },
+    "refresh.png": {
+      "source_sha256": "2ea054286d0cbf44ae66f0dd5512e4f5cdb553addcbf8840d5d325d3ed9aa5ed",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "6b41fdba4abc2aab61519b36409ccb5abb6c9ffa6489b334b2d9cc1d478c7819"
     }
   }
 }

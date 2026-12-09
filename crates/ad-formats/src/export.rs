@@ -492,6 +492,18 @@ fn placed_roots(
     edits: &ad_document::NodeEdits,
     cancel: &Cancellation,
 ) -> AssetResult<Vec<(usize, gltf::scene::Transform)>> {
+    placed_roots_with(parsed, document, placement, edits, &|_| None, cancel)
+}
+/// `placed_roots` where `rest` may give a root's own transform instead of
+/// the file's (ADR-0070 3d: a joint root whose rest pose was edited).
+fn placed_roots_with(
+    parsed: &source::Parsed<'_>,
+    document: &AssetDocument,
+    placement: ad_document::Placement,
+    edits: &ad_document::NodeEdits,
+    rest: &dyn Fn(usize) -> Option<gltf::scene::Transform>,
+    cancel: &Cancellation,
+) -> AssetResult<Vec<(usize, gltf::scene::Transform)>> {
     use gltf::scene::Transform;
     if !placement.valid() {
         return Err(invalid());
@@ -512,7 +524,7 @@ fn placed_roots(
         let node = parsed.document.nodes().nth(root.0).ok_or_else(invalid)?;
         let own = match edits.locals.get(&root.0) {
             Some(matrix) => Transform::Matrix { matrix: *matrix },
-            None => node.transform(),
+            None => rest(root.0).unwrap_or_else(|| node.transform()),
         };
         let transform = match own {
             Transform::Matrix { matrix } if place_root => Transform::Matrix {

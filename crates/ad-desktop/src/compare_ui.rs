@@ -28,7 +28,14 @@ impl ViewerUi {
             ),
         ] {
             let selected = compare == to_compare;
-            let button = match self.icons.image(icon, 40.) {
+            // Owner 2026-12-09: with «авто-Compare» off the Compare icon is
+            // black and white (the mode still opens with a click).
+            let image = if to_compare && !self.auto_compare {
+                self.icons.image_grey(icon, 40.)
+            } else {
+                self.icons.image(icon, 40.)
+            };
+            let button = match image {
                 Some(image) => egui::Button::image(image),
                 None => egui::Button::new(if to_compare { "Compare" } else { "Basic" }),
             };
@@ -40,6 +47,28 @@ impl ViewerUi {
             if response.clicked() && !selected {
                 actions.compare_mode = Some(to_compare);
             }
+        }
+        // Owner 2026-12-09: «авто-Compare» — a model dropped or opened while
+        // another is open goes to Multi Compare (on) or replaces it (off).
+        let on = self.auto_compare;
+        let button = match self.icons.image(Icon::AutoCompare, 30.) {
+            Some(image) => egui::Button::image(image),
+            None => egui::Button::new("Авто"),
+        };
+        let response = ui
+            .add(button.selected(on).min_size(egui::vec2(48., 48.)))
+            .hint(if on {
+                "Авто-Compare включён: новая модель (перетаскиванием или «Открыть…») при открытой модели уходит в Multi Compare. Нажмите — выключить: новая модель заменит текущую."
+            } else {
+                "Авто-Compare выключен: новая модель (перетаскиванием или «Открыть…») заменяет текущую. Нажмите — включить: она пойдёт в Multi Compare. Несколько файлов сразу всегда открывают Compare."
+            });
+        #[cfg(test)]
+        {
+            self.auto_compare_rect = response.rect;
+        }
+        if response.clicked() {
+            self.auto_compare = !on;
+            actions.auto_compare_changed = true;
         }
     }
 
@@ -691,12 +720,22 @@ impl ViewerUi {
     /// The table (a row per parameter, a column per model in its slot
     /// colour, the largest value marked) and the charts.
     fn comparison_table(&mut self, ui: &mut egui::Ui, view: &View) {
-        use crate::compare::ModelStats;
+        use crate::compare::{ModelStats, SizeMode};
         ui.heading("Сравнение моделей");
         if view.stats.is_empty() {
             ui.label("Нет моделей.");
             return;
         }
+        // Owner 2026-12-08: height and width × depth at rest or in the pose
+        // each model shows now.
+        ui.horizontal(|ui| {
+            ui.label("Габарит:");
+            let mode = &mut self.compare_size_mode;
+            ui.selectable_value(mode, SizeMode::Rest, "В покое")
+                .on_hover_text("Размеры модели как в файле, без анимации");
+            ui.selectable_value(mode, SizeMode::Pose, "В текущей позе")
+                .on_hover_text("Размеры в позе, которую модель показывает сейчас (клип играет или на паузе); модель без показанной позы — в покое. Во время проигрывания пересчитывается до четырёх раз в секунду");
+        });
         let mb = |b: u64| format!("{:.1} МБ", b as f64 / 1048576.);
         let count = |n: usize| {
             if n == 0 {

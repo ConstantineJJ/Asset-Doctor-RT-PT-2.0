@@ -1,5 +1,6 @@
 use super::{
-    ExportLimits, Limited, array, budget, metadata, padded, roundtrip, source, strict_chunks,
+    ExportLimits, Limited, array, budget, detach_scene, metadata, padded, placed_roots_with,
+    roundtrip, source, strict_chunks, write_detached, write_roots,
 };
 use ad_document::{
     AssetDocument, AssetError, AssetResult, Cancellation, DocumentView, ErrorCode, ImportLimits,
@@ -41,12 +42,24 @@ pub(super) fn verify(
     }
     let parsed = source::parse(source_bytes, import, cancel)?;
     let indices = changed_indices(&parsed, view, limits, cancel)?;
-    let bytes = if view.animations_changed() || view.skeleton_changed() || !indices.is_empty() {
+    // ADR-0070 3d: placement and object edits, as the static export writes
+    // them; a joint root keeps its edited rest pose under the placement.
+    let objects = Objects {
+        roots: object_roots(view, &parsed, cancel)?,
+        detached: detach_scene(&parsed.document, &view.node_edits().detached, cancel)?,
+    };
+    let bytes = if view.animations_changed()
+        || view.skeleton_changed()
+        || !indices.is_empty()
+        || !objects.roots.is_empty()
+        || objects.detached.is_some()
+    {
         encode(
             view,
             &parsed,
             source_bytes,
             &indices,
+            &objects,
             max,
             limits,
             import,
@@ -62,16 +75,79 @@ pub(super) fn verify(
         import,
         cancel,
     )?;
-    compare(view, &decoded, cancel)?;
+    let roots: Vec<_> = objects
+        .roots
+        .iter()
+        .map(|(i, t)| (*i, t.clone().matrix()))
+        .collect();
+    compare_with_roots(view, &decoded, &roots, cancel)?;
     Ok(bytes)
 }
 
-/// ADR-0070 §3a: a primitive whose triangles were removed — its place in
-/// the file (mesh, primitive) and the triangle list to write.
+/// ADR-0070 3d: what the export writes for placement and object edits.
+struct Objects {
+    roots: Vec<(usize, gltf::scene::Transform)>,
+    detached: Option<usize>,
+}
+
+fn object_roots(
+    view: &DocumentView<'_>,
+    parsed: &source::Parsed<'_>,
+    cancel: &Cancellation,
+) -> AssetResult<Vec<(usize, gltf::scene::Transform)>> {
+    let edits = view.node_edits();
+    if view.placement().is_identity() && edits.locals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rest = |index: usize| {
+        if !view.rested().contains(&index) {
+            return None;
+        }
+        let rest = view.rest_transform(ad_document::NodeId(index))?;
+        Some(gltf::scene::Transform::Decomposed {
+            translation: rest.translation,
+            rotation: rest.rotation,
+            scale: rest.scale,
+        })
+    };
+    placed_roots_with(
+        parsed,
+        view.document(),
+        view.placement(),
+        edits,
+        &rest,
+        cancel,
+    )
+}
+
+/// ADR-0070 §3a/§3b: a primitive whose triangles were removed or whose
+/// vertices were compacted / merged — its place in the file (mesh,
+/// primitive), the triangle list to write and, for a vertex change, the
+/// current → source map and the accessors gathered through it.
 struct ChangedIndices<'a> {
     mesh: usize,
     primitive: usize,
+    ordinal: usize,
     indices: &'a [u32],
+    map: Option<&'a [u32]>,
+    gathers: Vec<Gather>,
+    /// The triangle list changed (removed triangles or a vertex map).
+    indices_changed: bool,
+    /// ADR-0070 3c: NORMAL and the targets' NORMAL deltas are written from
+    /// the values.
+    normals: bool,
+}
+
+/// ADR-0070 3b: one source accessor gathered element by element through the
+/// vertex map, keeping its component type and `normalized` flag: a vertex
+/// attribute (`target` None) or a morph target's POSITION / NORMAL.
+struct Gather {
+    key: String,
+    target: Option<usize>,
+    accessor: Value,
+    source_offset: usize,
+    source_stride: usize,
+    element: usize,
 }
 
 fn unsupported_indices() -> AssetError {
@@ -81,12 +157,58 @@ fn unsupported_indices() -> AssetError {
     )
 }
 
-/// ADR-0070 §3a: the primitives whose triangle list differs from the file.
-/// For a model with a skin, clips or morph targets the only index edit is an
-/// order-preserving removal of whole triangles over unchanged vertex
-/// streams, so a list as long as the file's is the file's (the read-back
-/// comparison proves it); a shorter one must keep the file's triangles in
-/// order.
+fn unsupported_weld() -> AssetError {
+    AssetError::new(
+        ErrorCode::Unsupported,
+        "Слияние вершин не сохраняется: у слитых вершин в файле разные байты атрибутов, весов костей или дельт морф-целей (одинаковые числа могут быть записаны по-разному). Отмените слияние.",
+    )
+}
+
+fn gather_of(
+    key: &str,
+    target: Option<usize>,
+    accessor: &gltf::Accessor<'_>,
+) -> AssetResult<Gather> {
+    let view = accessor.view().ok_or_else(invalid)?;
+    if accessor.sparse().is_some() {
+        return Err(invalid());
+    }
+    let element = accessor.size();
+    let mut json = json!({
+        "componentType": accessor.data_type().as_gl_enum(),
+        "type": match accessor.dimensions() {
+            gltf::accessor::Dimensions::Scalar => "SCALAR",
+            gltf::accessor::Dimensions::Vec2 => "VEC2",
+            gltf::accessor::Dimensions::Vec3 => "VEC3",
+            gltf::accessor::Dimensions::Vec4 => "VEC4",
+            gltf::accessor::Dimensions::Mat2 => "MAT2",
+            gltf::accessor::Dimensions::Mat3 => "MAT3",
+            gltf::accessor::Dimensions::Mat4 => "MAT4",
+        },
+    });
+    if accessor.normalized() {
+        json["normalized"] = json!(true);
+    }
+    Ok(Gather {
+        key: key.to_owned(),
+        target,
+        accessor: json,
+        source_offset: view
+            .offset()
+            .checked_add(accessor.offset())
+            .ok_or_else(invalid)?,
+        source_stride: view.stride().unwrap_or(element),
+        element,
+    })
+}
+
+/// ADR-0070 §3a/§3b: the primitives whose triangle list or vertex set
+/// differs from the file. A list as long as the file's over unchanged
+/// vertices is the file's (the read-back proves it). Otherwise every current
+/// triangle, mapped to source vertices, must stand for the file's triangles
+/// in order, a merged vertex for a source vertex whose bytes are identical
+/// in every gathered accessor (attributes, JOINTS/WEIGHTS not rewritten by
+/// RIG-04, each target's POSITION / NORMAL).
 fn changed_indices<'a>(
     parsed: &source::Parsed<'_>,
     view: &DocumentView<'a>,
@@ -94,6 +216,7 @@ fn changed_indices<'a>(
     cancel: &Cancellation,
 ) -> AssetResult<Vec<ChangedIndices<'a>>> {
     let bin = parsed.glb.bin.as_deref();
+    let bytes = bin.unwrap_or(&[]);
     let mut changed = Vec::new();
     let mut ordinal = 0;
     for mesh in parsed.document.meshes() {
@@ -109,17 +232,74 @@ fn changed_indices<'a>(
                 .map_or(0, |a| a.count());
             let count = primitive.indices().map_or(vertices, |a| a.count());
             let current = view.indices(id);
-            if current.len() == count {
+            let map = view.source_vertices(id);
+            let normals = view.normals_changed(id);
+            if current.len() == count && map.is_none() && !normals {
                 continue;
             }
-            if view.source_vertices(id).is_some()
-                || view.normals_changed(id)
-                || current.is_empty()
-                || !current.len().is_multiple_of(3)
-                || current.len() > count
-            {
+            if current.is_empty() || !current.len().is_multiple_of(3) || current.len() > count {
                 return Err(unsupported_indices());
             }
+            if let Some(m) = map
+                && (m.len() != view.primitive(id).positions.len()
+                    || m.windows(2).any(|w| w[0] >= w[1])
+                    || m.last().is_some_and(|&v| v as usize >= vertices))
+            {
+                return Err(roundtrip::mismatch());
+            }
+            // ADR-0070 3b: what is gathered, and whose bytes a merge compares.
+            let mut gathers = Vec::new();
+            if map.is_some() {
+                let rewritten = view
+                    .rig()
+                    .is_some_and(|rig| rig.edited_influences().contains(&id.0));
+                for (semantic, accessor) in primitive.attributes() {
+                    let key = semantic.to_string();
+                    if rewritten && matches!(key.as_str(), "JOINTS_0" | "WEIGHTS_0") {
+                        continue; // written from the values (RIG-04)
+                    }
+                    if normals && key == "NORMAL" {
+                        continue; // written from the values (3c)
+                    }
+                    gathers.push(gather_of(&key, None, &accessor)?);
+                }
+                for (t, target) in primitive.morph_targets().enumerate() {
+                    if target.tangents().is_some() {
+                        return Err(AssetError::new(
+                            ErrorCode::Unsupported,
+                            "Правка вершин не сохраняется: у морф-цели есть дельты касательных (TANGENT)",
+                        ));
+                    }
+                    if let Some(a) = target.positions() {
+                        gathers.push(gather_of("POSITION", Some(t), &a)?);
+                    }
+                    if let Some(a) = target.normals()
+                        && !normals
+                    {
+                        gathers.push(gather_of("NORMAL", Some(t), &a)?);
+                    }
+                }
+            }
+            let same_bytes = |a: u32, b: u32| {
+                a == b
+                    || gathers.iter().all(|g| {
+                        let at = |v: u32| {
+                            let begin = g.source_offset + v as usize * g.source_stride;
+                            bytes.get(begin..begin + g.element)
+                        };
+                        at(a).is_some() && at(a) == at(b)
+                    })
+            };
+            let source_of = |face: &[u32; 3]| -> Option<[u32; 3]> {
+                match map {
+                    None => Some(*face),
+                    Some(m) => Some([
+                        *m.get(face[0] as usize)?,
+                        *m.get(face[1] as usize)?,
+                        *m.get(face[2] as usize)?,
+                    ]),
+                }
+            };
             let reader = primitive.reader(|_| bin);
             let mut read = reader.read_indices().map(|i| i.into_u32());
             if primitive.indices().is_some() && read.is_none() {
@@ -141,12 +321,20 @@ fn changed_indices<'a>(
                     next().ok_or_else(invalid)?,
                     next().ok_or_else(invalid)?,
                 ];
-                if wanted.get(kept) == Some(&triangle) {
+                if wanted.get(kept).and_then(source_of).is_some_and(|w| {
+                    w == triangle
+                        || (map.is_some() && (0..3).all(|i| same_bytes(w[i], triangle[i])))
+                }) {
                     kept += 1;
                 }
             }
             if kept != wanted.len() {
-                return Err(unsupported_indices());
+                // A merged vertex whose file bytes differ from its twin's.
+                return Err(if !view.merged(id).is_empty() {
+                    unsupported_weld()
+                } else {
+                    unsupported_indices()
+                });
             }
             if changed.len() >= limits.changed_primitives {
                 return Err(budget());
@@ -155,7 +343,12 @@ fn changed_indices<'a>(
             changed.push(ChangedIndices {
                 mesh: mesh.index(),
                 primitive: primitive.index(),
+                ordinal: id.0,
                 indices: current,
+                map,
+                gathers,
+                indices_changed: current.len() != count || map.is_some(),
+                normals,
             });
         }
     }
@@ -178,6 +371,11 @@ enum TrackData<'a> {
     Scalars(&'a [f32]),
     /// ADR-0070 §3a: a primitive's triangle list (unsigned int).
     Indices(&'a [u32]),
+    /// ADR-0070 3b: source elements gathered through a vertex map, each
+    /// padded to a 4-byte stride (offset, source stride, element size).
+    Gather(&'a [u32], usize, usize, usize),
+    /// ADR-0070 3c: NORMAL or a target's NORMAL deltas (float VEC3).
+    Vectors(&'a [[f32; 3]]),
 }
 impl TrackData<'_> {
     /// (count, components, accessor type, component type, bytes per component)
@@ -191,6 +389,11 @@ impl TrackData<'_> {
             Self::Weights(influences) => (influences.len(), 4, "VEC4", 5126, 4),
             Self::Scalars(values) => (values.len(), 1, "SCALAR", 5126, 4),
             Self::Indices(values) => (values.len(), 1, "SCALAR", 5125, 4),
+            // Written by `add_gather`, never through `add_accessor`.
+            Self::Gather(map, _, _, element) => {
+                (map.len(), 1, "SCALAR", 5121, element.div_ceil(4) * 4)
+            }
+            Self::Vectors(values) => (values.len(), 3, "VEC3", 5126, 4),
         }
     }
 }
@@ -236,6 +439,64 @@ fn index_metadata(meta: &Value, mesh: usize, primitive: usize) -> AssetResult<Op
     }
     Ok(accessor.get("extras").filter(|v| !v.is_null()).cloned())
 }
+/// ADR-0070 3b: a gathered accessor — tight elements padded to 4 bytes
+/// (`byteStride` when padded), the source's component type and flags, and
+/// min / max for POSITION (required by glTF, also for targets).
+fn add_gather<'a>(
+    meta: &mut Value,
+    suffix: &mut Vec<TrackData<'a>>,
+    bin_len: &mut usize,
+    max: usize,
+    gather: &Gather,
+    map: &'a [u32],
+    positions: Option<&[[f32; 3]]>,
+) -> AssetResult<usize> {
+    let stride = gather.element.div_ceil(4) * 4;
+    let len = map.len().checked_mul(stride).ok_or_else(budget)?;
+    let offset = *bin_len;
+    *bin_len = offset
+        .checked_add(len)
+        .filter(|n| *n <= max)
+        .ok_or_else(budget)?;
+    let views = array(meta, "bufferViews")?;
+    let view_index = views.len();
+    let mut buffer_view =
+        json!({ "buffer": 0, "byteOffset": offset, "byteLength": len, "target": 34962 });
+    if stride != gather.element {
+        buffer_view["byteStride"] = json!(stride);
+    }
+    views.push(buffer_view);
+    let mut accessor = gather.accessor.clone();
+    accessor["bufferView"] = json!(view_index);
+    accessor["count"] = json!(map.len());
+    if let Some(positions) = positions {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in positions {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        if positions.is_empty() {
+            return Err(invalid());
+        }
+        accessor["min"] = json!(lo.map(f64::from));
+        accessor["max"] = json!(hi.map(f64::from));
+    }
+    let accessors = array(meta, "accessors")?;
+    let index = accessors.len();
+    accessors.push(accessor);
+    suffix.try_reserve(1).map_err(|_| budget())?;
+    suffix.push(TrackData::Gather(
+        map,
+        gather.source_offset,
+        gather.source_stride,
+        gather.element,
+    ));
+    Ok(index)
+}
+
 fn add_accessor<'a>(
     meta: &mut Value,
     suffix: &mut Vec<TrackData<'a>>,
@@ -274,6 +535,7 @@ fn encode<'a>(
     parsed: &source::Parsed<'_>,
     source_bytes: &[u8],
     indices: &[ChangedIndices<'a>],
+    objects: &Objects,
     max: usize,
     limits: ExportLimits,
     import: ImportLimits,
@@ -418,10 +680,99 @@ fn encode<'a>(
     if view.skeleton_changed() {
         write_skeleton(view, &mut meta, &mut suffix, &mut bin_len, max, cancel)?;
     }
+    // ADR-0070 3d: after the skeleton, so a placed joint root's written
+    // transform is the placed rest pose.
+    write_roots(&mut meta, &objects.roots)?;
+    if let Some(scene) = objects.detached {
+        write_detached(&mut meta, scene, &view.node_edits().detached, cancel)?;
+    }
     // ADR-0070 §3a: removed triangles — a new index accessor per changed
-    // primitive; vertex streams, skins and morph targets stay the file's.
+    // primitive; ADR-0070 3b: a compacted / merged primitive also gets every
+    // attribute and target accessor gathered through its vertex map (never
+    // written into an accessor another primitive shares).
     for changed in indices {
         cancel.check()?;
+        // ADR-0070 3c: NORMAL of the base and of every target that has it.
+        if changed.normals {
+            let id = MeshId(changed.ordinal);
+            let base = view.primitive(id).normals.as_deref().ok_or_else(invalid)?;
+            let accessor = add_accessor(
+                &mut meta,
+                &mut suffix,
+                &mut bin_len,
+                max,
+                TrackData::Vectors(base),
+            )?;
+            let entry = array(&mut meta, "meshes")?
+                .get_mut(changed.mesh)
+                .and_then(|m| m.get_mut("primitives"))
+                .and_then(|p| p.get_mut(changed.primitive))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid)?;
+            entry
+                .get_mut("attributes")
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid)?
+                .insert("NORMAL".into(), json!(accessor));
+            if let Some(morph) = view.morph(id) {
+                for (t, target) in morph.targets.iter().enumerate() {
+                    let Some(deltas) = target.normals.as_deref() else {
+                        continue;
+                    };
+                    let accessor = add_accessor(
+                        &mut meta,
+                        &mut suffix,
+                        &mut bin_len,
+                        max,
+                        TrackData::Vectors(deltas),
+                    )?;
+                    array(&mut meta, "meshes")?
+                        .get_mut(changed.mesh)
+                        .and_then(|m| m.get_mut("primitives"))
+                        .and_then(|p| p.get_mut(changed.primitive))
+                        .and_then(|p| p.get_mut("targets"))
+                        .and_then(|ts| ts.get_mut(t))
+                        .and_then(Value::as_object_mut)
+                        .ok_or_else(invalid)?
+                        .insert("NORMAL".into(), json!(accessor));
+                }
+            }
+        }
+        if let Some(map) = changed.map {
+            let primitive = view.primitive(MeshId(changed.ordinal));
+            let morph = view.morph(MeshId(changed.ordinal));
+            for g in &changed.gathers {
+                cancel.check()?;
+                let positions = match (g.key.as_str(), g.target) {
+                    ("POSITION", None) => Some(primitive.positions.as_slice()),
+                    ("POSITION", Some(t)) => Some(
+                        morph
+                            .and_then(|m| m.targets.get(t))
+                            .ok_or_else(invalid)?
+                            .positions
+                            .as_slice(),
+                    ),
+                    _ => None,
+                };
+                let accessor =
+                    add_gather(&mut meta, &mut suffix, &mut bin_len, max, g, map, positions)?;
+                let entry = array(&mut meta, "meshes")?
+                    .get_mut(changed.mesh)
+                    .and_then(|m| m.get_mut("primitives"))
+                    .and_then(|p| p.get_mut(changed.primitive))
+                    .ok_or_else(invalid)?;
+                let slot = match g.target {
+                    None => entry.get_mut("attributes"),
+                    Some(t) => entry.get_mut("targets").and_then(|ts| ts.get_mut(t)),
+                };
+                slot.and_then(Value::as_object_mut)
+                    .ok_or_else(invalid)?
+                    .insert(g.key.clone(), json!(accessor));
+            }
+        }
+        if !changed.indices_changed {
+            continue;
+        }
         let inherited = index_metadata(&meta, changed.mesh, changed.primitive)?;
         let accessor = add_accessor(
             &mut meta,
@@ -543,6 +894,29 @@ fn encode<'a>(
                     }
                 }
             }
+            TrackData::Vectors(values) => {
+                for chunk in values.chunks(4096) {
+                    cancel.check()?;
+                    for value in chunk.iter().flatten() {
+                        bytes.extend(value.to_le_bytes());
+                    }
+                }
+            }
+            TrackData::Gather(map, offset, source_stride, element) => {
+                let padding = element.div_ceil(4) * 4 - element;
+                for (i, &v) in map.iter().enumerate() {
+                    if i % 4096 == 0 {
+                        cancel.check()?;
+                    }
+                    let start = (v as usize)
+                        .checked_mul(source_stride)
+                        .and_then(|n| n.checked_add(offset))
+                        .ok_or_else(invalid)?;
+                    let element = bin.get(start..start + element).ok_or_else(invalid)?;
+                    bytes.extend_from_slice(element);
+                    bytes.extend(std::iter::repeat_n(0u8, padding));
+                }
+            }
         }
     }
     if bytes.len() != total {
@@ -648,9 +1022,8 @@ fn write_skeleton<'a>(
         }
         for &ordinal in rig.edited_influences() {
             cancel.check()?;
-            let influences = rig
-                .primitive_influences(MeshId(ordinal))
-                .ok_or_else(invalid)?;
+            // ADR-0070 3b: a candidate's own (compacted) influences.
+            let influences = view.influences(MeshId(ordinal)).ok_or_else(invalid)?;
             let (mesh, primitive) = *places.get(ordinal).ok_or_else(invalid)?;
             let joints = add_accessor(meta, suffix, bin_len, max, TrackData::Joints(influences))?;
             let weights = add_accessor(meta, suffix, bin_len, max, TrackData::Weights(influences))?;
@@ -690,23 +1063,40 @@ fn write_skeleton<'a>(
     Ok(())
 }
 
+/// A saved copy read back from disk against the view it was saved from.
 pub(crate) fn compare(
     view: &DocumentView<'_>,
     loaded: &AssetDocument,
     cancel: &Cancellation,
 ) -> AssetResult<()> {
+    let parsed = source::parse(view.document().source(), ImportLimits::default(), cancel)?;
+    let roots: Vec<_> = object_roots(view, &parsed, cancel)?
+        .into_iter()
+        .map(|(i, t)| (i, t.matrix()))
+        .collect();
+    compare_with_roots(view, loaded, &roots, cancel)
+}
+
+/// `roots`: the local transforms the export wrote for placed roots and
+/// edited nodes (ADR-0070 3d).
+fn compare_with_roots(
+    view: &DocumentView<'_>,
+    loaded: &AssetDocument,
+    roots: &[(usize, [[f32; 4]; 4])],
+    cancel: &Cancellation,
+) -> AssetResult<()> {
     roundtrip::compare_with_nodes(
         view.document(),
         view.nodes(),
-        &|mesh| view.indices(MeshId(mesh)),
+        &|mesh| (view.primitive(MeshId(mesh)), view.indices(MeshId(mesh))),
+        (view.node_edits(), view.placement()),
         loaded,
-        &[],
+        roots,
         cancel,
     )?;
-    match (view.rig(), loaded.rig()) {
-        (None, None) => {}
-        (Some(a), Some(b)) if a.matches(b, cancel)? => {}
-        _ => return Err(roundtrip::mismatch()),
+    // ADR-0070 3b: influences as the view has them (a candidate's own).
+    if !view.rig_matches(loaded.rig(), cancel)? {
+        return Err(roundtrip::mismatch());
     }
     if view.animation_clips().len() != loaded.animation_clips().len() {
         return Err(roundtrip::mismatch());
@@ -742,12 +1132,17 @@ pub(crate) fn compare(
             roundtrip::equal(a.values(), b.values(), cancel)?;
         }
     }
-    compare_morphs(view.document(), loaded, cancel)
+    compare_morphs(view, loaded, cancel)
 }
 
-/// ADR-0065: the saved file has the same morph targets and weights.
-fn compare_morphs(a: &AssetDocument, b: &AssetDocument, cancel: &Cancellation) -> AssetResult<()> {
-    let (a, b) = match (a.morphs(), b.morphs()) {
+/// ADR-0065: the saved file has the same morph targets and weights —
+/// ADR-0070 3b: each primitive's targets as the view has them.
+fn compare_morphs(
+    view: &DocumentView<'_>,
+    b: &AssetDocument,
+    cancel: &Cancellation,
+) -> AssetResult<()> {
+    let (a, b) = match (view.document().morphs(), b.morphs()) {
         (None, None) => return Ok(()),
         (Some(a), Some(b)) => (a, b),
         _ => return Err(roundtrip::mismatch()),
@@ -755,15 +1150,19 @@ fn compare_morphs(a: &AssetDocument, b: &AssetDocument, cancel: &Cancellation) -
     if a.primitives.len() != b.primitives.len() || a.nodes.len() > b.nodes.len() {
         return Err(roundtrip::mismatch());
     }
-    for (a, b) in a.primitives.iter().zip(&b.primitives) {
+    for (mesh, b) in b.primitives.iter().enumerate() {
         cancel.check()?;
-        match (a, b) {
+        match (view.morph(MeshId(mesh)), b.as_deref()) {
             (None, None) => {}
             (Some(a), Some(b)) => {
                 if a.targets.len() != b.targets.len() || a.weights != b.weights {
                     return Err(roundtrip::mismatch());
                 }
                 for (a, b) in a.targets.iter().zip(&b.targets) {
+                    // R9: a target's TANGENT deltas stay in the copy.
+                    if a.tangents != b.tangents {
+                        return Err(roundtrip::mismatch());
+                    }
                     roundtrip::equal(&a.positions, &b.positions, cancel)?;
                     match (&a.normals, &b.normals) {
                         (None, None) => {}

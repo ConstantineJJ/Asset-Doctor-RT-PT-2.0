@@ -700,3 +700,148 @@ fn triangle_repairs_publish_and_undo_on_a_deforming_model() {
     assert_eq!(asset.document().primitives()[0].indices, original);
     assert!(asset.is_consistent());
 }
+
+/// ADR-0070 3b: on a skinned, animated, two-target model the vertex
+/// repairs preview, pass the export preflight, publish and undo; the
+/// candidate's influences and targets follow the vertices.
+#[test]
+fn vertex_repairs_publish_and_undo_on_a_deforming_model() {
+    let (mut asset, mut scene) = open("Deforming_Weld.glb");
+    let c = Cancellation::default();
+    assert!(asset.document().is_read_only());
+    let original = asset.document().primitives()[0].positions.len();
+    let candidate = candidate(&asset, EditKind::RemoveUnused(MeshId(0)));
+    let info = candidate.info().unwrap();
+    assert_eq!((info.vertices_before, info.vertices_after), (9, 8));
+    publish_edit(&mut asset, &mut scene, candidate, &c).unwrap();
+    apply(&mut asset, &mut scene, EditKind::MergeVertices(MeshId(0)));
+    assert!(asset.is_consistent());
+    let view = asset.document().view();
+    assert_eq!(asset.document().primitives()[0].positions.len(), 7);
+    assert_eq!(view.influences(MeshId(0)).unwrap().len(), 7);
+    assert!(
+        view.morph(MeshId(0))
+            .unwrap()
+            .targets
+            .iter()
+            .all(|t| t.positions.len() == 7)
+    );
+    let report = asset.diagnostics().as_ref().unwrap();
+    assert!(report.is_complete());
+    assert!(report.findings.iter().all(|f| f.mesh != MeshId(0)
+        || !matches!(
+            f.code,
+            ad_analysis::Code::UnusedVertex | ad_analysis::Code::DuplicateVertex
+        )));
+    // Normals stay closed until 3c.
+    let refused = prepare_edit(
+        &asset.session,
+        &asset.generation.stamp,
+        EditKind::CreateNormals(MeshId(0)),
+        &c,
+    );
+    assert!(refused.is_err());
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    assert_eq!(asset.document().primitives()[0].positions.len(), original);
+    assert_eq!(
+        asset.document().view().influences(MeshId(0)).unwrap().len(),
+        original
+    );
+    assert!(asset.is_consistent());
+}
+
+/// ADR-0070 3c: G004 and G005 on morphing, skinned primitives publish with
+/// the targets' NORMAL deltas, pass the export preflight and undo.
+#[test]
+fn normals_repairs_publish_and_undo_on_a_deforming_model() {
+    let (mut asset, mut scene) = open("Deforming_Normals.glb");
+    let c = Cancellation::default();
+    let candidate = candidate(&asset, EditKind::CreateNormals(MeshId(0)));
+    assert_eq!(candidate.info().unwrap().changed_normals, 4);
+    publish_edit(&mut asset, &mut scene, candidate, &c).unwrap();
+    apply(&mut asset, &mut scene, EditKind::FixNormals(MeshId(1)));
+    assert!(asset.is_consistent());
+    let view = asset.document().view();
+    assert!(view.morph(MeshId(0)).unwrap().targets[0].normals.is_some());
+    assert_eq!(
+        view.morph(MeshId(1)).unwrap().targets[1]
+            .normals
+            .as_ref()
+            .unwrap()[2],
+        [0.5, 0., 0.]
+    );
+    let report = asset.diagnostics().as_ref().unwrap();
+    assert!(report.findings.iter().all(|f| !matches!(
+        f.code,
+        ad_analysis::Code::MissingNormals | ad_analysis::Code::ZeroNormal
+    )));
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    assert!(asset.document().primitives()[0].normals.is_none());
+    assert!(asset.is_consistent());
+}
+
+#[test]
+fn placement_and_object_edits_publish_and_undo_on_a_deforming_model() {
+    let c = Cancellation::default();
+    // ADR-0070 3d: a skinned, morphing model whose roots no clip moves.
+    let (mut asset, mut scene) = open("Deforming_Normals.glb");
+    let placement = ad_document::Placement::IDENTITY.then([0.; 3], 2., [1., 0., 0.]);
+    apply(&mut asset, &mut scene, EditKind::Place(placement));
+    assert_eq!(asset.document().placement(), placement);
+    assert!(asset.is_consistent());
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    assert!(asset.document().placement().is_identity());
+    // The influence graph: Twin moves; Rig (above the joints) does not;
+    // taking Prop out would change the second scene — refused before Apply.
+    let (mut asset, mut scene) = open("Deforming_Objects.glb");
+    let moved = |node: usize| {
+        let mut local = asset.document().nodes()[node].local;
+        local[3][1] += 1.;
+        ad_document::NodeOp::Local(ad_document::NodeId(node), local)
+    };
+    let twin = moved(6);
+    let rig = moved(0);
+    apply(&mut asset, &mut scene, EditKind::Node(twin));
+    assert!(asset.document().node_edits().locals.contains_key(&6));
+    for kind in [
+        EditKind::Node(rig),
+        EditKind::Node(ad_document::NodeOp::Detach(ad_document::NodeId(8))),
+        EditKind::Place(placement),
+    ] {
+        let before = asset.document().tag();
+        assert!(
+            prepare_edit(&asset.session, &asset.generation.stamp, kind.clone(), &c).is_err(),
+            "{kind:?}"
+        );
+        assert_eq!(asset.document().tag(), before);
+    }
+    apply(
+        &mut asset,
+        &mut scene,
+        EditKind::Animation(AnimationEdit::Undo, None),
+    );
+    assert!(asset.document().node_edits().is_empty());
+    assert!(asset.is_consistent());
+}

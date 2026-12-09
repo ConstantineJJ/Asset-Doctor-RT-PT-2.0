@@ -12,7 +12,12 @@ use std::sync::Arc;
 #[derive(Clone, Copy)]
 pub(crate) enum CandidateData<'a> {
     Indices(&'a [u32]),
-    Primitive(&'a MeshPrimitive, Option<&'a [u32]>, bool),
+    Primitive(
+        &'a MeshPrimitive,
+        Option<&'a [u32]>,
+        bool,
+        Option<&'a crate::indices::Deform>,
+    ),
     /// ADR-0041: a new model placement; primitives stay current.
     Placement(crate::Placement),
     /// ADR-0048: a new object edit state; primitives stay current.
@@ -225,7 +230,7 @@ impl<'a> DocumentView<'a> {
     /// the identity (ADR-0033).
     pub fn source_vertices(&self, mesh: MeshId) -> Option<&'a [u32]> {
         match self.candidate {
-            Some((id, CandidateData::Primitive(_, map, _))) if id == mesh => map,
+            Some((id, CandidateData::Primitive(_, map, ..))) if id == mesh => map,
             _ => self.document.source_vertices(mesh),
         }
     }
@@ -233,8 +238,49 @@ impl<'a> DocumentView<'a> {
     /// (ADR-0036/0037) and must be exported from document values.
     pub fn normals_changed(&self, mesh: MeshId) -> bool {
         match self.candidate {
-            Some((id, CandidateData::Primitive(_, _, normals))) if id == mesh => normals,
+            Some((id, CandidateData::Primitive(_, _, normals, _))) if id == mesh => normals,
             _ => self.document.normals_changed(mesh),
+        }
+    }
+    /// ADR-0070 3b: the primitive's skin influences as seen through this view
+    /// (a vertex repair's candidate brings its own; None: not skinned).
+    pub fn influences(&self, mesh: MeshId) -> Option<&'a [crate::Influence]> {
+        match self.candidate {
+            Some((id, CandidateData::Primitive(_, _, _, Some(d)))) if id == mesh => {
+                d.influences.as_deref()
+            }
+            _ => self.rig()?.weights(mesh),
+        }
+    }
+    /// ADR-0070 3b: the primitive's morph targets as seen through this view.
+    pub fn morph(&self, mesh: MeshId) -> Option<&'a crate::MorphPrimitive> {
+        match self.candidate {
+            Some((id, CandidateData::Primitive(_, _, _, Some(d)))) if id == mesh => {
+                d.morph.as_deref()
+            }
+            _ => self.document.morphs()?.primitive(mesh),
+        }
+    }
+    /// ADR-0070 3b: this view's skins and influences equal `other`'s
+    /// (read-back of a saved copy).
+    pub fn rig_matches(
+        &self,
+        other: Option<&crate::RigInspection>,
+        cancel: &Cancellation,
+    ) -> AssetResult<bool> {
+        match (self.rig(), other) {
+            (None, None) => Ok(true),
+            (Some(a), Some(b)) => a.matches_with(b, |mesh| self.influences(MeshId(mesh)), cancel),
+            _ => Ok(false),
+        }
+    }
+    /// ADR-0070 3b: source vertex pairs [removed, kept] merged so far.
+    pub fn merged(&self, mesh: MeshId) -> &'a [[u32; 2]] {
+        match self.candidate {
+            Some((id, CandidateData::Primitive(_, _, _, Some(d)))) if id == mesh => {
+                d.merged.as_deref().unwrap_or(&[])
+            }
+            _ => self.document.merged[mesh.0].as_deref().unwrap_or(&[]),
         }
     }
 }
@@ -343,8 +389,20 @@ impl AssetDocument {
                 });
             }
             CandidateData::Indices(_) => current.positions.len(),
-            CandidateData::Primitive(p, map, _) => {
+            CandidateData::Primitive(p, map, _, deform) => {
                 let n = p.positions.len();
+                // ADR-0070 3b: the deformation data covers the new vertices.
+                if deform.is_some_and(|d| {
+                    d.influences.as_ref().is_some_and(|v| v.len() != n)
+                        || d.morph.as_ref().is_some_and(|m| {
+                            m.targets.iter().any(|t| {
+                                t.positions.len() != n
+                                    || t.normals.as_ref().is_some_and(|v| v.len() != n)
+                            })
+                        })
+                }) {
+                    return Err(invalid());
+                }
                 let channels_match = p.uv_channels.len() == current.uv_channels.len()
                     && p.uv_channels
                         .iter()
