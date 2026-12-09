@@ -38,7 +38,7 @@ fn document() -> AssetDocument {
 #[test]
 fn g012_counts_later_vertices_equal_on_every_stream() {
     assert_eq!(Code::ALL.len(), 12);
-    assert_eq!(ALGORITHM_VERSION, 7);
+    assert_eq!(ALGORITHM_VERSION, 8);
     let doc = document();
     let report = analyze(&doc, Limits::default(), &Cancellation::default()).unwrap();
     let finding = report
@@ -98,6 +98,10 @@ fn g012_scratch_refusal_is_explicit_and_keeps_other_rules() {
 /// (0, 1) with other skin influences, (2, 3) with another morph delta,
 /// (4, 5) equal in everything. Only the last pair is a duplicate.
 fn deforming(rig: bool, morph: bool) -> AssetDocument {
+    deforming_with(rig, morph, false)
+}
+
+fn deforming_with(rig: bool, morph: bool, tangents: bool) -> AssetDocument {
     use ad_document::{Influence, MorphPrimitive, MorphTarget, Morphs, NodeId, Rig, Skin};
     let positions = vec![
         [0., 0., 0.],
@@ -151,6 +155,7 @@ fn deforming(rig: bool, morph: bool) -> AssetDocument {
                         targets: vec![MorphTarget {
                             positions: deltas,
                             normals: None,
+                            tangents,
                         }],
                         weights: std::sync::Arc::from([0.]),
                         names: std::sync::Arc::from(Vec::<String>::new()),
@@ -188,7 +193,35 @@ fn g012_compares_skin_influences_and_morph_deltas() {
     // Both: only the pair equal in everything remains.
     let doc = deforming(true, true);
     assert_eq!(g012(&doc), Some((1, vec![5])));
-    let streams = VertexStreams::of(&doc, MeshId(0)).unwrap();
+    let streams = VertexStreams::of(&doc, MeshId(0)).unwrap().unwrap();
     assert!(streams.influences.is_some() && streams.morph.is_some());
     assert!(!streams.same(0, 1) && !streams.same(2, 3) && streams.same(4, 5));
+}
+
+/// R9 (ADR-0071): a morph target that moves TANGENT (not read) makes exact
+/// comparison impossible — G012 skips the primitive with that reason; the
+/// same target without TANGENT still finds the pair equal in everything.
+#[test]
+fn g012_skips_a_primitive_whose_morph_moves_tangents() {
+    let doc = deforming_with(false, true, true);
+    let report = analyze(&doc, Limits::default(), &Cancellation::default()).unwrap();
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.code == Code::DuplicateVertex)
+    );
+    let coverage = report.coverage[Code::DuplicateVertex as usize];
+    assert!(!coverage.is_complete());
+    assert_eq!(coverage.reason, Some(LimitReason::MorphTangents));
+    assert_eq!(coverage.omitted_samples(), [MeshId(0)]);
+    assert!(matches!(
+        VertexStreams::of(&doc, MeshId(0)),
+        Some(Err(StreamGap::MorphTangents))
+    ));
+    // Positive control: without TANGENT the equal pairs are found again.
+    assert_eq!(
+        g012(&deforming_with(false, true, false)),
+        Some((2, vec![1, 5]))
+    );
 }

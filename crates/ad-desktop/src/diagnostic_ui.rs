@@ -230,7 +230,10 @@ pub fn analysis(
                         Some(ad_analysis::LimitReason::Scratch) => "лимит памяти",
                         Some(ad_analysis::LimitReason::Allocation) => "недостаточно памяти",
                         Some(ad_analysis::LimitReason::Unsupported) => {
-                            "данные деформации не покрывают вершины"
+                            ad_analysis::StreamGap::Uncovered.reason()
+                        }
+                        Some(ad_analysis::LimitReason::MorphTangents) => {
+                            ad_analysis::StreamGap::MorphTangents.reason()
                         }
                     };
                     let label = coverage_text(c, report.primitives);

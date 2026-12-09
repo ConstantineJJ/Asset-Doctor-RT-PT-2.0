@@ -9,7 +9,7 @@ use ad_document::{
     MeshId,
 };
 pub use coverage::{Coverage, LimitReason};
-pub use vertices::VertexStreams;
+pub use vertices::{StreamGap, VertexStreams};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -45,7 +45,8 @@ impl Code {
     ];
 }
 /// 7: G012 compares skin influences and morph deltas too (R2, ADR-0070).
-pub const ALGORITHM_VERSION: u32 = 7;
+/// 8: G012 skips primitives whose morph targets move TANGENT (R9, ADR-0071).
+pub const ALGORITHM_VERSION: u32 = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Information,

@@ -7,6 +7,8 @@ pub enum LimitReason {
     Scratch,
     /// The primitive's data cannot be compared by this rule (R2).
     Unsupported,
+    /// R9: a morph target moves TANGENT, which is not read.
+    MorphTangents,
 }
 
 /// Coverage of a rule over document-local source primitives, never instances.

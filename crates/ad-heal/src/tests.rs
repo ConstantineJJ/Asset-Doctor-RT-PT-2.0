@@ -622,3 +622,32 @@ fn textured_heal_keeps_authored_attributes_maps_and_roundtrips_before_and_after_
     )
     .unwrap();
 }
+
+/// R9: the weld refuses a primitive whose morph target moves TANGENT, with
+/// the reason; without that target it plans.
+#[test]
+fn the_weld_refuses_morph_tangents_with_the_reason() {
+    let c = Cancellation::default();
+    let base = || domain(vec![vec![[0, 1, 2], [3, 4, 5]]]);
+    let nodes = base().nodes().len();
+    let morphs = |tangents: bool| ad_document::Morphs {
+        primitives: vec![Some(Arc::new(ad_document::MorphPrimitive {
+            targets: vec![ad_document::MorphTarget {
+                positions: vec![[0.; 3]; 6],
+                normals: None,
+                tangents,
+            }],
+            weights: Arc::from([0.]),
+            names: Arc::from(Vec::<String>::new()),
+        }))],
+        nodes: vec![None; nodes],
+    };
+    let doc = base().with_morphs(morphs(true), &c).unwrap();
+    let error = plan_vertex_merge(&doc, doc.tag(), MeshId(0), Default::default(), &c)
+        .err()
+        .expect("refused");
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert!(error.message.contains("TANGENT"), "{}", error.message);
+    let doc = base().with_morphs(morphs(false), &c).unwrap();
+    assert!(plan_vertex_merge(&doc, doc.tag(), MeshId(0), Default::default(), &c).is_ok());
+}

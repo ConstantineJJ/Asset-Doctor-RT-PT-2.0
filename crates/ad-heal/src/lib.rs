@@ -495,12 +495,19 @@ pub fn plan_vertex_merge(
     order.extend(0..count as u32);
     cancel.check()?;
     // R2: the same streams as G012, deformation data included.
-    let streams = ad_analysis::VertexStreams::of(document, mesh).ok_or_else(|| {
-        AssetError::new(
-            ErrorCode::InvalidGeometry,
-            "Vertex-merge deformation data does not cover the primitive",
-        )
-    })?;
+    let streams = ad_analysis::VertexStreams::of(document, mesh)
+        .ok_or_else(|| {
+            AssetError::new(
+                ErrorCode::InvalidGeometry,
+                "Unknown vertex-merge source primitive",
+            )
+        })?
+        .map_err(|gap| {
+            AssetError::new(
+                ErrorCode::Unsupported,
+                format!("Слияние вершин отклонено: {}", gap.reason()),
+            )
+        })?;
     order.sort_unstable_by(|&a, &b| streams.order(a, b).then(a.cmp(&b)));
     cancel.check()?;
     let mut pairs = 0usize;

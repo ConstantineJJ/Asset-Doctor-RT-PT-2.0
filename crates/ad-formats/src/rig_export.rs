@@ -764,6 +764,10 @@ fn compare_morphs(a: &AssetDocument, b: &AssetDocument, cancel: &Cancellation) -
                     return Err(roundtrip::mismatch());
                 }
                 for (a, b) in a.targets.iter().zip(&b.targets) {
+                    // R9: a target's TANGENT deltas stay in the copy.
+                    if a.tangents != b.tangents {
+                        return Err(roundtrip::mismatch());
+                    }
                     roundtrip::equal(&a.positions, &b.positions, cancel)?;
                     match (&a.normals, &b.normals) {
                         (None, None) => {}
