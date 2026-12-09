@@ -65,15 +65,47 @@ pub enum TopMenu {
     Sky,
     Model,
 }
-/// Tabs of the right block.
+/// Tabs of Basic's right block (ADR-0075: Rigging became the Rig and
+/// Animation modes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
     Health,
     Info,
-    Rigging,
-    /// ADR-0068 §7: fourth tab «Параметры» (owner 2026-11-28).
+    /// ADR-0068 §7: tab «Параметры» (owner 2026-11-28).
     Params,
+}
+
+/// ADR-0075: one workspace mode at a time, each with its own left, right
+/// and bottom blocks and viewport tools; the frame, camera, view settings,
+/// status line, document and its history are shared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Basic,
+    Rig,
+    Animation,
+    Compare,
+}
+impl Mode {
+    pub const ALL: [Self; 4] = [Self::Basic, Self::Rig, Self::Animation, Self::Compare];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Basic => "Basic",
+            Self::Rig => "Rig",
+            Self::Animation => "Animation",
+            Self::Compare => "Multi Compare",
+        }
+    }
+    /// Stable name in the view settings.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Basic => "basic",
+            Self::Rig => "rig",
+            Self::Animation => "animation",
+            Self::Compare => "compare",
+        }
+    }
 }
 /// Pages of «Здоровье».
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,7 +165,8 @@ pub struct Actions {
     /// ADR-0068: switch Basic / Multi Compare, or go to the given mode;
     /// show or remove a slot's model.
     pub compare_toggle: bool,
-    pub compare_mode: Option<bool>,
+    /// ADR-0075: a mode button was pressed.
+    pub mode: Option<Mode>,
     pub compare_show: Option<usize>,
     pub compare_remove: Option<usize>,
     pub compare_arrangement: Option<crate::compare::Arrangement>,
@@ -364,7 +397,7 @@ pub struct ViewerUi {
     #[cfg(test)]
     curtain_rows: usize,
     #[cfg(test)]
-    mode_rects: Vec<(bool, egui::Rect)>,
+    mode_rects: Vec<(Mode, egui::Rect)>,
     #[cfg(test)]
     slot_rects: Vec<egui::Rect>,
     #[cfg(test)]
@@ -555,6 +588,8 @@ pub struct ViewerUi {
     menu_buttons: Vec<egui::Rect>,
     menu_group_width: f32,
     pub tab: Tab,
+    /// ADR-0075: the mode outside Multi Compare (never `Mode::Compare`).
+    pub work: Mode,
     health_page: HealthPage,
     carousel: crate::diagnostic_ui::Carousel,
     /// Lamp part under the pointer or held in the last frame.
@@ -759,6 +794,7 @@ impl Default for ViewerUi {
             menu_buttons: Vec::new(),
             menu_group_width: 0.,
             tab: Tab::Health,
+            work: Mode::Basic,
             playback: crate::rig_playback::Controls::default(),
             health_page: HealthPage::Analysis,
             carousel: Default::default(),
@@ -862,6 +898,27 @@ impl Default for ViewerUi {
         }
     }
 }
+impl ViewerUi {
+    /// ADR-0075: the mode on screen.
+    pub fn mode(&self) -> Mode {
+        if self.compare.is_some() {
+            Mode::Compare
+        } else {
+            self.work
+        }
+    }
+    /// ADR-0075: a mode change ends every drag and hover of the viewport
+    /// tools, so no handle stays held or lit in the next mode.
+    pub fn end_mode_drags(&mut self) {
+        self.joint_drag = None;
+        self.model_turn = None;
+        self.model_free_drag = None;
+        self.marquee = None;
+        self.object_gizmo = None;
+        self.pointer_on_gizmo = false;
+    }
+}
+
 impl ViewerUi {
     /// G key: hides the floor or brings back the last theme; true when shown.
     pub fn toggle_floor(&mut self) -> bool {
@@ -1873,13 +1930,15 @@ impl ViewerUi {
             // none of the Basic panels, gizmos or the playback bar.
             let compare=self.compare.clone();
             let basic=compare.is_none();
+            // ADR-0075: each mode draws and hit-tests only its own tools.
+            let mode=self.mode();
             if let Some(view)=compare.as_ref() {
                 self.compare_slots(root,view,&mut actions);
             }
             if let Some(view)=compare.as_ref() {
                 self.compare_block(root,view,&mut actions);
             }
-            if self.show_tree && basic {
+            if self.show_tree && mode==Mode::Basic {
                 self.work_tree_panel(root);
             }
             if self.show_summary && width>=680. && basic {
@@ -1900,18 +1959,18 @@ impl ViewerUi {
                     painter.rect_filled(rect,0.,color.gamma_multiply(0.12));
                     painter.rect_stroke(rect,0.,egui::Stroke::new(1.,color),egui::StrokeKind::Inside);
                 }
-                if basic && asset.is_some() && self.skeleton_on && let Some(overlay)=self.skeleton.take() {
+                if matches!(mode,Mode::Rig|Mode::Animation) && asset.is_some() && self.skeleton_on && let Some(overlay)=self.skeleton.take() {
                     self.skeleton_ui(&context,root,&overlay,asset.map(PreparedAsset::document),&mut actions);
                     self.skeleton=Some(overlay);
                 }
-                if basic && asset.is_some() && !self.fit_uv.is_empty() {
+                if mode==Mode::Rig && asset.is_some() && !self.fit_uv.is_empty() {
                     self.fit_ui(root);
                 }
-                if basic && asset.is_some() && let Some(path)=self.root_path_uv.take() {
+                if mode==Mode::Animation && asset.is_some() && let Some(path)=self.root_path_uv.take() {
                     self.root_path_ui(root,&path);
                     self.root_path_uv=Some(path);
                 }
-                if basic && asset.is_some() && let Some(gizmo)=self.joint_gizmo.take() {
+                if mode==Mode::Animation && asset.is_some() && let Some(gizmo)=self.joint_gizmo.take() {
                     self.joint_gizmo_ui(&context,root,&gizmo,&mut actions);
                     self.joint_gizmo=Some(gizmo);
                 } else {
@@ -1919,7 +1978,7 @@ impl ViewerUi {
                 }
                 // ADR-0068: the simplified gizmo of «Свободный» too.
                 let free=compare.as_ref().is_some_and(|v| v.submode==crate::compare::SubMode::Free);
-                if (basic || free) && asset.is_some() && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
+                if (mode==Mode::Basic || free) && asset.is_some() && self.model_gizmo_on && let Some(gizmo)=self.model_gizmo {
                     self.model_gizmo_ui(&context,root,gizmo,&mut actions);
                 } else {
                     self.model_turn=None;
@@ -1935,9 +1994,18 @@ impl ViewerUi {
                 // Owner 2026-12-09: the status line at the top of the viewport.
                 self.status_line(&context,basic,loading,width,&mut actions);
                 if basic {
-                    self.work_tree_strip(root,width);
+                    if mode==Mode::Basic {
+                        self.work_tree_strip(root,width);
+                    } else {
+                        self.strip_rect=egui::Rect::NOTHING;
+                    }
                     self.corner_overlay(&context,width,loading,&mut actions);
-                    self.playback_bar(&context,asset,&mut actions);
+                    // ADR-0075: the timeline is the Animation mode's bottom block.
+                    if mode==Mode::Animation {
+                        self.playback_bar(&context,asset,&mut actions);
+                    } else {
+                        self.bar_rect=egui::Rect::NOTHING;
+                    }
                     self.compare_button(&context,&mut actions);
                 } else {
                     if let Some(view)=compare.as_ref() {
@@ -1961,7 +2029,7 @@ impl ViewerUi {
             self.skybox_window(&context,&mut actions);
             self.log_window(&context);
             self.update_window(&context,&mut actions);
-            if basic {
+            if mode==Mode::Basic {
                 self.context_menu_ui(&context,asset,&mut actions);
             }
             if let Some(info)=self.edit.preview.clone() {
@@ -2584,20 +2652,25 @@ mod tests {
         click(&mut ui, None, ruler, size);
         assert!(!ui.curtain_open(), "a second click closes it");
         // The Basic mode button asks to go back.
-        let basic = ui.mode_rects.iter().find(|(c, _)| !c).unwrap().1;
+        let basic = ui
+            .mode_rects
+            .iter()
+            .find(|(m, _)| *m == Mode::Basic)
+            .unwrap()
+            .1;
         let actions = click(&mut ui, None, basic, size);
-        assert_eq!(actions.compare_mode, Some(false));
+        assert_eq!(actions.mode, Some(Mode::Basic));
     }
     #[test]
-    fn four_icon_tabs_fit_the_narrowest_right_block() {
-        // ADR-0068 §7: «Параметры» is the fourth tab; with icons all four
-        // tabs and «Скрыть» stay inside the block at its minimum width.
+    fn basic_tabs_fit_the_narrowest_right_block() {
+        // ADR-0068 §7 / ADR-0075: Basic's three tabs and «Скрыть» stay
+        // inside the block at its minimum width (Rigging became modes).
         let mut ui = ViewerUi::default();
         let (out, _, _) = ui.layout(raw(900., 800.), None, false);
         out.drop_without_applying_deltas();
         let tabs: Vec<_> = ui.tab_rects.iter().map(|(t, _)| *t).collect();
-        assert_eq!(tabs, [Tab::Health, Tab::Info, Tab::Rigging, Tab::Params]);
-        let params = ui.tab_rects[3].1;
+        assert_eq!(tabs, [Tab::Health, Tab::Info, Tab::Params]);
+        let params = ui.tab_rects[2].1;
         assert!(params.right() <= 900., "{params:?}");
         click(&mut ui, None, params, (900., 800.));
         assert_eq!(ui.tab, Tab::Params);
@@ -2611,7 +2684,7 @@ mod tests {
         // The open tab is wider: it shows its name next to the icon.
         let (out, _, _) = ui.layout(raw(900., 800.), None, false);
         out.drop_without_applying_deltas();
-        assert!(ui.tab_rects[3].1.width() > ui.tab_rects[0].1.width() + 20.);
+        assert!(ui.tab_rects[2].1.width() > ui.tab_rects[0].1.width() + 20.);
     }
     #[test]
     fn menus_open_with_their_triangle_button_and_close_outside() {
@@ -2827,7 +2900,12 @@ FORMAT=32-bit_rle_rgbe
         let size = (1600., 900.);
         warm(&mut ui, None, size);
         let button = ui.auto_compare_rect;
-        let compare = ui.mode_rects.iter().find(|m| m.0).unwrap().1;
+        let compare = ui
+            .mode_rects
+            .iter()
+            .find(|m| m.0 == Mode::Compare)
+            .unwrap()
+            .1;
         assert!(button.is_positive() && button.left() >= compare.right());
         let actions = click(&mut ui, None, button, size);
         assert!(ui.auto_compare && actions.auto_compare_changed);
@@ -3666,7 +3744,7 @@ FORMAT=32-bit_rle_rgbe
         let joints = &document.rig().unwrap().skins[0].joints;
         assert!(joints.len() >= 2, "fixture has a joint chain");
         let (first, second) = (joints[0], joints[1]);
-        ui.tab = Tab::Rigging;
+        ui.work = Mode::Rig;
         ui.skeleton = Some(SkeletonOverlay {
             document: document.id().0,
             joints: vec![
@@ -3751,9 +3829,66 @@ FORMAT=32-bit_rle_rgbe
         assert!(!ui.context.egui_wants_pointer_input());
         out.drop_without_applying_deltas();
     }
+    /// ADR-0075: each mode draws only its own blocks and viewport tools —
+    /// Basic: tabs, the Work-Tree strip and the model gizmo, no timeline;
+    /// Rig: no tabs, no tree strip, no gizmo, no timeline; Animation: the
+    /// timeline, none of Basic's tools.
+    #[test]
+    fn each_mode_draws_only_its_blocks_and_tools() {
+        let asset = fixture("Animation_Checker.glb");
+        let size = (1600., 1000.);
+        for mode in [Mode::Basic, Mode::Rig, Mode::Animation] {
+            let mut ui = ViewerUi {
+                work: mode,
+                model_gizmo_on: true,
+                ..Default::default()
+            };
+            ui.model_gizmo = Some(ModelGizmo {
+                pivot: [0.5, 0.6],
+                ends: [Some([0.65, 0.6]), Some([0.5, 0.4]), None],
+                knobs: [Some([0.4, 0.75]), Some([0.6, 0.75]), Some([0.5, 0.8])],
+                ..Default::default()
+            });
+            ui.tree.replace(asset.document());
+            warm(&mut ui, Some(&asset), size);
+            let basic = mode == Mode::Basic;
+            assert_eq!(!ui.tab_rects.is_empty(), basic, "{mode:?}: tabs");
+            assert_eq!(ui.strip_rect.is_positive(), basic, "{mode:?}: tree strip");
+            assert_eq!(!ui.model_gizmo_rects.is_empty(), basic, "{mode:?}: gizmo");
+            assert_eq!(
+                ui.bar_rect.is_positive(),
+                mode == Mode::Animation,
+                "{mode:?}: timeline"
+            );
+            assert_eq!(ui.mode(), mode);
+        }
+    }
+    /// ADR-0075: the four mode buttons ask for their mode; Esc-like end of
+    /// drags on a change clears every held handle.
+    #[test]
+    fn mode_buttons_ask_for_a_mode_and_a_change_ends_drags() {
+        let mut ui = ViewerUi::default();
+        let size = (1600., 900.);
+        warm(&mut ui, None, size);
+        let modes: Vec<_> = ui.mode_rects.iter().map(|(m, _)| *m).collect();
+        assert_eq!(modes, Mode::ALL);
+        for (mode, rect) in ui.mode_rects.clone() {
+            let actions = click(&mut ui, None, rect, size);
+            let expected = (mode != Mode::Basic).then_some(mode);
+            assert_eq!(actions.mode, expected, "{mode:?}");
+        }
+        ui.model_free_drag = Some(crate::model_gizmo::Handle::Rotate(0));
+        ui.marquee = Some(([0.1, 0.1], [0.2, 0.2], false));
+        ui.end_mode_drags();
+        assert!(ui.model_free_drag.is_none() && ui.marquee.is_none());
+    }
     #[test]
     fn the_playback_bar_sits_at_the_bottom_and_plays_the_clip() {
-        let mut ui = ViewerUi::default();
+        // ADR-0075: the timeline is the Animation mode's bottom block.
+        let mut ui = ViewerUi {
+            work: Mode::Animation,
+            ..Default::default()
+        };
         let asset = crate::imports::prepare(&crate::worker::Request {
             ticket: 1,
             input: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3811,7 +3946,11 @@ FORMAT=32-bit_rle_rgbe
     }
     #[test]
     fn a_right_click_on_the_timeline_offers_keys_of_the_edited_joint() {
-        let mut ui = ViewerUi::default();
+        // ADR-0075: the timeline is the Animation mode's bottom block.
+        let mut ui = ViewerUi {
+            work: Mode::Animation,
+            ..Default::default()
+        };
         let asset = crate::imports::prepare(&crate::worker::Request {
             ticket: 1,
             input: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3879,7 +4018,7 @@ FORMAT=32-bit_rle_rgbe
         let document = asset.document();
         assert!(document.morphs().is_some() && document.is_read_only());
         let mut ui = ViewerUi {
-            tab: Tab::Rigging,
+            work: Mode::Rig,
             ..Default::default()
         };
         warm(&mut ui, Some(&asset), (1600., 1000.));
@@ -3921,7 +4060,7 @@ FORMAT=32-bit_rle_rgbe
         })
         .unwrap();
         let document = asset.document();
-        ui.tab = Tab::Rigging;
+        ui.work = Mode::Animation;
         ui.playback = crate::rig_playback::Controls {
             clip: Some(0),
             ..Default::default()
@@ -3949,7 +4088,11 @@ FORMAT=32-bit_rle_rgbe
     #[test]
     fn joint_gizmo_rings_and_arrows_preview_and_write_one_key() {
         use ad_document::TrackKind;
-        let mut ui = ViewerUi::default();
+        // ADR-0075: the key gizmo belongs to the Animation mode.
+        let mut ui = ViewerUi {
+            work: Mode::Animation,
+            ..Default::default()
+        };
         let asset = crate::imports::prepare(&crate::worker::Request {
             ticket: 1,
             input: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

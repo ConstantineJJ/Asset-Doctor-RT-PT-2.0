@@ -41,9 +41,14 @@ pub enum Action {
     /// ADR-0068 step 6: floor highlight in the slot colours (on / off;
     /// holding Ctrl shows it while held, not bound here).
     ToggleHighlight,
+    /// ADR-0075: the workspace modes (owner 2026-12-09: plain digits).
+    ModeBasic,
+    ModeRig,
+    ModeAnimation,
+    ModeCompare,
 }
 impl Action {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 33] = [
         Self::Open,
         Self::Save,
         Self::SaveCopy,
@@ -73,6 +78,10 @@ impl Action {
         Self::Pan,
         Self::ToggleCompare,
         Self::ToggleHighlight,
+        Self::ModeBasic,
+        Self::ModeRig,
+        Self::ModeAnimation,
+        Self::ModeCompare,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -105,6 +114,10 @@ impl Action {
             Self::Pan => "Камера: сдвигать (держать)",
             Self::ToggleCompare => "Режим: Basic / Multi Compare",
             Self::ToggleHighlight => "Compare: подсветка пола цветом слота (вкл/выкл)",
+            Self::ModeBasic => "Режим Basic",
+            Self::ModeRig => "Режим Rig",
+            Self::ModeAnimation => "Режим Animation",
+            Self::ModeCompare => "Режим Multi Compare",
         }
     }
     /// Stable name in the bindings file.
@@ -139,6 +152,10 @@ impl Action {
             Self::Pan => "pan",
             Self::ToggleCompare => "toggle_compare",
             Self::ToggleHighlight => "toggle_highlight",
+            Self::ModeBasic => "mode_basic",
+            Self::ModeRig => "mode_rig",
+            Self::ModeAnimation => "mode_animation",
+            Self::ModeCompare => "mode_compare",
         }
     }
     /// Held mouse actions; everything else fires once on press.
@@ -449,6 +466,11 @@ pub fn default_slots(action: Action) -> Slots {
             )),
         ],
         Action::Cancel => [Some(Chord::plain(K::Escape)), None],
+        // ADR-0075 (owner 2026-12-09): the plain digits pick the mode.
+        Action::ModeBasic => [Some(Chord::plain(K::Digit1)), None],
+        Action::ModeRig => [Some(Chord::plain(K::Digit2)), None],
+        Action::ModeAnimation => [Some(Chord::plain(K::Digit3)), None],
+        Action::ModeCompare => [Some(Chord::plain(K::Digit4)), None],
         // 2026-11-21: the left button selects and the right one opens the
         // context menu; the side buttons turn and move the camera, with
         // Shift + left / right as the fallback for mice without them.
@@ -776,6 +798,34 @@ pub fn save(path: &Path, bindings: &Bindings) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// ADR-0075 (owner 2026-12-09): the plain digits 1…4 pick Basic, Rig,
+    /// Animation and Compare; a file without them gets them, a file that
+    /// gave a digit to something else keeps it.
+    #[test]
+    fn plain_digits_pick_the_modes_and_an_owner_digit_stays() {
+        let b = Bindings::default();
+        for (key, action) in [
+            (KeyCode::Digit1, Action::ModeBasic),
+            (KeyCode::Digit2, Action::ModeRig),
+            (KeyCode::Digit3, Action::ModeAnimation),
+            (KeyCode::Digit4, Action::ModeCompare),
+        ] {
+            assert_eq!(b.command(Chord::plain(key)), Some(action));
+        }
+        let (old, warnings) =
+            Bindings::from_json(&json!({"version": 5, "actions": {"open": ["Ctrl+O"]}}));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            old.command(Chord::plain(KeyCode::Digit3)),
+            Some(Action::ModeAnimation)
+        );
+        let (own, _) = Bindings::from_json(&json!({"version": 5, "actions": {"fit": ["2"]}}));
+        assert_eq!(
+            own.command(Chord::plain(KeyCode::Digit2)),
+            Some(Action::Fit)
+        );
+        assert_eq!(own.slots(Action::ModeRig), [None, None]);
+    }
     #[test]
     fn defaults_keep_the_previous_keys_and_have_no_conflicts() {
         let b = Bindings::default();

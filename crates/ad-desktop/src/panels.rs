@@ -2,7 +2,7 @@
 //! nested foldable groups, a lamp switch, the right block with tabs
 //! («Здоровье», «Инфо», «Rigging», «Параметры»), the scene tree under its button in
 //! the viewport's top-left corner and Undo/Redo in its bottom-right corner.
-use super::{Actions, HealthPage, StatusStyle, Tab, TopMenu, ViewerUi};
+use super::{Actions, HealthPage, Mode, StatusStyle, Tab, TopMenu, ViewerUi};
 use crate::diagnostic_ui::triangle;
 use crate::hint::Hint;
 use crate::icons::Icon;
@@ -127,7 +127,8 @@ impl ViewerUi {
                             }
                         }
                     }
-                    if width > 1850. {
+                    // ADR-0075: four mode buttons need the room below 2400.
+                    if width > 2400. {
                         ui.strong("ASSET DOCTOR");
                         ui.separator();
                     }
@@ -175,7 +176,7 @@ impl ViewerUi {
                         .add_enabled(
                             idle && self.can_clear,
                             match self.icons.image(Icon::Hide, ICON) {
-                                Some(image) if width < 2000. => egui::Button::image(image)
+                                Some(image) if width < 2300. => egui::Button::image(image)
                                     .min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON)),
                                 _ => self
                                     .icons
@@ -226,11 +227,11 @@ impl ViewerUi {
     }
 
     /// «Открыть…» / «Сохранить копию…»: icon and name; icon only below
-    /// 2000 points, where the view menus and the mode buttons need the room
+    /// 2300 points, where the view menus and the mode buttons need the room
     /// (name on hover).
     fn file_button(&self, icon: Icon, label: &str, width: f32) -> egui::Button<'static> {
         match self.icons.image(icon, ICON) {
-            Some(image) if width < 2000. => {
+            Some(image) if width < 2300. => {
                 egui::Button::image(image).min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON))
             }
             _ => self
@@ -1357,35 +1358,40 @@ impl ViewerUi {
             .max_size(570.)
             .show(root, |ui| {
                 ui.add_space(4.);
+                let mode = self.mode();
                 ui.horizontal(|ui| {
-                    // ADR-0068 §7: icons; the open tab also shows its name,
-                    // the others show it on hover (four tabs fit 330 points).
-                    for (tab, icon, label) in [
-                        (Tab::Health, Icon::Health, "Здоровье"),
-                        (Tab::Info, Icon::Info, "Инфо"),
-                        (Tab::Rigging, Icon::Skeleton, "Rigging"),
-                        (Tab::Params, Icon::CommandTerminal, "Параметры"),
-                    ] {
-                        let open = self.tab == tab;
-                        let button = match self.icons.image(icon, TAB_ICON) {
-                            Some(image) if open => {
-                                egui::Button::image_and_text(image, RichText::new(label).size(15.))
+                    if mode == Mode::Basic {
+                        // ADR-0068 §7: icons; the open tab also shows its
+                        // name, the others show it on hover.
+                        for (tab, icon, label) in [
+                            (Tab::Health, Icon::Health, "Здоровье"),
+                            (Tab::Info, Icon::Info, "Инфо"),
+                            (Tab::Params, Icon::CommandTerminal, "Параметры"),
+                        ] {
+                            let open = self.tab == tab;
+                            let button = match self.icons.image(icon, TAB_ICON) {
+                                Some(image) if open => egui::Button::image_and_text(
+                                    image,
+                                    RichText::new(label).size(15.),
+                                ),
+                                Some(image) => egui::Button::image(image),
+                                None => egui::Button::new(RichText::new(label).size(15.)),
+                            };
+                            let response = ui
+                                .add(button.selected(open).min_size(egui::vec2(0., 30.)))
+                                .hint(label);
+                            #[cfg(test)]
+                            {
+                                self.tab_rects.push((tab, response.rect));
                             }
-                            Some(image) => egui::Button::image(image),
-                            None => egui::Button::new(RichText::new(label).size(15.)),
-                        };
-                        let response = ui
-                            .add(button.selected(open).min_size(egui::vec2(0., 30.)))
-                            .hint(label);
-                        #[cfg(test)]
-                        {
-                            self.tab_rects.push((tab, response.rect));
+                            if response.clicked() {
+                                self.tab = tab;
+                            }
                         }
-                        if response.clicked() {
-                            self.tab = tab;
-                        }
+                    } else {
+                        // ADR-0075: Rig and Animation have one block each.
+                        ui.label(RichText::new(mode.label()).size(15.).strong());
                     }
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("Скрыть")
@@ -1397,10 +1403,16 @@ impl ViewerUi {
                     });
                 });
                 ui.separator();
-                if self.tab == Tab::Rigging {
+                if matches!(mode, Mode::Rig | Mode::Animation) {
+                    let part = if mode == Mode::Rig {
+                        super::rig_ui::Part::Rig
+                    } else {
+                        super::rig_ui::Part::Animation
+                    };
                     ui.add_enabled_ui(self.edit.busy.is_none(), |ui| {
                         super::rig_ui::show(
                             ui,
+                            part,
                             asset,
                             &self.icons,
                             self.playback,
@@ -1424,7 +1436,7 @@ impl ViewerUi {
                                     "Вкладка добавлена; её содержимое появится в следующих шагах.",
                                 );
                             }
-                            _ => self.info_tab(ui, asset),
+                            Tab::Info => self.info_tab(ui, asset),
                         });
                 }
             });

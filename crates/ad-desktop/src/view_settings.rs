@@ -113,9 +113,10 @@ impl ViewerUi {
                 "tab": match self.tab {
                     Tab::Health => "health",
                     Tab::Info => "info",
-                    Tab::Rigging => "rigging",
                     Tab::Params => "params",
                 },
+                // ADR-0075: the last mode outside Multi Compare.
+                "mode": self.work.key(),
                 "health_page": if self.health_page == HealthPage::Repair { "repair" } else { "analysis" },
                 "tree": self.show_tree,
             },
@@ -406,11 +407,19 @@ impl ViewerUi {
             flag(layout, "tree", &mut self.show_tree, &mut bad);
             match layout.get("tab").and_then(Value::as_str) {
                 Some("info") => self.tab = Tab::Info,
-                Some("rigging") => self.tab = Tab::Rigging,
+                // ADR-0075: the old Rigging tab opens the Rig mode.
+                Some("rigging") => self.work = super::Mode::Rig,
                 Some("params") => self.tab = Tab::Params,
                 Some("health") => self.tab = Tab::Health,
                 None if layout.get("tab").is_none() => {}
                 _ => bad.push("layout.tab".into()),
+            }
+            match layout.get("mode").and_then(Value::as_str) {
+                Some("basic") => self.work = super::Mode::Basic,
+                Some("rig") => self.work = super::Mode::Rig,
+                Some("animation") => self.work = super::Mode::Animation,
+                None if layout.get("mode").is_none() => {}
+                _ => bad.push("layout.mode".into()),
             }
             match layout.get("health_page").and_then(Value::as_str) {
                 Some("repair") => self.health_page = HealthPage::Repair,
@@ -432,6 +441,28 @@ impl ViewerUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// ADR-0075: the mode outside Compare is kept; the old Rigging tab
+    /// opens the Rig mode.
+    #[test]
+    fn the_mode_is_kept_and_the_old_rigging_tab_opens_rig() {
+        let ui = ViewerUi {
+            work: super::super::Mode::Animation,
+            ..Default::default()
+        };
+        let saved = ui.view_settings();
+        assert_eq!(saved["layout"]["mode"], "animation");
+        let mut back = ViewerUi::default();
+        let mut warnings = Vec::new();
+        back.apply_view_settings(&saved, &mut warnings);
+        assert_eq!(back.work, super::super::Mode::Animation);
+        let mut old = ViewerUi::default();
+        old.apply_view_settings(
+            &json!({"version": 1, "layout": {"tab": "rigging"}}),
+            &mut warnings,
+        );
+        assert_eq!(old.work, super::super::Mode::Rig);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
     #[test]
     fn settings_round_trip_through_the_file() {
         let mut ui = ViewerUi {

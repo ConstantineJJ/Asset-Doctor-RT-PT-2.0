@@ -12,8 +12,19 @@ use ad_document::{
 };
 
 #[allow(clippy::too_many_arguments)]
+/// ADR-0075: which mode's right block `show` fills.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Part {
+    /// Clips, keys and root motion.
+    Animation,
+    /// Joint tree, joint card, fit, skin.
+    Rig,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut egui::Ui,
+    part: Part,
     asset: Option<&PreparedAsset>,
     icons: &crate::icons::Icons,
     mut controls: Controls,
@@ -26,34 +37,54 @@ pub(super) fn show(
     actions: &mut Actions,
 ) {
     let Some(asset) = asset else {
-        ui.label("Откройте GLB со скином или анимацией.");
+        ui.label(match part {
+            Part::Animation => "Откройте GLB с анимацией или скином.",
+            Part::Rig => "Откройте GLB со скином.",
+        });
         return;
     };
     let document = asset.document();
     let before = controls;
-    // Owner 2026-11-26: the top third creates clips and edits keys; the
-    // joint tree and the skin take the rest. Playback is at the bottom of
-    // the viewport. A right click on free space opens the Rigging menu.
-    let top = (ui.available_height() / 3.).max(150.);
+    // ADR-0075: the Animation mode has the clip tools, the Rig mode the
+    // skeleton; playback is at the bottom of the Animation viewport. A right
+    // click on free space opens the panel menu.
     let panel = ui
-        .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(("rig_top", document.id().0))
-                .max_height(top)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // ADR-0068 §7: the animation icon heads the clip tools.
-                    section_title(ui, icons, crate::icons::Icon::AnimationTimeline, "Анимация");
-                    animation_section(ui, document, &mut controls, local_axes, gizmo_size, actions);
-                    if let Some(clip) = controls.clip {
-                        ui.add_space(8.);
-                        root_motion_card(ui, document, clip, controls.time, root_path);
-                    }
-                });
-            ui.separator();
-            section_title(ui, icons, crate::icons::Icon::Skeleton, "Риг");
-            rig_section(ui, document, controls, fit, morph, actions);
-        })
+        .scope_builder(
+            egui::UiBuilder::new().sense(egui::Sense::click()),
+            |ui| match part {
+                Part::Animation => {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("animation_panel", document.id().0))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // ADR-0068 §7: the animation icon heads the clip tools.
+                            section_title(
+                                ui,
+                                icons,
+                                crate::icons::Icon::AnimationTimeline,
+                                "Анимация",
+                            );
+                            animation_section(
+                                ui,
+                                document,
+                                &mut controls,
+                                local_axes,
+                                gizmo_size,
+                                actions,
+                            );
+                            if let Some(clip) = controls.clip {
+                                ui.add_space(8.);
+                                root_motion_card(ui, document, clip, controls.time, root_path);
+                            }
+                        });
+                }
+                // The joint tree scrolls on its own and takes the rest.
+                Part::Rig => {
+                    section_title(ui, icons, crate::icons::Icon::Skeleton, "Риг");
+                    rig_section(ui, document, controls, fit, morph, actions);
+                }
+            },
+        )
         .response;
     panel.context_menu(|ui| {
         panel_menu(

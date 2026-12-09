@@ -81,6 +81,27 @@ impl Controls {
 mod tests {
     use super::Controls;
 
+    /// ADR-0075: outside Animation an edit publishes the rest pose and the
+    /// chosen clip and time stay for the return.
+    #[test]
+    fn a_rest_pose_edit_keeps_the_chosen_clip() {
+        let mut playback = super::Playback::new();
+        playback.controls = Controls {
+            clip: Some(1),
+            time: 0.5,
+            ..Default::default()
+        };
+        playback.rest_only = true;
+        playback.edit_published(None);
+        assert_eq!(
+            (playback.controls.clip, playback.controls.time),
+            (Some(1), 0.5)
+        );
+        playback.rest_only = false;
+        playback.edit_published(None);
+        assert_eq!(playback.controls.clip, None);
+    }
+
     #[test]
     fn toggle_and_switch_clips() {
         let c = Controls::default();
@@ -156,6 +177,9 @@ pub(crate) struct Playback {
     /// and a number that changes with each change.
     morph: Option<Arc<MorphPreview>>,
     morph_generation: u64,
+    /// ADR-0075: outside the Animation mode the rest pose is shown; the
+    /// chosen clip and time stay for the return.
+    pub rest_only: bool,
 }
 
 impl Playback {
@@ -175,6 +199,7 @@ impl Playback {
             next_frame: Instant::now(),
             morph: None,
             morph_generation: 0,
+            rest_only: false,
         }
     }
 
@@ -278,8 +303,12 @@ impl Playback {
             preview: None,
             morph: 0,
         });
-        self.controls.clip = self.shown.and_then(|sample| sample.clip);
-        self.controls.time = self.shown.map_or(0., |sample| sample.time);
+        // ADR-0075: a rest-pose edit outside Animation keeps the chosen
+        // clip and time for the return.
+        if !self.rest_only {
+            self.controls.clip = self.shown.and_then(|sample| sample.clip);
+            self.controls.time = self.shown.map_or(0., |sample| sample.time);
+        }
         self.rest = frame.map(|frame| frame.rest);
     }
 
@@ -315,8 +344,9 @@ impl Playback {
         {
             self.layout = None;
         }
-        let clip = self.controls.clip;
-        if clip.is_none() && self.morph.is_none() {
+        // ADR-0075: the rest pose outside the Animation mode.
+        let clip = self.controls.clip.filter(|_| !self.rest_only);
+        if clip.is_none() && (self.morph.is_none() || self.rest_only) {
             if self.shown.is_some()
                 && let Some(rest) = &self.rest
             {
