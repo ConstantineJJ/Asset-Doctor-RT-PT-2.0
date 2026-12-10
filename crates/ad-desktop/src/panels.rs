@@ -885,43 +885,76 @@ impl ViewerUi {
         });
     }
 
-    /// ADR-0076 P9.2: «Прошлый запуск завершился сбоем» at start.
+    /// ADR-0076 P9.2 / P9.3: at start — the previous run did not exit
+    /// (with its crash report or without one) and unsaved edits it left.
     pub(super) fn previous_crash_window(&mut self, context: &egui::Context, actions: &mut Actions) {
-        let Some(report) = self.previous_crash.clone() else {
+        if self.previous_crash.is_none() && self.recovery.is_none() {
             return;
+        }
+        let report = self.previous_crash.clone().flatten();
+        let title = if self.previous_crash.is_some() {
+            "Прошлый запуск завершился сбоем"
+        } else {
+            "Несохранённые правки"
         };
-        egui::Window::new("Прошлый запуск завершился сбоем")
+        egui::Window::new(title)
             .id(egui::Id::new("previous_crash"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0., 0.))
             .show(context, |ui| {
-                match &report {
-                    Some(path) => {
-                        ui.label("Программа завершилась с ошибкой. Отчёт о сбое сохранён: что случилось, где и последние строки журнала.");
-                        ui.weak(path.display().to_string());
+                if self.previous_crash.is_some() {
+                    match &report {
+                        Some(path) => {
+                            ui.label("Программа завершилась с ошибкой. Отчёт о сбое сохранён: что случилось, где и последние строки журнала.");
+                            ui.weak(path.display().to_string());
+                        }
+                        None => {
+                            ui.label("Программа закрылась не сама: её остановили, отключилось питание или сбой случился в видеодрайвере. Отчёта нет.");
+                        }
                     }
-                    None => {
-                        ui.label("Программа закрылась не сама: её остановили, отключилось питание или сбой случился в видеодрайвере. Отчёта нет.");
-                    }
+                    ui.weak("Исходные файлы моделей не меняются, пока вы их не сохраните.");
                 }
-                ui.weak("Исходные файлы моделей не меняются, пока вы их не сохраните.");
+                if let Some(offer) = self.recovery.clone() {
+                    ui.separator();
+                    ui.strong(format!("Есть несохранённые правки: «{}»", offer.name));
+                    if let Some(source) = &offer.source {
+                        ui.weak(format!("Файл: {source}"));
+                    }
+                    ui.weak(format!("Автосохранено {} · ревизия {}", offer.saved, offer.revision));
+                    ui.label("«Восстановить» откроет модель с этими правками как несохранённую (исходный файл не меняется; сохраните её через «Сохранить копию…»). «Удалить» сотрёт автосохранение.");
+                    ui.horizontal(|ui| {
+                        let recover = ui.button("Восстановить");
+                        let discard = ui.button("Удалить");
+                        #[cfg(test)]
+                        {
+                            self.recover_rect = recover.rect;
+                            self.discard_recovery_rect = discard.rect;
+                        }
+                        actions.recover |= recover.clicked();
+                        actions.discard_recovery |= discard.clicked();
+                    });
+                    ui.separator();
+                }
                 ui.horizontal(|ui| {
                     if let Some(path) = &report
                         && ui.button("Открыть отчёт").clicked()
                     {
                         actions.open_path = Some(path.clone());
                     }
-                    if ui.button("Папка журналов").clicked() {
+                    if self.previous_crash.is_some() && ui.button("Папка журналов").clicked() {
                         actions.open_path = crate::log::default_folder();
                     }
-                    let close = ui.button("Закрыть");
+                    let close = ui
+                        .button("Закрыть")
+                        .hint("Закрыть окно; автосохранение останется и будет предложено при следующем запуске");
                     #[cfg(test)]
                     {
                         self.crash_close_rect = close.rect;
                     }
                     if close.clicked() {
                         self.previous_crash = None;
+                        self.recovery = None;
                     }
                 });
             });

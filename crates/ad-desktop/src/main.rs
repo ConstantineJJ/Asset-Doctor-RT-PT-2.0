@@ -34,6 +34,7 @@ mod model_gizmo;
 mod native;
 mod picking;
 mod queue;
+mod recovery;
 mod rig_playback;
 mod root_motion;
 mod saving;
@@ -336,6 +337,21 @@ struct App {
     smoke_crash: bool,
     /// ADR-0076 P9.2: this run's marker; ended on a normal exit.
     session: Option<crash::Session>,
+    /// ADR-0076 P9.3: the automatic copy of unsaved edits — this run's
+    /// folder (None: not kept, e.g. smoke runs), the state last written,
+    /// when the current unsaved state was first seen and the last attempt.
+    autosaves: recovery::Autosaves,
+    autosave_folder: Option<PathBuf>,
+    autosaved: Option<ad_document::DocumentStamp>,
+    autosave_seen: Option<(ad_document::DocumentTag, Instant)>,
+    autosave_last: Option<Instant>,
+    /// Copies left by runs that did not exit (newest first), the one being
+    /// restored, and its folder until this run's own copy replaces it.
+    recovery_found: Vec<recovery::Found>,
+    recovering: Option<recovery::Found>,
+    restored_from: Option<PathBuf>,
+    /// ADR-0076 P9.3 smoke: «Восстановить» at start.
+    smoke_recover: bool,
 }
 
 /// ADR-0068 step 5: a Compare model's clip: controls, the moment playback
@@ -427,7 +443,14 @@ impl App {
             self.measure_status = Some(m.abort("closed before the measurement ended"));
         }
         self.save_view_settings(true);
-        // ADR-0076 P9.2: a normal exit — the marker goes.
+        // ADR-0076 P9.2: a normal exit — the marker goes; P9.3: the copy of
+        // unsaved edits too (closing passed the unsaved question), but not
+        // when the program stops on an error.
+        if self.error.is_none()
+            && let Some(folder) = self.autosave_folder.as_ref()
+        {
+            recovery::discard(folder);
+        }
         if let Some(session) = self.session.take() {
             session.end();
         }
@@ -2450,6 +2473,27 @@ impl App {
                 }
                 self.current = Some(asset);
                 self.working_path = self.pending_path.take();
+                // ADR-0076 P9.3: a restored copy is unsaved work without a
+                // working file: «Сохранить копию…» keeps it; the old copy
+                // goes once this run's own copy is written.
+                if let Some(found) = self.recovering.take() {
+                    self.confirmed = Some(Confirmed::Recovered);
+                    self.working_path = None;
+                    self.restored_from = Some(found.folder.clone());
+                    let from = found
+                        .manifest
+                        .source
+                        .as_ref()
+                        .map_or_else(String::new, |p| format!(" (файл {})", p.display()));
+                    self.ui.set_status(
+                        format!(
+                            "Восстановлены несохранённые правки «{}»{from}. Сохраните их: «Сохранить копию…»",
+                            found.manifest.name
+                        ),
+                        false,
+                    );
+                    eprintln!("recovery_restored name={}", found.manifest.name);
+                }
                 eprintln!("import_published ticket={}", completion.ticket);
                 if self.overwrite_smoke == Some(4) {
                     let asset = self.current.as_ref().expect("Published above");
@@ -2512,6 +2556,10 @@ impl App {
                     "import_failed ticket={} code={:?}",
                     completion.ticket, error.code
                 );
+                // ADR-0076 P9.3: a copy that did not open stays offered.
+                if self.recovering.take().is_some() {
+                    eprintln!("recovery_restore_failed");
+                }
                 if let Some(expected) = self.expected_tag {
                     let actual = self.renderer.as_ref().and_then(Renderer::scene_tag);
                     if actual != Some(expected)
@@ -4469,6 +4517,125 @@ impl App {
             self.ui.window_place = Some(place);
         }
     }
+    /// ADR-0076 P9.3: «Восстановить» opens the newest left copy (not over
+    /// unsaved edits); «Удалить» removes every left copy.
+    fn recovery_actions(&mut self, actions: &viewer_ui::Actions) {
+        if actions.recover {
+            if self.is_dirty() {
+                self.ui.set_status(
+                    "Сначала сохраните или закройте текущую модель с правками",
+                    true,
+                );
+            } else if let Some(found) = self.recovery_found.first().cloned() {
+                self.ui.recovery = None;
+                self.ui.previous_crash = None;
+                eprintln!("recovery_restore name={}", found.manifest.name);
+                self.recovering = Some(found.clone());
+                self.start_import(found.model());
+            }
+        }
+        if actions.discard_recovery {
+            for found in self.recovery_found.drain(..) {
+                recovery::discard(&found.folder);
+            }
+            self.ui.recovery = None;
+            eprintln!("recovery_discarded");
+            self.ui.set_status("Автосохранённые правки удалены", false);
+        }
+    }
+    /// ADR-0076 P9.3: keeps the automatic copy in step with the unsaved
+    /// edits — written in the background 1.5 s after a change settles (not
+    /// more often than every 5 s, not during an edit, save or import), and
+    /// removed when the model is saved, back to its saved state or closed.
+    fn advance_autosave(&mut self) {
+        let Some(folder) = self.autosave_folder.clone() else {
+            return;
+        };
+        if let Some(done) = self.autosaves.poll()
+            && done.ticket == self.autosaves.ticket()
+        {
+            match done.result {
+                Ok(stamp) => {
+                    eprintln!("autosave_written revision={}", stamp.tag().revision);
+                    self.autosaved = Some(stamp);
+                    // The restored copy is now kept by this run.
+                    if let Some(old) = self.restored_from.take() {
+                        recovery::discard(&old);
+                    }
+                }
+                Err(error) => eprintln!("autosave_failed error={}", error.message),
+            }
+        }
+        if self.parked.is_some() {
+            return;
+        }
+        if !self.is_dirty() {
+            if self.autosaved.take().is_some() || folder.exists() {
+                recovery::discard(&folder);
+                eprintln!("autosave_removed");
+            }
+            self.autosave_seen = None;
+            return;
+        }
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        let document = asset.document();
+        if self
+            .autosaved
+            .as_ref()
+            .is_some_and(|s| s.is_current(document))
+        {
+            return;
+        }
+        let tag = document.tag();
+        let since = match self.autosave_seen {
+            Some((seen, at)) if seen == tag => at,
+            _ => {
+                self.autosave_seen = Some((tag, Instant::now()));
+                return;
+            }
+        };
+        if since.elapsed() < Duration::from_millis(1500)
+            || self.editing
+            || self.saving
+            || self.importing
+            || !self.autosaves.is_idle()
+            || self
+                .autosave_last
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.autosave_last = Some(Instant::now());
+        let name = std::path::Path::new(document.name())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("manifest.json"))
+            .unwrap_or_else(|| "model.glb".to_owned());
+        let name = if name.to_lowercase().ends_with(".glb") {
+            name
+        } else {
+            format!("{name}.glb")
+        };
+        let ticket = self.autosaves.request(recovery::AutosaveInput {
+            session: asset.session.clone(),
+            base: document.stamp(),
+            folder,
+            manifest: recovery::Manifest {
+                source: self.working_path.clone(),
+                name,
+                saved: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+                revision: document.revision(),
+            },
+        });
+        eprintln!(
+            "autosave_started ticket={ticket} revision={}",
+            document.revision()
+        );
+    }
     /// ADR-0075: the pose an edit publishes with — the clip's frame in the
     /// Animation mode, the rest pose elsewhere.
     fn edit_frame(&self) -> Option<(usize, f32)> {
@@ -5876,6 +6043,7 @@ impl App {
             self.ui
                 .set_status(format!("Папка настроек не открыта: {error}"), true);
         }
+        self.recovery_actions(&actions);
         // ADR-0076 P9.2: a crash report or the logs folder in Windows.
         if let Some(path) = actions.open_path.as_ref()
             && let Err(error) = std::process::Command::new("explorer").arg(path).spawn()
@@ -6321,8 +6489,20 @@ impl App {
         self.advance_edit_smoke()?;
         self.advance_morph_smoke()?;
         self.advance_modes_smoke()?;
-        // ADR-0076 P9.2 smoke: the main thread panics once the model shows.
-        if self.smoke_crash && self.renderer.as_ref().is_some_and(|r| r.mesh_frames >= 10) {
+        self.advance_autosave();
+        if std::mem::take(&mut self.smoke_recover) && !self.recovery_found.is_empty() {
+            let actions = viewer_ui::Actions {
+                recover: true,
+                ..Default::default()
+            };
+            self.recovery_actions(&actions);
+        }
+        // ADR-0076 P9.2 smoke: the main thread panics once the model shows
+        // (P9.3: with an edit smoke, once its automatic copy is written).
+        if self.smoke_crash
+            && self.renderer.as_ref().is_some_and(|r| r.mesh_frames >= 10)
+            && (!self.smoke_edit || self.autosaved.is_some())
+        {
             panic!("smoke crash: a deliberate main-thread panic (ADR-0076 P9.2)");
         }
         self.advance_clear_smoke()?;
@@ -6457,7 +6637,15 @@ impl App {
                     *stage = SmokeStage::Minimizing(Instant::now());
                     eprintln!("smoke_cycle left={}", self.restore_cycles);
                 }
-                SmokeStage::Restoring(before) if self.saw_restore && frames >= *before + 5 => {
+                // ADR-0076 P9.2/P9.3: a crash smoke ends by its panic, and a
+                // recover smoke closes once the restored model is copied.
+                SmokeStage::Restoring(before)
+                    if self.saw_restore
+                        && frames >= *before + 5
+                        && !self.smoke_crash
+                        && self.restored_from.is_none()
+                        && self.recovering.is_none() =>
+                {
                     native::request_close(window)?;
                     *stage = SmokeStage::Closing;
                     eprintln!("smoke_post_native_close");
@@ -6914,6 +7102,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_morph = false;
     let mut smoke_modes = false;
     let mut smoke_crash = false;
+    let mut smoke_recover = false;
     let mut vsync_arg = None;
     let mut card_arg = None;
     let mut start_mode = None;
@@ -6948,6 +7137,8 @@ fn run() -> GpuResult<()> {
     // run did not exit (not in smoke runs unless they chose a data folder).
     let mut session = None;
     let mut previous_crash = None;
+    let mut recovery_found = Vec::new();
+    let mut autosave_folder = None;
     if (!smoke_run || data_dir::chosen())
         && let Some(data) = data_dir::root()
     {
@@ -6962,6 +7153,22 @@ fn run() -> GpuResult<()> {
         let (marker, previous) = crash::begin(&data, &logs);
         session = marker;
         previous_crash = previous;
+        // ADR-0076 P9.3: copies of unsaved edits left by runs that did not
+        // exit (their session marker is gone), and this run's own folder.
+        let root = data.join("recovery");
+        let own = recovery::session_folder(&root);
+        recovery_found = recovery::find(&root, &own, |pid| {
+            data.join(format!("session-{pid}.lock")).exists()
+        });
+        if let Some(found) = recovery_found.first() {
+            eprintln!(
+                "recovery_found copies={} newest={} revision={}",
+                recovery_found.len(),
+                found.manifest.name,
+                found.manifest.revision
+            );
+        }
+        autosave_folder = Some(own);
     }
     // ADR-0076 P9.1: the program's files move from the system disk to
     // `data\` next to the program, once (not in smoke runs).
@@ -7148,6 +7355,7 @@ fn run() -> GpuResult<()> {
                 args.next();
             }
             "--smoke-crash" => smoke_crash = true,
+            "--smoke-recover" => smoke_recover = true,
             "--view-settings" => {
                 args.next();
             }
@@ -7366,6 +7574,9 @@ fn run() -> GpuResult<()> {
     if let Some(previous) = previous_crash {
         ui.previous_crash = Some(previous.report);
     }
+    if let Some(found) = recovery_found.first() {
+        ui.recovery = Some(viewer_ui::RecoveryOffer::of(found));
+    }
     if let Some(folder) = data_moved {
         ui.set_status(
             format!("Настройки и журналы перенесены в {}", folder.display()),
@@ -7478,6 +7689,15 @@ fn run() -> GpuResult<()> {
         modes_smoke: None,
         smoke_crash,
         session,
+        autosaves: recovery::new_autosaves(),
+        autosave_folder,
+        autosaved: None,
+        autosave_seen: None,
+        autosave_last: None,
+        recovery_found,
+        recovering: None,
+        restored_from: None,
+        smoke_recover,
         smoke_clear: smoke_clear.then_some(0),
         smoke_clear_fault,
         measure: (!measure_paths.is_empty()).then(|| measure::Measure::new(measure_paths)),

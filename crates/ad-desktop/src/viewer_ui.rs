@@ -76,6 +76,30 @@ pub enum Tab {
     Params,
 }
 
+/// ADR-0076 P9.3: what the start window offers to restore.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecoveryOffer {
+    pub name: String,
+    pub source: Option<String>,
+    /// Local time of the copy, «ДД.ММ.ГГГГ ЧЧ:ММ» (UTC when unknown).
+    pub saved: String,
+    pub revision: u64,
+}
+impl RecoveryOffer {
+    pub fn of(found: &crate::recovery::Found) -> Self {
+        Self {
+            name: found.manifest.name.clone(),
+            source: found
+                .manifest
+                .source
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            saved: crate::log::stamp_of(found.manifest.saved),
+            revision: found.manifest.revision,
+        }
+    }
+}
+
 /// ADR-0076 P9.1: where the normal (not full-screen) window stood — outer
 /// position and inner size in physical pixels — and whether it was
 /// maximized (then the place is the one it returns to).
@@ -248,6 +272,9 @@ pub struct Actions {
     /// ADR-0076 P9.2: open a file or folder in Windows (a crash report,
     /// the logs folder).
     pub open_path: Option<std::path::PathBuf>,
+    /// ADR-0076 P9.3: «Восстановить» / «Удалить» the unsaved edits.
+    pub recover: bool,
+    pub discard_recovery: bool,
     pub update_install: bool,
     pub update_cancel: bool,
     /// ADR-0040 lamp gizmo dragged by (dx, dy) logical points this frame.
@@ -558,6 +585,8 @@ pub struct ViewerUi {
     pub previous_crash: Option<Option<std::path::PathBuf>>,
     /// ADR-0076 P9.2: «Папка журналов» in the log window.
     open_logs: bool,
+    /// ADR-0076 P9.3: unsaved edits left by a run that did not exit.
+    pub recovery: Option<RecoveryOffer>,
     /// A widget (a gizmo handle or ring) is being dragged right now.
     pub gizmo_dragging: bool,
     /// The pointer was over a gizmo ring/handle, the lamp or a joint in the
@@ -635,6 +664,10 @@ pub struct ViewerUi {
     reset_view_rect: egui::Rect,
     #[cfg(test)]
     crash_close_rect: egui::Rect,
+    #[cfg(test)]
+    recover_rect: egui::Rect,
+    #[cfg(test)]
+    discard_recovery_rect: egui::Rect,
     corner_rect: egui::Rect,
     pub placement: ad_document::Placement,
     /// Numeric fields being edited (None: they follow the model).
@@ -858,6 +891,7 @@ impl Default for ViewerUi {
             confirm_reset_view: false,
             previous_crash: None,
             open_logs: false,
+            recovery: None,
             helper_overlay: None,
             placement: ad_document::Placement::IDENTITY,
             placement_draft: None,
@@ -906,6 +940,10 @@ impl Default for ViewerUi {
             reset_view_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             crash_close_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            recover_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            discard_recovery_rect: egui::Rect::NOTHING,
             ui_scale: 1.,
             applied_scale: 1.,
             autoplay: true,
@@ -4528,6 +4566,31 @@ FORMAT=32-bit_rle_rgbe
         assert!(rect.is_positive());
         let actions = click(&mut ui, None, rect, size);
         assert!(actions.reset_view_settings && !ui.confirm_reset_view);
+    }
+    /// ADR-0076 P9.3: the start window offers the unsaved edits:
+    /// «Восстановить» and «Удалить» ask for them.
+    #[test]
+    fn the_unsaved_edits_are_offered_with_restore_and_remove() {
+        let offer = RecoveryOffer {
+            name: "Робот.glb".into(),
+            source: Some("D:/models/Робот.glb".into()),
+            saved: "2026-12-11 10:00:00 UTC".into(),
+            revision: 3,
+        };
+        let mut ui = ViewerUi {
+            recovery: Some(offer),
+            ..Default::default()
+        };
+        let size = (1400., 900.);
+        warm(&mut ui, None, size);
+        let (out, _, _) = ui.layout(raw(size.0, size.1), None, false);
+        let text = format!("{:?}", out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(text.contains("Несохранённые правки") && text.contains("Робот.glb"));
+        let recover = ui.recover_rect;
+        assert!(click(&mut ui, None, recover, size).recover);
+        let discard = ui.discard_recovery_rect;
+        assert!(click(&mut ui, None, discard, size).discard_recovery);
     }
     /// ADR-0076 P9.2: the start notice about a crashed run closes.
     #[test]

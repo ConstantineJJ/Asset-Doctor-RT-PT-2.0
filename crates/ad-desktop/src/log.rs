@@ -147,6 +147,13 @@ pub fn write_to(folder: Option<PathBuf>) -> std::io::Result<Option<PathBuf>> {
     log.file = Some((path.clone(), file));
     Ok(Some(path))
 }
+/// ADR-0076 P9.3: UTC «YYYY-MM-DD HH:MM:SS» of Unix seconds (shown).
+pub fn stamp_of(seconds: u64) -> String {
+    let text = stamp(seconds);
+    let (date, time) = text.split_once('_').unwrap_or((&text, ""));
+    format!("{date} {} UTC", time.replace('-', ":"))
+}
+
 /// ADR-0076 P9.2: UTC «YYYY-MM-DD_HH-MM-SS» now (file names).
 pub fn now_stamp() -> String {
     stamp(
