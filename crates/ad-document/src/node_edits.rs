@@ -26,7 +26,7 @@ impl NodeOp {
     /// The moves of this edit, and whether it takes anything out.
     fn flatten(&self, locals: &mut Vec<(NodeId, [[f32; 4]; 4])>, detached: &mut bool) {
         match self {
-            Self::Local(node, matrix) => locals.push((*node, *matrix)),
+            Self::Local(node, matrix) => locals.push((*node, NodeEdits::affine(*matrix))),
             Self::Detach(_) => *detached = true,
             Self::Many(ops) => ops.iter().for_each(|op| op.flatten(locals, detached)),
         }
@@ -72,6 +72,20 @@ impl NodeEdits {
     }
     pub fn is_detached(&self, node: NodeId) -> bool {
         self.detached.contains(&node.0)
+    }
+    /// A local computed as P⁻¹·D·P·L carries float error in its bottom row
+    /// (owner 2026-12-10: parts under a moved group of a diorama were
+    /// refused); within 1e-5 the row is set to exactly (0, 0, 0, 1), as an
+    /// affine matrix has it. Farther off it stays and `valid_local` refuses.
+    pub fn affine(mut matrix: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+        let row = [matrix[0][3], matrix[1][3], matrix[2][3], matrix[3][3] - 1.];
+        if row.iter().all(|v| v.abs() <= 1e-5) {
+            matrix[0][3] = 0.;
+            matrix[1][3] = 0.;
+            matrix[2][3] = 0.;
+            matrix[3][3] = 1.;
+        }
+        matrix
     }
     /// A local transform the file can store: finite and decomposable into
     /// translation, rotation and positive scale without shear.
@@ -273,6 +287,7 @@ impl AssetDocument {
                 if node.0 >= self.parts.nodes.len() {
                     return Err(refused("Unknown object"));
                 }
+                let matrix = &NodeEdits::affine(*matrix);
                 if !NodeEdits::valid_local(*matrix) {
                     return Err(refused(
                         "The new object transform cannot be stored (shear or invalid scale)",
@@ -390,5 +405,13 @@ mod tests {
         let mut projective = glam::Mat4::IDENTITY.to_cols_array_2d();
         projective[0][3] = 0.5;
         assert!(!NodeEdits::valid_local(projective));
+        // Owner 2026-12-10: float error in the bottom row is set exact,
+        // a real projective row is not.
+        let mut noisy = trs.to_cols_array_2d();
+        noisy[1][3] = 3e-9;
+        noisy[3][3] = 1. - 6e-8;
+        assert!(!NodeEdits::valid_local(noisy));
+        assert!(NodeEdits::valid_local(NodeEdits::affine(noisy)));
+        assert_eq!(NodeEdits::affine(projective), projective);
     }
 }

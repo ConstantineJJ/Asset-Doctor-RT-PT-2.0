@@ -1003,7 +1003,7 @@ impl ViewerUi {
         .disabled_hint("Видеокарта не поддерживает отрисовку линиями (fillModeNonSolid).");
         ui.checkbox(&mut self.show_axes, "Оси").hint("Мировые оси из начала координат: X красная, Y зелёная, Z синяя; отрицательные половины тусклее.");
         ui.checkbox(&mut self.show_bounds, "Габариты").hint("Ограничивающий бокс модели и её размеры (ширина x высота x глубина, в единицах файла).");
-        ui.checkbox(&mut self.skeleton_on, "Скелет").hint("Кости и суставы скина поверх модели в текущей позе. Клик по суставу выбирает его во вкладке Rigging.");
+        ui.checkbox(&mut self.skeleton_on, "Скелет").hint("Кости и суставы скина поверх модели — в режимах Rig и Animation. Клик по суставу выбирает его.");
     }
 
     fn light_menu(&mut self, ui: &mut egui::Ui) {
@@ -1524,7 +1524,7 @@ impl ViewerUi {
         let Some(asset) = asset else {
             ui.label("Откройте модель, чтобы увидеть её состав и размеры.");
             ui.add_space(16.);
-            ui.weak("Статические GLB: PNG/JPEG, цвета вершин, нормали, OPAQUE/MASK. PBR — предварительный режим. Скины и клипы GLB доступны во вкладке Rigging. BLEND и морф-цели пока не поддерживаются.");
+            ui.weak("Статические GLB: PNG/JPEG, цвета вершин, нормали, OPAQUE/MASK. PBR — предварительный режим. Скин и суставы — в режиме Rig, клипы, ключи и морф-цели — в режиме Animation. BLEND пока не поддерживается.");
             return;
         };
         use crate::accent::{pastel, stat};
@@ -1671,7 +1671,7 @@ impl ViewerUi {
         ui.add_space(16.);
         ui.separator();
         ui.weak("Металл и шероховатость: параметры × карты. Заполнение приблизительное. Свет окружения от панорамы (IBL) — в меню «Освещение» при показанном скайбоксе.");
-        ui.weak("Статические GLB: PNG/JPEG, цвета вершин, нормали, OPAQUE/MASK. PBR — предварительный режим. Скины и клипы GLB доступны во вкладке Rigging. BLEND и морф-цели пока не поддерживаются.");
+        ui.weak("Статические GLB: PNG/JPEG, цвета вершин, нормали, OPAQUE/MASK. PBR — предварительный режим. Скин и суставы — в режиме Rig, клипы, ключи и морф-цели — в режиме Animation. BLEND пока не поддерживается.");
     }
 
     /// Right-click menu: the object under the pointer (gizmo, delete, hide,

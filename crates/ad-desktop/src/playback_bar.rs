@@ -29,7 +29,146 @@ enum Icon {
     Stop,
 }
 
+/// ADR-0075: where a mode's bottom block sits (centre of its bottom edge):
+/// centred left of the corner buttons when it fits beside them (by last
+/// frame's `width`), otherwise centred above them.
+fn bar_anchor(scene: Rect, corner: Rect, width: f32) -> Pos2 {
+    let half = (width / 2.).max(200.);
+    let beside = if corner.is_positive() {
+        corner.left() - MARGIN
+    } else {
+        scene.right() - MARGIN
+    };
+    if beside - scene.left() - MARGIN >= 2. * half {
+        let x = scene
+            .center()
+            .x
+            .min(beside - half)
+            .max(scene.left() + MARGIN + half);
+        return pos2(x, scene.bottom() - 10.);
+    }
+    let top = if corner.is_positive() {
+        corner.top()
+    } else {
+        scene.bottom()
+    };
+    pos2(scene.center().x, top - 8.)
+}
+
 impl ViewerUi {
+    /// ADR-0075 step 4: the Basic mode's bottom block — which gizmo moves
+    /// (the model or the selected objects), «На пол», «В центр» and the
+    /// placement reset.
+    pub(super) fn basic_bar(
+        &mut self,
+        context: &egui::Context,
+        asset: Option<&PreparedAsset>,
+        actions: &mut Actions,
+    ) {
+        let scene = self.scene;
+        let Some(asset) = asset else {
+            self.basic_bar_rect = Rect::NOTHING;
+            return;
+        };
+        if scene.width() < 420. || scene.height() < 200. {
+            self.basic_bar_rect = Rect::NOTHING;
+            return;
+        }
+        let anchor = bar_anchor(scene, self.corner_rect, self.basic_bar_rect.width());
+        let document = asset.document();
+        let motions = document.motions();
+        let selected: Vec<_> = self
+            .tree
+            .all_selected()
+            .into_iter()
+            .filter(|n| {
+                motions
+                    .get(n.0)
+                    .is_some_and(|m| *m != ad_document::Motion::Joint)
+            })
+            .collect();
+        let bounds = asset.snapshot().bounds;
+        let idle = self.edit.busy.is_none();
+        let area = egui::Area::new(egui::Id::new("basic_bar"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(anchor)
+            .show(context, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(14, 16, 22, 236))
+                    .stroke(Stroke::new(
+                        1.,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 26),
+                    ))
+                    .corner_radius(10.)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let model = self.model_gizmo_on && self.object_gizmo.is_none();
+                            let model_button = ui
+                                .add(egui::Button::new("Гизмо модели").selected(model))
+                                .hint("Стрелки, кольца и квадрат двигают, поворачивают и масштабируют всю модель от нижней точки центра · каждое отпускание — одна правка");
+                            if model_button.clicked() {
+                                self.object_gizmo = None;
+                                self.model_gizmo_on = !model;
+                            }
+                            let object = self.model_gizmo_on && self.object_gizmo.is_some();
+                            let object_button = ui
+                                .add_enabled(
+                                    object || !selected.is_empty(),
+                                    egui::Button::new("Гизмо объекта").selected(object),
+                                )
+                                .hint("Гизмо на выбранных объектах (выберите их щелчком или в Work-Tree); персонаж со скелетом двигается за корень скелета");
+                            if object_button.clicked() {
+                                if object {
+                                    self.object_gizmo = None;
+                                    self.model_gizmo_on = false;
+                                } else if let Some(&node) = selected.first() {
+                                    self.object_gizmo = Some(node);
+                                    self.model_gizmo_on = true;
+                                }
+                            }
+                            #[cfg(test)]
+                            {
+                                self.basic_gizmo_rects = [model_button.rect, object_button.rect];
+                            }
+                            ui.separator();
+                            ui.add_enabled_ui(idle, |ui| {
+                                let floor = ui
+                                    .button("На пол")
+                                    .hint("Поставить нижнюю точку модели на Y = 0 · одна правка");
+                                if floor.clicked() {
+                                    actions.place =
+                                        Some(crate::model_gizmo::on_floor(self.placement, bounds));
+                                }
+                                let centre = ui.button("В центр").hint(
+                                    "Нижнюю точку центра модели — над началом координат (X = Z = 0) · одна правка",
+                                );
+                                if centre.clicked() {
+                                    actions.place =
+                                        Some(crate::model_gizmo::centred(self.placement, bounds));
+                                }
+                                #[cfg(test)]
+                                {
+                                    self.basic_place_rects = [floor.rect, centre.rect];
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.placement.is_identity(),
+                                        egui::Button::new("Сбросить положение"),
+                                    )
+                                    .hint("Вернуть модели исходное положение")
+                                    .clicked()
+                                {
+                                    actions.model_reset = true;
+                                }
+                            });
+                        });
+                    });
+            });
+        self.basic_bar_rect = area.response.rect;
+    }
+
     /// ADR-0075 step 2: the Rig mode's bottom block — what the joint gizmo
     /// shows and how a rest move treats the children.
     pub(super) fn rig_bar(&mut self, context: &egui::Context, asset: Option<&PreparedAsset>) {
@@ -42,19 +181,7 @@ impl ViewerUi {
             self.rig_bar_rect = Rect::NOTHING;
             return;
         }
-        let corner = self.corner_rect;
-        let beside = if corner.is_positive() {
-            corner.left() - MARGIN
-        } else {
-            scene.right() - MARGIN
-        };
-        // Centred, left of the corner buttons, by last frame's width.
-        let half = (self.rig_bar_rect.width() / 2.).max(200.);
-        let x = scene
-            .center()
-            .x
-            .min(beside - half)
-            .max(scene.left() + MARGIN + half);
+        let anchor = bar_anchor(scene, self.corner_rect, self.rig_bar_rect.width());
         let hold_id = rig_ui::hold_id(document);
         let mut hold = context
             .data(|d| d.get_temp::<bool>(hold_id))
@@ -62,7 +189,7 @@ impl ViewerUi {
         let area = egui::Area::new(egui::Id::new("rig_bar"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
-            .fixed_pos(pos2(x, scene.bottom() - 10.))
+            .fixed_pos(anchor)
             .show(context, |ui| {
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(14, 16, 22, 236))

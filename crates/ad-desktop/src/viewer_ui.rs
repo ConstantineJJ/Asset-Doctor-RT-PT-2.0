@@ -581,6 +581,12 @@ pub struct ViewerUi {
     bar_rect: egui::Rect,
     /// ADR-0075 step 2: the Rig mode's bottom block.
     rig_bar_rect: egui::Rect,
+    /// ADR-0075 step 4: the Basic mode's bottom block.
+    basic_bar_rect: egui::Rect,
+    #[cfg(test)]
+    basic_gizmo_rects: [egui::Rect; 2],
+    #[cfg(test)]
+    basic_place_rects: [egui::Rect; 2],
     corner_rect: egui::Rect,
     pub placement: ad_document::Placement,
     /// Numeric fields being edited (None: they follow the model).
@@ -835,6 +841,11 @@ impl Default for ViewerUi {
             play_rect: egui::Rect::NOTHING,
             bar_rect: egui::Rect::NOTHING,
             rig_bar_rect: egui::Rect::NOTHING,
+            basic_bar_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            basic_gizmo_rects: [egui::Rect::NOTHING; 2],
+            #[cfg(test)]
+            basic_place_rects: [egui::Rect::NOTHING; 2],
             ui_scale: 1.,
             applied_scale: 1.,
             autoplay: true,
@@ -2055,6 +2066,11 @@ impl ViewerUi {
                         self.rig_bar(&context,asset);
                     } else {
                         self.rig_bar_rect=egui::Rect::NOTHING;
+                    }
+                    if mode==Mode::Basic {
+                        self.basic_bar(&context,asset,&mut actions);
+                    } else {
+                        self.basic_bar_rect=egui::Rect::NOTHING;
                     }
                     self.compare_button(&context,&mut actions);
                 } else {
@@ -4379,6 +4395,59 @@ FORMAT=32-bit_rle_rgbe
                 "{mode:?}: morph sliders"
             );
         }
+    }
+    /// ADR-0075 step 4: Basic's bottom block switches the model and the
+    /// object gizmo and asks for «На пол» / «В центр»; the other modes do
+    /// not have it.
+    #[test]
+    fn the_basic_bar_switches_gizmos_and_places_the_model() {
+        let asset = fixture("Twin_Cubes.glb");
+        let size = (1600., 1000.);
+        for mode in [Mode::Rig, Mode::Animation] {
+            let mut ui = ViewerUi {
+                work: mode,
+                ..Default::default()
+            };
+            warm(&mut ui, Some(&asset), size);
+            assert!(!ui.basic_bar_rect.is_positive(), "{mode:?}");
+        }
+        let mut ui = ViewerUi {
+            model_gizmo_on: false,
+            ..Default::default()
+        };
+        ui.tree.replace(asset.document());
+        warm(&mut ui, Some(&asset), size);
+        for (w, h) in [(1100., 800.), (900., 700.), (1600., 1000.)] {
+            warm(&mut ui, Some(&asset), (w, h));
+            let (bar, corner) = (ui.basic_bar_rect, ui.corner_rect);
+            assert!(bar.is_positive(), "{w}");
+            assert!(
+                ui.scene.contains_rect(bar),
+                "{w}: {bar:?} in {:?}",
+                ui.scene
+            );
+            assert!(!bar.intersects(corner), "{w}: {bar:?} clear of {corner:?}");
+        }
+        // The model gizmo on, then off.
+        let [model, object] = ui.basic_gizmo_rects;
+        click(&mut ui, Some(&asset), model, size);
+        assert!(ui.model_gizmo_on && ui.object_gizmo.is_none());
+        click(&mut ui, Some(&asset), model, size);
+        assert!(!ui.model_gizmo_on);
+        // Without a selection the object gizmo is off; with one it takes it.
+        click(&mut ui, Some(&asset), object, size);
+        assert!(ui.object_gizmo.is_none());
+        let node = asset.document().roots()[0];
+        ui.tree.select_only(Some(node));
+        warm(&mut ui, Some(&asset), size);
+        let object = ui.basic_gizmo_rects[1];
+        click(&mut ui, Some(&asset), object, size);
+        assert_eq!(ui.object_gizmo, Some(node));
+        assert!(ui.model_gizmo_on);
+        // «На пол» and «В центр» ask for a placement.
+        let [floor, centre] = ui.basic_place_rects;
+        assert!(click(&mut ui, Some(&asset), floor, size).place.is_some());
+        assert!(click(&mut ui, Some(&asset), centre, size).place.is_some());
     }
     #[test]
     fn lamp_gizmo_captures_the_pointer_and_reports_drags() {
