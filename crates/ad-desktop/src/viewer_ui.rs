@@ -423,6 +423,10 @@ pub struct ViewerUi {
     /// default; Q hides it in Rig as it hides the Work-Tree in Basic.
     pub show_skeleton: bool,
     skeleton_rect: egui::Rect,
+    /// ADR-0075 step 3: the Animation mode's left block (clips and their
+    /// nodes), shown by default; Q hides it in Animation.
+    pub show_clips: bool,
+    clips_rect: egui::Rect,
     pub show_summary: bool,
     pub textures: bool,
     pub mr_maps: bool,
@@ -726,6 +730,8 @@ impl Default for ViewerUi {
             show_tree: false,
             show_skeleton: true,
             skeleton_rect: egui::Rect::NOTHING,
+            show_clips: true,
+            clips_rect: egui::Rect::NOTHING,
             show_summary: true,
             textures: true,
             mr_maps: true,
@@ -1952,7 +1958,9 @@ impl ViewerUi {
             }
             // ADR-0075 step 2: the Rig mode's left block is the skeleton.
             self.skeleton_rect=egui::Rect::NOTHING;
-            if self.show_skeleton && mode==Mode::Rig {
+            // The left block of Rig and Animation needs a wide window: the
+            // viewport keeps room for the gizmo and the timeline.
+            if self.show_skeleton && mode==Mode::Rig && width>=1200. {
                 let panel=egui::Panel::left("skeleton_panel")
                     .default_size(330.)
                     .min_size(260.)
@@ -1963,6 +1971,20 @@ impl ViewerUi {
                         rig_ui::skeleton_panel(ui,asset,controls,&mut actions);
                     });
                 self.skeleton_rect=panel.response.rect;
+            }
+            // ADR-0075 step 3: the Animation mode's left block.
+            self.clips_rect=egui::Rect::NOTHING;
+            if self.show_clips && mode==Mode::Animation && width>=1200. {
+                let panel=egui::Panel::left("clips_panel")
+                    .default_size(330.)
+                    .min_size(260.)
+                    .max_size(570.)
+                    .show(root, |ui| {
+                        ui.add_space(4.);
+                        let controls=self.playback;
+                        rig_ui::clips_panel(ui,asset,controls,&mut actions);
+                    });
+                self.clips_rect=panel.response.rect;
             }
             if self.show_summary && width>=680. && basic {
                 self.right_panel(root,asset,loading,&mut actions);
@@ -4041,12 +4063,12 @@ FORMAT=32-bit_rle_rgbe
         assert!(text.contains("В начало"));
     }
     #[test]
-    fn the_rigging_tab_lists_morph_targets_and_a_weight_clip_poses_the_mesh() {
+    fn the_animation_mode_lists_morph_targets_and_a_weight_clip_poses_the_mesh() {
         let asset = fixture("Morph_Checker.glb");
         let document = asset.document();
         assert!(document.morphs().is_some() && document.is_read_only());
         let mut ui = ViewerUi {
-            work: Mode::Rig,
+            work: Mode::Animation,
             ..Default::default()
         };
         warm(&mut ui, Some(&asset), (1600., 1000.));
@@ -4308,6 +4330,54 @@ FORMAT=32-bit_rle_rgbe
                     "left of the viewport"
                 );
             }
+        }
+    }
+    /// ADR-0075 step 3: Animation has the clips and the chosen clip's
+    /// nodes on the left (not on a narrow window) and the morph sliders on
+    /// the right; Rig and Basic have neither.
+    #[test]
+    fn the_animation_mode_has_clips_left_and_morphs_right() {
+        let animated = fixture("Animation_Checker.glb");
+        let morph = fixture("Morph_Checker.glb");
+        let name = animated.document().animation_clips()[0].name.clone();
+        for mode in [Mode::Basic, Mode::Rig, Mode::Animation] {
+            let mut ui = ViewerUi {
+                work: mode,
+                show_summary: true,
+                playback: crate::rig_playback::Controls {
+                    clip: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            warm(&mut ui, Some(&animated), (1600., 1000.));
+            let (out, _, _) = ui.layout(raw(1600., 1000.), Some(&animated), false);
+            let text = format!("{:?}", out.shapes);
+            out.drop_without_applying_deltas();
+            let animation = mode == Mode::Animation;
+            assert_eq!(
+                ui.clips_rect.is_positive(),
+                animation,
+                "{mode:?}: left block"
+            );
+            assert_eq!(text.contains("Узлы клипа"), animation, "{mode:?}");
+            if animation {
+                assert!(text.contains(&name), "the clip is listed");
+                assert!(ui.clips_rect.right() <= ui.scene.left() + 1.);
+                // A narrow window keeps the viewport for the timeline.
+                warm(&mut ui, Some(&animated), (1100., 800.));
+                assert!(!ui.clips_rect.is_positive());
+                assert!(ui.bar_rect.is_positive());
+            }
+            warm(&mut ui, Some(&morph), (1600., 1000.));
+            let (out, _, _) = ui.layout(raw(1600., 1000.), Some(&morph), false);
+            let text = format!("{:?}", out.shapes);
+            out.drop_without_applying_deltas();
+            assert_eq!(
+                text.contains("Морф-цели"),
+                animation,
+                "{mode:?}: morph sliders"
+            );
         }
     }
     #[test]

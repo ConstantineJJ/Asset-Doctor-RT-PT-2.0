@@ -121,6 +121,8 @@ impl ViewerUi {
                 "tree": self.show_tree,
                 // ADR-0075 step 2: the Rig mode's skeleton block.
                 "skeleton": self.show_skeleton,
+                // ADR-0075 step 3: the Animation mode's clips block.
+                "clips": self.show_clips,
             },
         })
     }
@@ -409,6 +411,9 @@ impl ViewerUi {
             flag(layout, "tree", &mut self.show_tree, &mut bad);
             if layout.get("skeleton").is_some() {
                 flag(layout, "skeleton", &mut self.show_skeleton, &mut bad);
+            }
+            if layout.get("clips").is_some() {
+                flag(layout, "clips", &mut self.show_clips, &mut bad);
             }
             match layout.get("tab").and_then(Value::as_str) {
                 Some("info") => self.tab = Tab::Info,

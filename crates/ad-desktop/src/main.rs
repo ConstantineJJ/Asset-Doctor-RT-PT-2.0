@@ -3977,6 +3977,8 @@ impl App {
             A::ToggleLeftPanel => {
                 if self.ui.mode() == viewer_ui::Mode::Rig {
                     self.ui.show_skeleton = !self.ui.show_skeleton;
+                } else if self.ui.mode() == viewer_ui::Mode::Animation {
+                    self.ui.show_clips = !self.ui.show_clips;
                 } else {
                     self.ui.show_tree = !self.ui.show_tree;
                 }

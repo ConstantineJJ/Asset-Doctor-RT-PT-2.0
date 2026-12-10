@@ -76,6 +76,10 @@ pub(super) fn show(
                                 ui.add_space(8.);
                                 root_motion_card(ui, document, clip, controls.time, root_path);
                             }
+                            // ADR-0075 step 3: the morph sliders preview a
+                            // pose, shown only in the Animation mode.
+                            ui.add_space(8.);
+                            morph_card(ui, document, morph, actions);
                         });
                 }
                 // The joint tree scrolls on its own and takes the rest.
@@ -129,37 +133,11 @@ fn animation_section(
     let clips = document.animation_clips();
     let clip = controls.clip.filter(|&clip| clip < clips.len());
     roomy(ui);
-    accent::card(ui, Accent::New, "Новая анимация", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if document.is_read_only() {
-                let create = new_clip_edit(ui.ctx(), document);
-                if ui
-                    .add_enabled(create.is_some(), egui::Button::new("＋ Новый клип"))
-                    .hint("Создать клип с ключом поворота в исходной позе")
-                    .clicked()
-                {
-                    actions.clip_edit = create;
-                }
-            }
-            if ui
-                .add_enabled(
-                    clip.is_some() && !controls.playing,
-                    egui::Button::new("Дублировать клип"),
-                )
-                .hint("Новый клип — копия выбранного")
-                .clicked()
-                && let Some(clip) = clip
-            {
-                actions.clip_edit = Some(duplicate_edit(&clips[clip], clip, ""));
-            }
-        });
-    });
-    ui.add_space(8.);
     let Some(clip) = clip else {
         ui.weak(if clips.is_empty() {
             "В модели нет клипов. Создайте клип, чтобы ставить ключи."
         } else {
-            "Выберите клип в панели внизу вьюпорта, чтобы править его и ставить ключи."
+            "Выберите клип слева или в панели внизу вьюпорта, чтобы править его и ставить ключи."
         });
         return;
     };
@@ -439,7 +417,7 @@ fn rig_section(
     morph: Option<&ad_document::MorphPreview>,
     actions: &mut Actions,
 ) {
-    morph_card(ui, document, morph, actions);
+    let _ = morph;
     if document.rig().is_none() {
         ui.label("У этой модели нет скина.");
         return;
@@ -542,6 +520,130 @@ pub(super) fn skeleton_panel(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             joint_tree(ui, document, skin, report, controls, actions)
+        });
+}
+
+/// ADR-0075 step 3: the Animation mode's left block — new and duplicated
+/// clips, the clip list (a click chooses one, paused at its start) and the
+/// nodes the chosen clip animates (a click opens one in the key editor).
+pub(super) fn clips_panel(
+    ui: &mut egui::Ui,
+    asset: Option<&PreparedAsset>,
+    controls: Controls,
+    actions: &mut Actions,
+) {
+    ui.strong("Анимация");
+    let Some(document) = asset.map(PreparedAsset::document) else {
+        ui.weak("Откройте GLB с анимацией или скином.");
+        return;
+    };
+    let clips = document.animation_clips();
+    let clip = controls.clip.filter(|&clip| clip < clips.len());
+    ui.horizontal_wrapped(|ui| {
+        if document.is_read_only() {
+            let create = new_clip_edit(ui.ctx(), document);
+            if ui
+                .add_enabled(create.is_some(), egui::Button::new("＋ Новый клип"))
+                .hint("Создать клип с ключом поворота в исходной позе")
+                .clicked()
+            {
+                actions.clip_edit = create;
+            }
+        }
+        if ui
+            .add_enabled(
+                clip.is_some() && !controls.playing,
+                egui::Button::new("Дублировать"),
+            )
+            .hint("Новый клип — копия выбранного")
+            .clicked()
+            && let Some(clip) = clip
+        {
+            actions.clip_edit = Some(duplicate_edit(&clips[clip], clip, ""));
+        }
+    });
+    ui.separator();
+    ui.label(egui::RichText::new(format!("Клипы · {}", clips.len())).strong());
+    if clips.is_empty() {
+        ui.weak("В модели нет клипов.");
+        return;
+    }
+    let half = (ui.available_height() * 0.45).max(120.);
+    egui::ScrollArea::vertical()
+        .id_salt(("clip_list", document.id().0))
+        .max_height(half)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (index, item) in clips.iter().enumerate() {
+                let label = format!("{}. {} · {:.2} с", index + 1, item.name, item.duration);
+                if ui
+                    .selectable_label(clip == Some(index), label)
+                    .hint("Выбрать клип: пауза в его начале")
+                    .clicked()
+                    && clip != Some(index)
+                {
+                    actions.playback = Some(Controls {
+                        clip: Some(index),
+                        time: 0.,
+                        playing: false,
+                        ..controls
+                    });
+                }
+            }
+        });
+    let Some(clip) = clip else {
+        ui.weak("Выберите клип — здесь появятся его узлы.");
+        return;
+    };
+    ui.separator();
+    // Nodes of the chosen clip with their channels, in node order.
+    let active = &clips[clip];
+    let mut rows: std::collections::BTreeMap<usize, (String, usize)> = Default::default();
+    for track in active.tracks() {
+        let row = rows.entry(track.node().0).or_default();
+        row.0.push(match track.kind() {
+            TrackKind::Translation => 'T',
+            TrackKind::Rotation => 'R',
+            TrackKind::Scale => 'S',
+        });
+        row.1 = row.1.max(track.times().len());
+    }
+    for track in active.weights() {
+        let row = rows.entry(track.node().0).or_default();
+        row.0.push('W');
+        row.1 = row.1.max(track.times().len());
+    }
+    ui.label(egui::RichText::new(format!("Узлы клипа · {}", rows.len())).strong());
+    ui.weak("T сдвиг · R поворот · S масштаб · W веса морфов");
+    let id = document.id().0;
+    let editing = ui
+        .ctx()
+        .data(|d| d.get_temp::<NodeId>(crate::viewer_ui::skeleton_ui::animation_node_id(id)));
+    egui::ScrollArea::vertical()
+        .id_salt(("clip_nodes", id, clip))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (node, (kinds, keys)) in &rows {
+                let node = NodeId(*node);
+                let name = document
+                    .nodes()
+                    .get(node.0)
+                    .map_or("?", |n| n.name.as_str());
+                let label = format!("{name} · {kinds} · ключей {keys}");
+                if ui
+                    .selectable_label(editing == Some(node), label)
+                    .hint("Открыть узел в редакторе ключей")
+                    .clicked()
+                {
+                    crate::viewer_ui::skeleton_ui::select_joint(
+                        ui.ctx(),
+                        id,
+                        node,
+                        document.can_animate_node(node) && !controls.playing,
+                        actions,
+                    );
+                }
+            }
         });
 }
 
@@ -1672,6 +1774,7 @@ fn key_editor(
     let mut node = ui
         .ctx()
         .data(|data| data.get_temp::<NodeId>(node_id))
+        .filter(|n| n.0 < document.nodes().len())
         .or_else(|| active.tracks().first().map(|t| t.node()))
         .or_else(|| {
             (0..document.nodes().len())
