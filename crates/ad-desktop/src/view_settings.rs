@@ -2,17 +2,18 @@
 //! helpers, lamp, exposure, shadows, environment light, floor, sky and the
 //! owner's skybox file, the model gizmo switch and the layout (right block,
 //! tab, health page, tree). Stored in
-//! %LOCALAPPDATA%\AssetDoctorRTPT\view-settings.json. View only: nothing here
+//! `view-settings.json` in the data folder (ADR-0076). View only: nothing here
 //! touches the model, its placement or the camera.
 use super::{HealthPage, Tab, ViewerUi};
 use ad_render_vulkan::lighting::{Channel, ShadingMode};
+use ad_render_vulkan::presentation::CardChoice;
 use ad_render_vulkan::{grid::FloorTheme, sky::Environment};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const VERSION: u64 = 1;
 
-/// %LOCALAPPDATA%\AssetDoctorRTPT\view-settings.json.
+/// `view-settings.json` in the data folder (ADR-0076 P9.1).
 pub fn default_path() -> Option<PathBuf> {
     crate::history::History::default_path().map(|p| p.with_file_name("view-settings.json"))
 }
@@ -78,6 +79,20 @@ impl ViewerUi {
             "root_path": self.root_path.show,
             "window": self.window_mode.key(),
             "frameless": self.frameless,
+            // ADR-0076 P9.1: the window's place and size at close.
+            "window_place": self.window_place.map(|p| json!({
+                "x": p.x, "y": p.y, "width": p.width, "height": p.height,
+                "maximized": p.maximized,
+            })),
+            // ADR-0076 P9.1: the card (at the next start) and vertical sync.
+            "graphics": {
+                "card": match &self.card {
+                    CardChoice::Discrete => json!("discrete"),
+                    CardChoice::Integrated => json!("integrated"),
+                    CardChoice::Named(name) => json!({"name": name}),
+                },
+                "vsync": self.vsync,
+            },
             "lamp": {
                 "enabled": l.enabled,
                 "direction": l.direction,
@@ -225,6 +240,42 @@ impl ViewerUi {
         flag(value, "autoplay", &mut self.autoplay, &mut bad);
         flag(value, "root_path", &mut self.root_path.show, &mut bad);
         flag(value, "frameless", &mut self.frameless, &mut bad);
+        match value.get("window_place") {
+            None | Some(Value::Null) => {}
+            Some(place) => {
+                let int = |key: &str| place.get(key).and_then(Value::as_i64);
+                let read = || {
+                    let p = super::WindowPlace {
+                        x: i32::try_from(int("x")?).ok()?,
+                        y: i32::try_from(int("y")?).ok()?,
+                        width: u32::try_from(int("width")?).ok()?,
+                        height: u32::try_from(int("height")?).ok()?,
+                        maximized: place.get("maximized").and_then(Value::as_bool)?,
+                    };
+                    p.valid().then_some(p)
+                };
+                match read() {
+                    Some(p) => self.window_place = Some(p),
+                    None => bad.push("window_place".into()),
+                }
+            }
+        }
+        if let Some(graphics) = value.get("graphics") {
+            flag(graphics, "vsync", &mut self.vsync, &mut bad);
+            match graphics.get("card") {
+                None => {}
+                Some(Value::String(key)) if key == "discrete" => self.card = CardChoice::Discrete,
+                Some(Value::String(key)) if key == "integrated" => {
+                    self.card = CardChoice::Integrated;
+                }
+                Some(card) => match card.get("name").and_then(Value::as_str) {
+                    Some(name) if !name.is_empty() && name.len() <= 256 => {
+                        self.card = CardChoice::Named(name.to_owned());
+                    }
+                    _ => bad.push("graphics.card".into()),
+                },
+            }
+        }
         number(
             value,
             "joint_gizmo_size",
@@ -451,6 +502,69 @@ impl ViewerUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// ADR-0076 P9.1 (owner 2026-12-10): the window's place and size come
+    /// back; an impossible size warns and keeps none.
+    #[test]
+    fn the_window_place_is_kept_and_an_impossible_one_warns() {
+        let place = super::super::WindowPlace {
+            x: -1920,
+            y: 40,
+            width: 2400,
+            height: 1300,
+            maximized: true,
+        };
+        let ui = ViewerUi {
+            window_place: Some(place),
+            ..Default::default()
+        };
+        let mut back = ViewerUi::default();
+        let mut warnings = Vec::new();
+        back.apply_view_settings(&ui.view_settings(), &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back.window_place, Some(place));
+        let mut tiny = ViewerUi::default();
+        tiny.apply_view_settings(
+            &json!({"version": 1, "window_place": {"x": 0, "y": 0, "width": 10, "height": 10, "maximized": false}}),
+            &mut warnings,
+        );
+        assert_eq!(tiny.window_place, None);
+        assert!(
+            warnings.iter().any(|w| w.contains("window_place")),
+            "{warnings:?}"
+        );
+    }
+    /// ADR-0076 P9.1: the card choice and vertical sync are kept; a broken
+    /// card entry warns and keeps the default.
+    #[test]
+    fn graphics_choices_are_kept_and_a_broken_card_warns() {
+        let ui = ViewerUi {
+            card: CardChoice::Named("GPU Ω 4090".into()),
+            vsync: false,
+            ..Default::default()
+        };
+        let saved = ui.view_settings();
+        let mut back = ViewerUi::default();
+        let mut warnings = Vec::new();
+        back.apply_view_settings(&saved, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back.card, CardChoice::Named("GPU Ω 4090".into()));
+        assert!(!back.vsync);
+        let mut broken = ViewerUi::default();
+        broken.apply_view_settings(
+            &json!({"version": 1, "graphics": {"card": 7, "vsync": false}}),
+            &mut warnings,
+        );
+        assert_eq!(broken.card, CardChoice::Discrete);
+        assert!(!broken.vsync);
+        assert!(
+            warnings.iter().any(|w| w.contains("graphics.card")),
+            "{warnings:?}"
+        );
+        // Older files have no graphics: the defaults.
+        let mut old = ViewerUi::default();
+        old.apply_view_settings(&json!({"version": 1}), &mut Vec::new());
+        assert_eq!((old.card, old.vsync), (CardChoice::Discrete, true));
+    }
     /// ADR-0075: the mode outside Compare is kept; the old Rigging tab
     /// opens the Rig mode.
     #[test]

@@ -82,13 +82,11 @@ impl History {
     pub fn at(path: PathBuf, session: u64) -> Self {
         Self { path, session }
     }
-    /// %LOCALAPPDATA%\AssetDoctorRTPT\repair-history.jsonl.
+    /// `data\repair-history.jsonl` next to the program (ADR-0076 P9.1;
+    /// `%LOCALAPPDATA%\AssetDoctorRTPT` when that folder is not writable).
+    /// The view settings, keys and logs sit beside it.
     pub fn default_path() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA").map(|base| {
-            PathBuf::from(base)
-                .join("AssetDoctorRTPT")
-                .join("repair-history.jsonl")
-        })
+        crate::data_dir::root().map(|root| root.join("repair-history.jsonl"))
     }
     pub fn path(&self) -> &Path {
         &self.path

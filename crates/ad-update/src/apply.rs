@@ -3,6 +3,9 @@ use crate::Result;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// The user data folder next to the program (ADR-0076 P9.1).
+pub const DATA_FOLDER: &str = "data";
+
 /// What an apply changed, relative to the program folder.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Applied {
@@ -57,6 +60,22 @@ pub fn apply(
         return Err((format!("cannot read the update: {error}"), applied));
     }
     list.sort();
+    // ADR-0076 P9.1: the owner's settings, keys, history and logs live in
+    // `data\` next to the program; a package never writes there.
+    if let Some(user) = list.iter().find(|relative| {
+        relative
+            .components()
+            .next()
+            .is_some_and(|first| first.as_os_str().eq_ignore_ascii_case(DATA_FOLDER))
+    }) {
+        return Err((
+            format!(
+                "the update carries {} inside the user data folder; nothing was changed",
+                user.display()
+            ),
+            applied,
+        ));
+    }
     for relative in list {
         let to = target.join(&relative);
         let step = (|| -> std::io::Result<bool> {
@@ -152,6 +171,37 @@ mod tests {
         assert_eq!(
             read(&target, "assets/360.HDR/mine.hdr").as_deref(),
             Some("owner's own panorama")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ADR-0076 P9.1: the owner's data folder next to the program survives
+    /// an update, and a package that would write into it changes nothing.
+    #[test]
+    fn the_data_folder_survives_and_a_package_into_it_is_refused() {
+        let dir = temp_dir("apply-data");
+        let (source, target, backup) =
+            (dir.join("payload"), dir.join("program"), dir.join("backup"));
+        write(&target, "AssetDoctorRTPT.exe", "old");
+        write(&target, "data/view-settings.json", "owner's settings");
+        write(&source, "AssetDoctorRTPT.exe", "new");
+        apply(&source, &target, &backup, Duration::ZERO).unwrap();
+        assert_eq!(
+            read(&target, "data/view-settings.json").as_deref(),
+            Some("owner's settings")
+        );
+        write(&source, "Data/view-settings.json", "package");
+        write(&target, "AssetDoctorRTPT.exe", "current");
+        let (error, applied) = apply(&source, &target, &backup, Duration::ZERO).unwrap_err();
+        assert!(error.contains("user data"), "{error}");
+        assert_eq!(applied, Applied::default());
+        assert_eq!(
+            read(&target, "AssetDoctorRTPT.exe").as_deref(),
+            Some("current")
+        );
+        assert_eq!(
+            read(&target, "data/view-settings.json").as_deref(),
+            Some("owner's settings")
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

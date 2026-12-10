@@ -88,10 +88,18 @@ pub(crate) struct Gpu {
     pub wireframe: bool,
     /// ADR-0066: the queue can run the skinning compute pass.
     pub compute: bool,
+    /// ADR-0076 P9.1: the opened card and every card that can show the
+    /// window (names), for the «Графика» settings.
+    pub name: String,
+    pub cards: Vec<String>,
 }
 
 impl Gpu {
-    pub fn new(target: Arc<dyn SurfaceTarget>, validation: bool) -> GpuResult<Arc<Self>> {
+    pub fn new(
+        target: Arc<dyn SurfaceTarget>,
+        validation: bool,
+        card: &crate::presentation::CardChoice,
+    ) -> GpuResult<Arc<Self>> {
         let surface = Surface::new(target, validation)?;
         let instance = &surface.context.instance;
         // SAFETY: All queries are on live instance/surface/physical devices;
@@ -122,19 +130,30 @@ impl Gpu {
                         )?
                     {
                         let props = instance.get_physical_device_properties(physical);
-                        candidates.push((
+                        let name = CStr::from_ptr(props.device_name.as_ptr())
+                            .to_string_lossy()
+                            .into_owned();
+                        let rank = crate::presentation::card_rank(
+                            card,
                             props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU,
+                            props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU,
+                            &name,
+                        );
+                        candidates.push((
+                            rank,
                             physical,
                             family as u32,
                             surface.maintenance_available
                                 && has(ash::ext::swapchain_maintenance1::NAME),
+                            name,
                         ));
                         break;
                     }
                 }
             }
-            candidates.sort_by_key(|item| !item.0);
-            let (_, physical, family, extension_available) = candidates
+            candidates.sort_by_key(|item| item.0);
+            let cards: Vec<String> = candidates.iter().map(|c| c.4.clone()).collect();
+            let (_, physical, family, extension_available, name) = candidates
                 .into_iter()
                 .next()
                 .ok_or("No Vulkan graphics/present queue with swapchain support")?;
@@ -186,6 +205,8 @@ impl Gpu {
                 family,
                 wireframe,
                 compute,
+                name,
+                cards,
             }))
         }
     }

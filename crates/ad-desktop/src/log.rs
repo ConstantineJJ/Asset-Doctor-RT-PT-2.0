@@ -1,7 +1,7 @@
 //! Program log: every diagnostic line the program prints (the crate's
 //! `eprintln!` also lands here) and every status message, kept in memory for
 //! the log window and, when the owner turns it on, appended to
-//! %LOCALAPPDATA%\AssetDoctorRTPT\logs\asset-doctor-<UTC date and time>.log.
+//! `logs\asset-doctor-<UTC date and time>.log` in the data folder (ADR-0076).
 use std::{
     collections::VecDeque,
     io::Write,
@@ -91,7 +91,7 @@ pub fn clear() {
         log.lines.clear();
     }
 }
-/// %LOCALAPPDATA%\AssetDoctorRTPT\logs.
+/// `logs` in the data folder (ADR-0076 P9.1).
 pub fn default_folder() -> Option<PathBuf> {
     crate::history::History::default_path().and_then(|p| p.parent().map(|d| d.join("logs")))
 }

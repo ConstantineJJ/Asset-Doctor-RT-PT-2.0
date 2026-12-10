@@ -76,6 +76,27 @@ pub enum Tab {
     Params,
 }
 
+/// ADR-0076 P9.1: where the normal (not full-screen) window stood — outer
+/// position and inner size in physical pixels — and whether it was
+/// maximized (then the place is the one it returns to).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+impl WindowPlace {
+    /// Sizes the window accepts (the minimum is 320 × 240).
+    pub fn valid(&self) -> bool {
+        (320..=16_384).contains(&self.width)
+            && (240..=16_384).contains(&self.height)
+            && (-32_000..=32_000).contains(&self.x)
+            && (-32_000..=32_000).contains(&self.y)
+    }
+}
+
 /// ADR-0075: one workspace mode at a time, each with its own left, right
 /// and bottom blocks and viewport tools; the frame, camera, view settings,
 /// status line, document and its history are shared.
@@ -220,6 +241,10 @@ pub struct Actions {
     pub update_check: bool,
     /// «Настройки → Выход»: close the program (unsaved edits are asked about).
     pub exit: bool,
+    /// ADR-0076 P9.1: «Сбросить» in «Сбросить настройки вида?».
+    pub reset_view_settings: bool,
+    /// ADR-0076 P9.1: «Папка настроек».
+    pub open_settings_folder: bool,
     pub update_install: bool,
     pub update_cancel: bool,
     /// ADR-0040 lamp gizmo dragged by (dx, dy) logical points this frame.
@@ -514,6 +539,17 @@ pub struct ViewerUi {
     /// the window without frame and title bar (F1).
     pub window_mode: WindowMode,
     pub frameless: bool,
+    /// ADR-0076 P9.1 (owner 2026-12-10): the window's place and size at
+    /// close, restored at start (None: the first start's default).
+    pub window_place: Option<WindowPlace>,
+    /// ADR-0076 P9.1: the video card to open at the next start and vertical
+    /// sync (saved); the cards found and the one in use (this run).
+    pub card: ad_render_vulkan::presentation::CardChoice,
+    pub vsync: bool,
+    pub cards: Vec<String>,
+    pub card_in_use: String,
+    /// ADR-0076 P9.1: «Сбросить настройки вида?» is open.
+    pub confirm_reset_view: bool,
     /// A widget (a gizmo handle or ring) is being dragged right now.
     pub gizmo_dragging: bool,
     /// The pointer was over a gizmo ring/handle, the lamp or a joint in the
@@ -587,6 +623,8 @@ pub struct ViewerUi {
     basic_gizmo_rects: [egui::Rect; 2],
     #[cfg(test)]
     basic_place_rects: [egui::Rect; 2],
+    #[cfg(test)]
+    reset_view_rect: egui::Rect,
     corner_rect: egui::Rect,
     pub placement: ad_document::Placement,
     /// Numeric fields being edited (None: they follow the model).
@@ -802,6 +840,12 @@ impl Default for ViewerUi {
             gizmo_dragging: false,
             window_mode: WindowMode::Normal,
             frameless: false,
+            window_place: None,
+            card: Default::default(),
+            vsync: true,
+            cards: Vec::new(),
+            card_in_use: String::new(),
+            confirm_reset_view: false,
             helper_overlay: None,
             placement: ad_document::Placement::IDENTITY,
             placement_draft: None,
@@ -846,6 +890,8 @@ impl Default for ViewerUi {
             basic_gizmo_rects: [egui::Rect::NOTHING; 2],
             #[cfg(test)]
             basic_place_rects: [egui::Rect::NOTHING; 2],
+            #[cfg(test)]
+            reset_view_rect: egui::Rect::NOTHING,
             ui_scale: 1.,
             applied_scale: 1.,
             autoplay: true,
@@ -2095,6 +2141,7 @@ impl ViewerUi {
             self.skybox_window(&context,&mut actions);
             self.log_window(&context);
             self.update_window(&context,&mut actions);
+            self.reset_view_question(&context,&mut actions);
             if mode==Mode::Basic {
                 self.context_menu_ui(&context,asset,&mut actions);
             }
@@ -4448,6 +4495,21 @@ FORMAT=32-bit_rle_rgbe
         let [floor, centre] = ui.basic_place_rects;
         assert!(click(&mut ui, Some(&asset), floor, size).place.is_some());
         assert!(click(&mut ui, Some(&asset), centre, size).place.is_some());
+    }
+    /// ADR-0076 P9.1: «Сбросить настройки вида?» asks first; «Сбросить»
+    /// sends the reset and closes the question.
+    #[test]
+    fn resetting_the_view_settings_asks_first() {
+        let mut ui = ViewerUi {
+            confirm_reset_view: true,
+            ..Default::default()
+        };
+        let size = (1400., 900.);
+        warm(&mut ui, None, size);
+        let rect = ui.reset_view_rect;
+        assert!(rect.is_positive());
+        let actions = click(&mut ui, None, rect, size);
+        assert!(actions.reset_view_settings && !ui.confirm_reset_view);
     }
     #[test]
     fn lamp_gizmo_captures_the_pointer_and_reports_drags() {

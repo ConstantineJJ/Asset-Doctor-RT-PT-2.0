@@ -763,7 +763,7 @@ pub fn capture(
     }
 }
 
-/// %LOCALAPPDATA%\AssetDoctorRTPT\input-bindings.json.
+/// `input-bindings.json` in the data folder (ADR-0076 P9.1).
 pub fn default_path() -> Option<PathBuf> {
     crate::history::History::default_path().map(|p| p.with_file_name("input-bindings.json"))
 }

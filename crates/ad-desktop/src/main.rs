@@ -14,6 +14,7 @@ macro_rules! eprintln {
 mod accent;
 mod camera;
 mod compare;
+mod data_dir;
 mod diagnostic_ui;
 mod edits;
 mod gizmo_paint;
@@ -579,15 +580,33 @@ impl App {
     }
 
     fn create(&mut self, event_loop: &ActiveEventLoop) -> GpuResult<()> {
-        let window = Arc::new(
-            event_loop.create_window(
-                Window::default_attributes()
-                    .with_title(format!("{APP_TITLE} | GLB viewer prototype"))
-                    .with_inner_size(PhysicalSize::new(1200, 760))
-                    .with_min_inner_size(PhysicalSize::new(320, 240))
-                    .with_window_icon(Some(icon()?)),
-            )?,
-        );
+        let mut attributes = Window::default_attributes()
+            .with_title(format!("{APP_TITLE} | GLB viewer prototype"))
+            .with_inner_size(PhysicalSize::new(1200, 760))
+            .with_min_inner_size(PhysicalSize::new(320, 240))
+            .with_window_icon(Some(icon()?));
+        // ADR-0076 P9.1: the window comes back where it was closed; its
+        // place only when that point is on a monitor that is still there.
+        if let Some(place) = self.ui.window_place.filter(viewer_ui::WindowPlace::valid) {
+            attributes = attributes
+                .with_inner_size(PhysicalSize::new(place.width, place.height))
+                .with_maximized(place.maximized);
+            let corner = (place.x + 40, place.y + 20);
+            let shown = event_loop.available_monitors().any(|monitor| {
+                let (at, size) = (monitor.position(), monitor.size());
+                (at.x..at.x + size.width as i32).contains(&corner.0)
+                    && (at.y..at.y + size.height as i32).contains(&corner.1)
+            });
+            if shown {
+                attributes =
+                    attributes.with_position(winit::dpi::PhysicalPosition::new(place.x, place.y));
+            }
+            eprintln!(
+                "window_place restored={}x{} at={},{} on_monitor={shown} maximized={}",
+                place.width, place.height, place.x, place.y, place.maximized
+            );
+        }
+        let window = Arc::new(event_loop.create_window(attributes)?);
         let size = window.inner_size();
         let renderer = Renderer::new(
             window.clone(),
@@ -596,7 +615,18 @@ impl App {
                 height: size.height,
             },
             self.validation,
+            &self.ui.card,
+            self.ui.vsync,
         )?;
+        // ADR-0076 P9.1: the cards for «Графика» and the one opened.
+        self.ui.cards = renderer.cards().to_vec();
+        self.ui.card_in_use = renderer.card().to_owned();
+        eprintln!(
+            "graphics card={} cards={} vsync={}",
+            renderer.card(),
+            renderer.cards().len(),
+            renderer.vsync()
+        );
         eprintln!(
             "native_window_ready size={}x{} icon=owner_asset",
             size.width, size.height
@@ -4396,6 +4426,40 @@ impl App {
         }
         eprintln!("mode from={} to={}", current.key(), mode.key());
     }
+    /// ADR-0076 P9.1: the normal window's place and size (saved with the
+    /// view settings); a maximized window keeps the place it returns to;
+    /// full screen and minimized are not recorded.
+    fn remember_window_place(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if self.ui.window_mode != viewer_ui::WindowMode::Normal
+            || window.is_minimized().unwrap_or(false)
+        {
+            return;
+        }
+        let maximized = window.is_maximized();
+        let mut place = self.ui.window_place.unwrap_or(viewer_ui::WindowPlace {
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 760,
+            maximized,
+        });
+        place.maximized = maximized;
+        if !maximized {
+            let size = window.inner_size();
+            if let Ok(at) = window.outer_position() {
+                place.x = at.x;
+                place.y = at.y;
+            }
+            place.width = size.width;
+            place.height = size.height;
+        }
+        if place.valid() {
+            self.ui.window_place = Some(place);
+        }
+    }
     /// ADR-0075: the pose an edit publishes with — the clip's frame in the
     /// Animation mode, the rest pose elsewhere.
     fn edit_frame(&self) -> Option<(usize, f32)> {
@@ -5764,6 +5828,18 @@ impl App {
         renderer.set_occlusion_maps_enabled(self.ui.ao_maps);
         renderer.set_emission_enabled(self.ui.emission);
         renderer.set_lighting(self.ui.lighting)?;
+        // ADR-0076 P9.1: vertical sync applies at once (a new swapchain).
+        if renderer.vsync() != self.ui.vsync {
+            let size = window.inner_size();
+            renderer.set_vsync(
+                self.ui.vsync,
+                SurfaceSize {
+                    width: size.width,
+                    height: size.height,
+                },
+            )?;
+            eprintln!("graphics vsync={}", self.ui.vsync);
+        }
         let result = renderer.draw_ui(&mut frame)?;
         if result == FrameResult::Recreate {
             let size = window.inner_size();
@@ -5777,6 +5853,35 @@ impl App {
         }
         if actions.exit {
             self.pending_guard = Some(AfterSave::Close);
+        }
+        // ADR-0076 P9.1: the settings folder and the reset of the view.
+        if actions.open_settings_folder
+            && let Some(folder) = self.view_settings_path.as_ref().and_then(|p| p.parent())
+            && let Err(error) = std::fs::create_dir_all(folder).and_then(|()| {
+                std::process::Command::new("explorer")
+                    .arg(folder)
+                    .spawn()
+                    .map(drop)
+            })
+        {
+            self.ui
+                .set_status(format!("Папка настроек не открыта: {error}"), true);
+        }
+        if actions.reset_view_settings {
+            let defaults = viewer_ui::ViewerUi::default().view_settings();
+            let mut warnings = Vec::new();
+            // Writing the log to a file is switched where it is shown (the
+            // log window); a reset does not stop it behind the owner's back.
+            let log_to_file = self.ui.log_to_file;
+            let skybox = self.ui.apply_view_settings(&defaults, &mut warnings);
+            self.ui.log_to_file = log_to_file;
+            self.ui.skybox_on = false;
+            eprintln!(
+                "view_settings_reset warnings={} skybox={}",
+                warnings.len(),
+                skybox.is_some()
+            );
+            self.ui.set_status("Настройки вида сброшены", false);
         }
         if actions.update_check {
             self.updates.check(&mut self.ui.update, false);
@@ -6651,7 +6756,12 @@ impl ApplicationHandler for App {
                 }
                 Ok(())
             }
+            WindowEvent::Moved(_) => {
+                self.remember_window_place();
+                Ok(())
+            }
             WindowEvent::CloseRequested => {
+                self.remember_window_place();
                 eprintln!("native_close_requested");
                 if self.smoke.is_some() && self.smoke_guard == 0 {
                     self.close_requested = true;
@@ -6662,6 +6772,7 @@ impl ApplicationHandler for App {
                 Ok(())
             }
             WindowEvent::Resized(size) => {
+                self.remember_window_place();
                 self.resize_events += 1;
                 self.saw_resize |= size == PhysicalSize::new(960, 600);
                 // While minimized the swapchain stays released; the restore
@@ -6782,6 +6893,8 @@ fn run() -> GpuResult<()> {
     let mut smoke_edit = false;
     let mut smoke_morph = false;
     let mut smoke_modes = false;
+    let mut vsync_arg = None;
+    let mut card_arg = None;
     let mut start_mode = None;
     let mut smoke_clear = false;
     let mut smoke_clear_fault = false;
@@ -6803,6 +6916,22 @@ fn run() -> GpuResult<()> {
     // View settings first, so command-line options still win. Smoke runs
     // never read or write the owner's file (only --view-settings).
     let smoke_run = argv.iter().any(|a| a.starts_with("--smoke"));
+    // ADR-0076 P9.1: the program's files move from the system disk to
+    // `data\` next to the program, once (not in smoke runs).
+    let mut data_moved = None;
+    if !smoke_run
+        && let (Some(old), Some(new)) = (data_dir::legacy(), data_dir::root())
+        && old != new
+    {
+        match data_dir::migrate(&old, &new) {
+            Ok(0) => {}
+            Ok(moved) => {
+                eprintln!("data_moved files={moved} to={}", new.display());
+                data_moved = Some(new);
+            }
+            Err(error) => eprintln!("data_move_failed error={error}"),
+        }
+    }
     let view_settings_path = argv
         .iter()
         .position(|a| a == "--view-settings")
@@ -6901,6 +7030,25 @@ fn run() -> GpuResult<()> {
             "--smoke-edit" => smoke_edit = true,
             "--smoke-morph" => smoke_morph = true,
             "--smoke-modes" => smoke_modes = true,
+            // ADR-0076 P9.1: graphics choices for one run (not saved).
+            "--vsync" => {
+                let value = args.next().ok_or("--vsync needs on or off")?;
+                vsync_arg = Some(match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--vsync needs on or off".into()),
+                });
+            }
+            "--card" => {
+                let value = args
+                    .next()
+                    .ok_or("--card needs discrete, integrated or a name")?;
+                card_arg = Some(match value.as_str() {
+                    "discrete" => ad_render_vulkan::presentation::CardChoice::Discrete,
+                    "integrated" => ad_render_vulkan::presentation::CardChoice::Integrated,
+                    name => ad_render_vulkan::presentation::CardChoice::Named(name.to_owned()),
+                });
+            }
             // ADR-0075: open in a mode (smoke runs of animated scenes).
             "--mode" => {
                 let name = args.next().ok_or("--mode needs basic, rig or animation")?;
@@ -7160,9 +7308,25 @@ fn run() -> GpuResult<()> {
         }
         _ => (None, None),
     };
+    // ADR-0076 P9.1: downloaded updates go to `data\updates` too.
+    if updates.root.is_none() && !smoke_run {
+        updates.root = data_dir::root().map(|root| root.join("updates"));
+    }
+    if let Some(folder) = data_moved {
+        ui.set_status(
+            format!("Настройки и журналы перенесены в {}", folder.display()),
+            false,
+        );
+    }
     // ADR-0075: `--mode` wins over the saved mode.
     if let Some(mode) = start_mode {
         ui.work = mode;
+    }
+    if let Some(vsync) = vsync_arg {
+        ui.vsync = vsync;
+    }
+    if let Some(card) = card_arg {
+        ui.card = card;
     }
     let mut app = App {
         renderer: None,

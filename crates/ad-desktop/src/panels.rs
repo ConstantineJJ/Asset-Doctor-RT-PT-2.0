@@ -804,6 +804,8 @@ impl ViewerUi {
             .hint("Убирает рамку и верхнюю полосу с кнопками свернуть/развернуть/закрыть; F1 — вернуть.");
         self.ui_scale_controls(ui);
         ui.separator();
+        self.graphics_settings(ui, actions);
+        ui.separator();
         Self::heading(ui, "Анимация");
         ui.checkbox(
             &mut self.autoplay,
@@ -825,6 +827,91 @@ impl ViewerUi {
             actions.exit = true;
             self.menu = None;
         }
+    }
+
+    /// ADR-0076 P9.1: «Графика» — the video card (next start), vertical
+    /// sync (at once); the settings folder and resetting the view settings.
+    fn graphics_settings(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
+        use ad_render_vulkan::presentation::CardChoice;
+        Self::heading(ui, "Графика");
+        let label = |card: &CardChoice| match card {
+            CardChoice::Discrete => "Дискретная (по умолчанию)".to_owned(),
+            CardChoice::Integrated => "Встроенная".to_owned(),
+            CardChoice::Named(name) => name.clone(),
+        };
+        let before = self.card.clone();
+        ui.horizontal(|ui| {
+            ui.label("Видеокарта");
+            egui::ComboBox::from_id_salt("graphics_card")
+                .selected_text(label(&self.card))
+                .width(240.)
+                .show_ui(ui, |ui| {
+                    for choice in [CardChoice::Discrete, CardChoice::Integrated]
+                        .into_iter()
+                        .chain(self.cards.iter().cloned().map(CardChoice::Named))
+                    {
+                        let text = label(&choice);
+                        ui.selectable_value(&mut self.card, choice, text);
+                    }
+                })
+                .response
+                .hint("Какую видеокарту открыть: применится при следующем запуске программы.");
+        });
+        if !self.card_in_use.is_empty() {
+            ui.weak(format!("Сейчас: {}", self.card_in_use));
+        }
+        if self.card != before {
+            self.set_status("Видеокарта сменится при следующем запуске программы", false);
+        }
+        ui.checkbox(&mut self.vsync, "Вертикальная синхронизация")
+            .hint("Кадры в такт с монитором, без разрывов. Выключено — кадры без ожидания (если видеокарта умеет MAILBOX; иначе синхронизация остаётся).");
+        ui.horizontal(|ui| {
+            if ui
+                .button("Папка настроек")
+                .hint("Открыть папку, где лежат настройки вида и клавиш")
+                .clicked()
+            {
+                actions.open_settings_folder = true;
+                self.menu = None;
+            }
+            if ui
+                .button("Сбросить настройки вида…")
+                .hint("Вернуть настройки вида, окна и графики к значениям по умолчанию; клавиши сбрасываются в «Клавиши и мышь…». Сначала подтверждение.")
+                .clicked()
+            {
+                self.confirm_reset_view = true;
+                self.menu = None;
+            }
+        });
+    }
+
+    /// ADR-0076 P9.1: «Сбросить настройки вида?».
+    pub(super) fn reset_view_question(&mut self, context: &egui::Context, actions: &mut Actions) {
+        if !self.confirm_reset_view {
+            return;
+        }
+        egui::Window::new("Сбросить настройки вида?")
+            .id(egui::Id::new("reset_view_settings"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0., 0.))
+            .show(context, |ui| {
+                ui.label("Свет, пол, небо, затенение, панели, окно, графика и строка состояния вернутся к значениям по умолчанию. Модель и правки не меняются; клавиши остаются.");
+                ui.horizontal(|ui| {
+                    let reset = ui.button("Сбросить");
+                    #[cfg(test)]
+                    {
+                        self.reset_view_rect = reset.rect;
+                    }
+                    if reset.clicked() {
+                        actions.reset_view_settings = true;
+                        self.confirm_reset_view = false;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        self.confirm_reset_view = false;
+                    }
+                });
+            });
     }
 
     /// Interface scale 75–200 % (text, buttons, panels; not the 3D view):
@@ -1915,7 +2002,7 @@ impl ViewerUi {
                 ui.horizontal(|ui| {
                     let before = self.log_to_file;
                     ui.checkbox(&mut self.log_to_file, "Писать в файл")
-                        .hint("Каждый запуск — новый файл в %LOCALAPPDATA%\\AssetDoctorRTPT\\logs. Включение запоминается.");
+                        .hint("Каждый запуск — новый файл в папке data\\logs рядом с программой. Включение запоминается.");
                     if self.log_to_file != before {
                         let target = self.log_to_file.then(crate::log::default_folder).flatten();
                         if let Err(error) = crate::log::write_to(target) {
