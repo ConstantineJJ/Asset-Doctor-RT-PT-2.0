@@ -245,6 +245,9 @@ pub struct Actions {
     pub reset_view_settings: bool,
     /// ADR-0076 P9.1: «Папка настроек».
     pub open_settings_folder: bool,
+    /// ADR-0076 P9.2: open a file or folder in Windows (a crash report,
+    /// the logs folder).
+    pub open_path: Option<std::path::PathBuf>,
     pub update_install: bool,
     pub update_cancel: bool,
     /// ADR-0040 lamp gizmo dragged by (dx, dy) logical points this frame.
@@ -550,6 +553,11 @@ pub struct ViewerUi {
     pub card_in_use: String,
     /// ADR-0076 P9.1: «Сбросить настройки вида?» is open.
     pub confirm_reset_view: bool,
+    /// ADR-0076 P9.2: the previous run ended without exiting (Some), with
+    /// its crash report when there is one.
+    pub previous_crash: Option<Option<std::path::PathBuf>>,
+    /// ADR-0076 P9.2: «Папка журналов» in the log window.
+    open_logs: bool,
     /// A widget (a gizmo handle or ring) is being dragged right now.
     pub gizmo_dragging: bool,
     /// The pointer was over a gizmo ring/handle, the lamp or a joint in the
@@ -625,6 +633,8 @@ pub struct ViewerUi {
     basic_place_rects: [egui::Rect; 2],
     #[cfg(test)]
     reset_view_rect: egui::Rect,
+    #[cfg(test)]
+    crash_close_rect: egui::Rect,
     corner_rect: egui::Rect,
     pub placement: ad_document::Placement,
     /// Numeric fields being edited (None: they follow the model).
@@ -846,6 +856,8 @@ impl Default for ViewerUi {
             cards: Vec::new(),
             card_in_use: String::new(),
             confirm_reset_view: false,
+            previous_crash: None,
+            open_logs: false,
             helper_overlay: None,
             placement: ad_document::Placement::IDENTITY,
             placement_draft: None,
@@ -892,6 +904,8 @@ impl Default for ViewerUi {
             basic_place_rects: [egui::Rect::NOTHING; 2],
             #[cfg(test)]
             reset_view_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            crash_close_rect: egui::Rect::NOTHING,
             ui_scale: 1.,
             applied_scale: 1.,
             autoplay: true,
@@ -2140,8 +2154,12 @@ impl ViewerUi {
             self.skybox_tile_rects.clear();
             self.skybox_window(&context,&mut actions);
             self.log_window(&context);
+            if std::mem::take(&mut self.open_logs) {
+                actions.open_path = crate::log::default_folder();
+            }
             self.update_window(&context,&mut actions);
             self.reset_view_question(&context,&mut actions);
+            self.previous_crash_window(&context,&mut actions);
             if mode==Mode::Basic {
                 self.context_menu_ui(&context,asset,&mut actions);
             }
@@ -4510,6 +4528,23 @@ FORMAT=32-bit_rle_rgbe
         assert!(rect.is_positive());
         let actions = click(&mut ui, None, rect, size);
         assert!(actions.reset_view_settings && !ui.confirm_reset_view);
+    }
+    /// ADR-0076 P9.2: the start notice about a crashed run closes.
+    #[test]
+    fn the_previous_crash_notice_shows_and_closes() {
+        let mut ui = ViewerUi {
+            previous_crash: Some(Some(std::path::PathBuf::from("crash-x-1.txt"))),
+            ..Default::default()
+        };
+        let size = (1400., 900.);
+        warm(&mut ui, None, size);
+        let (out, _, _) = ui.layout(raw(size.0, size.1), None, false);
+        let text = format!("{:?}", out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(text.contains("Открыть отчёт") && text.contains("crash-x-1.txt"));
+        let rect = ui.crash_close_rect;
+        click(&mut ui, None, rect, size);
+        assert!(ui.previous_crash.is_none());
     }
     #[test]
     fn lamp_gizmo_captures_the_pointer_and_reports_drags() {

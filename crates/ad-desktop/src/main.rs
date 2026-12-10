@@ -14,6 +14,7 @@ macro_rules! eprintln {
 mod accent;
 mod camera;
 mod compare;
+mod crash;
 mod data_dir;
 mod diagnostic_ui;
 mod edits;
@@ -331,6 +332,10 @@ struct App {
     /// and keep the clip, Animation plays again.
     smoke_modes: bool,
     modes_smoke: Option<u8>,
+    /// ADR-0076 P9.2 smoke: a main-thread panic after the first frames.
+    smoke_crash: bool,
+    /// ADR-0076 P9.2: this run's marker; ended on a normal exit.
+    session: Option<crash::Session>,
 }
 
 /// ADR-0068 step 5: a Compare model's clip: controls, the moment playback
@@ -422,6 +427,10 @@ impl App {
             self.measure_status = Some(m.abort("closed before the measurement ended"));
         }
         self.save_view_settings(true);
+        // ADR-0076 P9.2: a normal exit — the marker goes.
+        if let Some(session) = self.session.take() {
+            session.end();
+        }
         self.closed = true;
         self.imports.cancel();
         if let Some(renderer) = self.renderer.take() {
@@ -5867,6 +5876,13 @@ impl App {
             self.ui
                 .set_status(format!("Папка настроек не открыта: {error}"), true);
         }
+        // ADR-0076 P9.2: a crash report or the logs folder in Windows.
+        if let Some(path) = actions.open_path.as_ref()
+            && let Err(error) = std::process::Command::new("explorer").arg(path).spawn()
+        {
+            self.ui
+                .set_status(format!("Не открыто: {}: {error}", path.display()), true);
+        }
         if actions.reset_view_settings {
             let defaults = viewer_ui::ViewerUi::default().view_settings();
             let mut warnings = Vec::new();
@@ -6305,6 +6321,10 @@ impl App {
         self.advance_edit_smoke()?;
         self.advance_morph_smoke()?;
         self.advance_modes_smoke()?;
+        // ADR-0076 P9.2 smoke: the main thread panics once the model shows.
+        if self.smoke_crash && self.renderer.as_ref().is_some_and(|r| r.mesh_frames >= 10) {
+            panic!("smoke crash: a deliberate main-thread panic (ADR-0076 P9.2)");
+        }
         self.advance_clear_smoke()?;
         if self.smoke_queue
             && self.queue.is_none()
@@ -6893,6 +6913,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_edit = false;
     let mut smoke_morph = false;
     let mut smoke_modes = false;
+    let mut smoke_crash = false;
     let mut vsync_arg = None;
     let mut card_arg = None;
     let mut start_mode = None;
@@ -6916,6 +6937,32 @@ fn run() -> GpuResult<()> {
     // View settings first, so command-line options still win. Smoke runs
     // never read or write the owner's file (only --view-settings).
     let smoke_run = argv.iter().any(|a| a.starts_with("--smoke"));
+    // ADR-0076 P9.2: a smoke's own data folder (crash report, session).
+    if let Some(i) = argv.iter().position(|a| a == "--data-folder") {
+        data_dir::choose(PathBuf::from(
+            argv.get(i + 1).ok_or("--data-folder needs a folder")?,
+        ));
+    }
+    // ADR-0076 P9.2: logs kept within 20 files / 50 MB, a crash report on a
+    // main-thread panic, and a session marker that tells the next start this
+    // run did not exit (not in smoke runs unless they chose a data folder).
+    let mut session = None;
+    let mut previous_crash = None;
+    if (!smoke_run || data_dir::chosen())
+        && let Some(data) = data_dir::root()
+    {
+        let logs = data.join("logs");
+        let _ = std::fs::create_dir_all(&logs);
+        match log::prune(&logs, 20, 50 << 20) {
+            Ok(0) => {}
+            Ok(removed) => eprintln!("logs_pruned removed={removed}"),
+            Err(error) => eprintln!("logs_prune_failed error={error}"),
+        }
+        crash::install(logs.clone());
+        let (marker, previous) = crash::begin(&data, &logs);
+        session = marker;
+        previous_crash = previous;
+    }
     // ADR-0076 P9.1: the program's files move from the system disk to
     // `data\` next to the program, once (not in smoke runs).
     let mut data_moved = None;
@@ -7097,6 +7144,10 @@ fn run() -> GpuResult<()> {
                 ))
             }
             "--smoke-input" => smoke_input = true,
+            "--data-folder" => {
+                args.next();
+            }
+            "--smoke-crash" => smoke_crash = true,
             "--view-settings" => {
                 args.next();
             }
@@ -7312,6 +7363,9 @@ fn run() -> GpuResult<()> {
     if updates.root.is_none() && !smoke_run {
         updates.root = data_dir::root().map(|root| root.join("updates"));
     }
+    if let Some(previous) = previous_crash {
+        ui.previous_crash = Some(previous.report);
+    }
     if let Some(folder) = data_moved {
         ui.set_status(
             format!("Настройки и журналы перенесены в {}", folder.display()),
@@ -7422,6 +7476,8 @@ fn run() -> GpuResult<()> {
         morph_smoke: None,
         smoke_modes,
         modes_smoke: None,
+        smoke_crash,
+        session,
         smoke_clear: smoke_clear.then_some(0),
         smoke_clear_fault,
         measure: (!measure_paths.is_empty()).then(|| measure::Measure::new(measure_paths)),

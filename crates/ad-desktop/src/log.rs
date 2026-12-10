@@ -147,6 +147,84 @@ pub fn write_to(folder: Option<PathBuf>) -> std::io::Result<Option<PathBuf>> {
     log.file = Some((path.clone(), file));
     Ok(Some(path))
 }
+/// ADR-0076 P9.2: UTC «YYYY-MM-DD_HH-MM-SS» now (file names).
+pub fn now_stamp() -> String {
+    stamp(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    )
+}
+
+/// ADR-0076 P9.2: the newest `count` lines, for a crash report. It waits
+/// for the log at most about 0.1 s: a panic while the log is held gives no
+/// lines rather than a hang.
+pub fn last_lines(count: usize) -> Vec<Line> {
+    for _ in 0..50 {
+        if let Ok(log) = log().try_lock() {
+            let skip = log.lines.len().saturating_sub(count);
+            return log.lines.iter().skip(skip).cloned().collect();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    Vec::new()
+}
+
+/// ADR-0076 P9.2: a line from the panic hook — dropped rather than waited
+/// for when the log is held (the panic may have happened inside it).
+pub fn try_push(text: impl Into<String>) {
+    if let Ok(mut log) = log().try_lock() {
+        let at = log.started.elapsed().as_secs_f32();
+        let text = text.into();
+        if let Some((_, file)) = log.file.as_mut() {
+            let _ = writeln!(file, "{at:10.3} {text}");
+        }
+        if log.lines.len() == CAPACITY {
+            log.lines.pop_front();
+        }
+        log.total += 1;
+        log.warnings += 1;
+        log.lines.push_back(Line {
+            at,
+            text,
+            warning: true,
+        });
+    }
+}
+
+/// ADR-0076 P9.2: keeps the newest `keep` log and crash files of `folder`
+/// and at most `budget` bytes of them (the file being written stays).
+/// Returns how many were removed.
+pub fn prune(folder: &std::path::Path, keep: usize, budget: u64) -> std::io::Result<usize> {
+    let current = file();
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ours = (name.starts_with("asset-doctor-") && name.ends_with(".log"))
+            || (name.starts_with("crash-") && name.ends_with(".txt"));
+        if !ours || current.as_deref() == Some(path.as_path()) {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        if meta.is_file() {
+            files.push((meta.modified()?, meta.len(), path));
+        }
+    }
+    files.sort_by_key(|file| std::cmp::Reverse(file.0));
+    let mut removed = 0;
+    let mut used = 0u64;
+    for (index, (_, len, path)) in files.into_iter().enumerate() {
+        used = used.saturating_add(len);
+        if index >= keep || used > budget {
+            std::fs::remove_file(&path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 pub fn file() -> Option<PathBuf> {
     log()
         .lock()
@@ -157,6 +235,41 @@ pub fn file() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// ADR-0076 P9.2: the newest files stay within the count and the size;
+    /// other files in the folder are not touched.
+    #[test]
+    fn prune_keeps_the_newest_logs_within_count_and_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "ad-prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(1000);
+        for i in 0..6u64 {
+            let path = dir.join(format!("asset-doctor-{i}.log"));
+            std::fs::write(&path, vec![b'x'; 100]).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(base + std::time::Duration::from_secs(i * 10))
+                .unwrap();
+        }
+        std::fs::write(dir.join("crash-a-1.txt"), b"report").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"owner's").unwrap();
+        // Count: the newest 4 stay (the crash report is the newest).
+        assert_eq!(prune(&dir, 4, u64::MAX).unwrap(), 3);
+        assert!(dir.join("crash-a-1.txt").exists() && dir.join("asset-doctor-5.log").exists());
+        assert!(!dir.join("asset-doctor-2.log").exists());
+        // Size: 205 bytes keep the report and one log (6 + 100 + 100 > 205).
+        assert_eq!(prune(&dir, 20, 205).unwrap(), 2);
+        assert!(
+            dir.join("asset-doctor-5.log").exists() && !dir.join("asset-doctor-4.log").exists()
+        );
+        assert!(dir.join("notes.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn lines_are_kept_marked_and_written_to_a_file() {
         assert_eq!(stamp(0), "1970-01-01_00-00-00");

@@ -885,6 +885,48 @@ impl ViewerUi {
         });
     }
 
+    /// ADR-0076 P9.2: «Прошлый запуск завершился сбоем» at start.
+    pub(super) fn previous_crash_window(&mut self, context: &egui::Context, actions: &mut Actions) {
+        let Some(report) = self.previous_crash.clone() else {
+            return;
+        };
+        egui::Window::new("Прошлый запуск завершился сбоем")
+            .id(egui::Id::new("previous_crash"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0., 0.))
+            .show(context, |ui| {
+                match &report {
+                    Some(path) => {
+                        ui.label("Программа завершилась с ошибкой. Отчёт о сбое сохранён: что случилось, где и последние строки журнала.");
+                        ui.weak(path.display().to_string());
+                    }
+                    None => {
+                        ui.label("Программа закрылась не сама: её остановили, отключилось питание или сбой случился в видеодрайвере. Отчёта нет.");
+                    }
+                }
+                ui.weak("Исходные файлы моделей не меняются, пока вы их не сохраните.");
+                ui.horizontal(|ui| {
+                    if let Some(path) = &report
+                        && ui.button("Открыть отчёт").clicked()
+                    {
+                        actions.open_path = Some(path.clone());
+                    }
+                    if ui.button("Папка журналов").clicked() {
+                        actions.open_path = crate::log::default_folder();
+                    }
+                    let close = ui.button("Закрыть");
+                    #[cfg(test)]
+                    {
+                        self.crash_close_rect = close.rect;
+                    }
+                    if close.clicked() {
+                        self.previous_crash = None;
+                    }
+                });
+            });
+    }
+
     /// ADR-0076 P9.1: «Сбросить настройки вида?».
     pub(super) fn reset_view_question(&mut self, context: &egui::Context, actions: &mut Actions) {
         if !self.confirm_reset_view {
@@ -2000,6 +2042,14 @@ impl ViewerUi {
                     ui.checkbox(&mut self.log_only_warnings, "Только предупреждения");
                 });
                 ui.horizontal(|ui| {
+                    // ADR-0076 P9.2: logs and crash reports (20 files, 50 MB).
+                    if ui
+                        .button("Папка журналов")
+                        .hint("Открыть папку журналов и отчётов о сбоях (хранятся последние 20 файлов, не больше 50 МБ)")
+                        .clicked()
+                    {
+                        self.open_logs = true;
+                    }
                     let before = self.log_to_file;
                     ui.checkbox(&mut self.log_to_file, "Писать в файл")
                         .hint("Каждый запуск — новый файл в папке data\\logs рядом с программой. Включение запоминается.");

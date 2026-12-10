@@ -18,10 +18,25 @@ const MOVED: [&str; 3] = [
     "repair-history.jsonl",
 ];
 
+static CHOSEN: OnceLock<PathBuf> = OnceLock::new();
+
+/// `--data-folder` (smoke runs): this run's data folder instead of the one
+/// next to the program. Only before the first `root()`.
+pub fn choose(folder: PathBuf) {
+    let _ = CHOSEN.set(folder);
+}
+/// A data folder was chosen on the command line.
+pub fn chosen() -> bool {
+    CHOSEN.get().is_some()
+}
+
 /// The data folder of this run (created on first use).
 pub fn root() -> Option<PathBuf> {
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
     ROOT.get_or_init(|| {
+        if let Some(chosen) = CHOSEN.get() {
+            return writable(chosen).then(|| chosen.clone());
+        }
         let beside = std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.join(FOLDER)));
