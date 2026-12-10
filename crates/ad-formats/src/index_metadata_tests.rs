@@ -143,6 +143,11 @@ fn exact_numbers_are_those_that_survive_parsing_and_writing() {
         "0.30000000000000004",
         "1E+5",
         "3.4028234663852886e38",
+        // ADR-0073: Python spells these ties …312; the writer, …313 — the
+        // same f64.
+        "2.9802322387695312e-08",
+        "1.8312454223632812",
+        "0.10000000000000001",
     ] {
         assert!(metadata::exact_number(token), "{token}");
     }
@@ -150,6 +155,8 @@ fn exact_numbers_are_those_that_survive_parsing_and_writing() {
         "18446744073709551616",
         "-9223372036854775809",
         "0.1000000000000000055511151231257827",
+        // 17 digits, but not the f64's own rounding: more than the f64 holds.
+        "1.0000000000000001",
         "123456789012345678901234567890.0",
         "1e400",
     ] {

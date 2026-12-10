@@ -23,6 +23,14 @@ pub enum NodeOp {
 }
 
 impl NodeOp {
+    /// The moves of this edit, and whether it takes anything out.
+    fn flatten(&self, locals: &mut Vec<(NodeId, [[f32; 4]; 4])>, detached: &mut bool) {
+        match self {
+            Self::Local(node, matrix) => locals.push((*node, NodeEdits::affine(*matrix))),
+            Self::Detach(_) => *detached = true,
+            Self::Many(ops) => ops.iter().for_each(|op| op.flatten(locals, detached)),
+        }
+    }
     /// Every node this edit moves or takes out.
     pub fn nodes(&self) -> Box<dyn Iterator<Item = NodeId> + '_> {
         match self {
@@ -30,6 +38,19 @@ impl NodeOp {
             Self::Many(ops) => Box::new(ops.iter().flat_map(NodeOp::nodes)),
         }
     }
+}
+
+/// ADR-0074: how a node moves in Basic (see `AssetDocument::motions`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Motion {
+    /// By its own transform (ADR-0048).
+    Free,
+    /// With the keys of its clips (a clip drives it, or the skeleton's root).
+    Keyed,
+    /// A joint inside a skeleton: moved in the Rig mode.
+    Joint,
+    /// Holds a skinned mesh: moved through its skeleton root.
+    Skinned,
 }
 
 /// All object edits of a document.
@@ -52,6 +73,20 @@ impl NodeEdits {
     pub fn is_detached(&self, node: NodeId) -> bool {
         self.detached.contains(&node.0)
     }
+    /// A local computed as P⁻¹·D·P·L carries float error in its bottom row
+    /// (owner 2026-12-10: parts under a moved group of a diorama were
+    /// refused); within 1e-5 the row is set to exactly (0, 0, 0, 1), as an
+    /// affine matrix has it. Farther off it stays and `valid_local` refuses.
+    pub fn affine(mut matrix: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+        let row = [matrix[0][3], matrix[1][3], matrix[2][3], matrix[3][3] - 1.];
+        if row.iter().all(|v| v.abs() <= 1e-5) {
+            matrix[0][3] = 0.;
+            matrix[1][3] = 0.;
+            matrix[2][3] = 0.;
+            matrix[3][3] = 1.;
+        }
+        matrix
+    }
     /// A local transform the file can store: finite and decomposable into
     /// translation, rotation and positive scale without shear.
     pub fn valid_local(matrix: [[f32; 4]; 4]) -> bool {
@@ -67,41 +102,61 @@ impl NodeEdits {
         let size = m.abs().to_cols_array().into_iter().fold(1f32, f32::max);
         m.abs_diff_eq(back, 1e-4 * size)
     }
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.locals.len() * 96 + self.detached.len() * 32
     }
 }
 
 impl AssetDocument {
-    /// ADR-0070 3d influence graph: every joint, every skin's skeleton
-    /// root, every node holding a skinned mesh, every target of an
-    /// animation channel (TRS and morph weights) and all their ancestors —
-    /// moving any of them moves a deforming part. A node whose subtree holds
-    /// such a node is therefore itself protected.
-    pub fn protected_nodes(&self) -> Vec<bool> {
+    /// ADR-0074 (owner 2026-12-09: «двигать любую модель»): how each node
+    /// moves in Basic. A joint inside a skeleton moves in the Rig mode; a
+    /// skinned-mesh node is moved through its skeleton root (glTF ignores
+    /// its own transform); a node a clip drives in TRS — or the one root
+    /// joint of its skeletons — moves with its keys; everything else, the
+    /// skeleton's ancestors included, moves by its own transform.
+    pub fn motions(&self) -> Vec<Motion> {
         let nodes = self.nodes();
-        let mut marked = vec![false; nodes.len()];
-        let mut mark = |node: NodeId| {
-            if let Some(slot) = marked.get_mut(node.0) {
-                *slot = true;
+        let mut motion = vec![Motion::Free; nodes.len()];
+        for (node, animated) in self.trs_targets().into_iter().enumerate() {
+            if animated {
+                motion[node] = Motion::Keyed;
             }
+        }
+        let Some(rig) = self.rig() else {
+            return motion;
         };
-        if let Some(rig) = self.rig() {
-            for skin in &rig.skins {
-                skin.joints.iter().copied().for_each(&mut mark);
-                skin.skeleton.into_iter().for_each(&mut mark);
+        for (index, skin) in rig.node_skins.iter().enumerate() {
+            if skin.is_some()
+                && let Some(slot) = motion.get_mut(index)
+            {
+                *slot = Motion::Skinned;
             }
-            for (index, skin) in rig.node_skins.iter().enumerate() {
-                if skin.is_some() {
-                    mark(NodeId(index));
+        }
+        let parents = parents(nodes);
+        for skin in &rig.skins {
+            // The joint every other joint hangs under carries the whole
+            // skeleton (files may leave non-deforming bones out of the
+            // joint list, so "parent is not a joint" is not enough).
+            let root = common_ancestor(&parents, &skin.joints);
+            for j in &skin.joints {
+                if let Some(slot) = motion.get_mut(j.0) {
+                    *slot = if Some(j.0) == root && *slot != Motion::Joint {
+                        Motion::Keyed
+                    } else {
+                        Motion::Joint
+                    };
                 }
             }
         }
-        for clip in self.animation_clips() {
-            clip.tracks().iter().for_each(|t| mark(t.node()));
-            clip.weights().iter().for_each(|w| mark(w.node()));
-        }
-        with_ancestors(nodes, marked)
+        motion
+    }
+    /// ADR-0074: the node that moves a skinned mesh — the lowest common
+    /// ancestor of its skin's joints (None: not a skinned-mesh node, or the
+    /// joints have no common ancestor).
+    pub fn skeleton_root(&self, node: NodeId) -> Option<NodeId> {
+        let rig = self.rig()?;
+        let skin = rig.skins.get((*rig.node_skins.get(node.0)?)?)?;
+        common_ancestor(&parents(self.nodes()), &skin.joints).map(NodeId)
     }
     /// Nodes a clip animates in translation, rotation or scale.
     pub(crate) fn trs_targets(&self) -> Vec<bool> {
@@ -148,18 +203,47 @@ impl AssetDocument {
     ) -> AssetResult<PreparedRemoval> {
         self.verify_tag(expected, cancel)?;
         let refused = |m: &str| AssetError::new(ErrorCode::Unsupported, m.to_string());
-        // ADR-0070 3d: on a deforming model only nodes outside the influence
-        // graph move or leave the scene.
-        if self.is_read_only() {
-            let protected = self.protected_nodes();
-            if op
-                .nodes()
-                .any(|node| protected.get(node.0).copied().unwrap_or(false))
-            {
+        // ADR-0074: joints move in the Rig mode; a skinned mesh through its
+        // skeleton root; nodes with keys (and a skeleton root) move with
+        // their keys.
+        let motion = self.motions();
+        let of = |node: NodeId| motion.get(node.0).copied().unwrap_or(Motion::Free);
+        if op.nodes().any(|n| of(n) == Motion::Joint) {
+            return Err(refused(
+                "Отдельный сустав двигается в режиме Rig; здесь скелет двигается целиком за его корень.",
+            ));
+        }
+        let mut locals = Vec::new();
+        let mut detached = false;
+        op.flatten(&mut locals, &mut detached);
+        if locals.iter().any(|(n, _)| of(*n) == Motion::Skinned) {
+            return Err(refused(
+                "Узел скин-меша сам не двигает сетку (так устроен glTF): двигайте корень его скелета.",
+            ));
+        }
+        if detached
+            && op.nodes().any(|n| {
+                of(n) == Motion::Keyed
+                    && self
+                        .rig()
+                        .is_some_and(|r| r.skins.iter().any(|s| s.joints.contains(&n)))
+            })
+        {
+            return Err(refused(
+                "Корень скелета не удаляется: на нём держится скин.",
+            ));
+        }
+        if locals.iter().any(|(n, _)| of(*n) == Motion::Keyed) {
+            if detached {
                 return Err(refused(
-                    "Объект связан со скином, суставом или анимацией (сам или в своей ветке); у модели с ригом, клипами или морф-целями его нельзя двигать или удалять.",
+                    "Объект с анимацией двигается отдельной правкой: удаление и перемещение — по очереди.",
                 ));
             }
+            let moves: Vec<(NodeId, glam::Mat4)> = locals
+                .iter()
+                .map(|(n, m)| (*n, glam::Mat4::from_cols_array_2d(m)))
+                .collect();
+            return self.prepare_keyed_move(expected, &moves, cancel);
         }
         let mut edits = self.node_edits.clone();
         self.apply_node_op(&mut edits, &op, 0, cancel)?;
@@ -203,6 +287,7 @@ impl AssetDocument {
                 if node.0 >= self.parts.nodes.len() {
                     return Err(refused("Unknown object"));
                 }
+                let matrix = &NodeEdits::affine(*matrix);
                 if !NodeEdits::valid_local(*matrix) {
                     return Err(refused(
                         "The new object transform cannot be stored (shear or invalid scale)",
@@ -261,9 +346,29 @@ impl AssetDocument {
     }
 }
 
-/// `marked` plus every ancestor of a marked node. Walks parent links at
-/// most once per node, so a malformed cycle cannot loop.
-fn with_ancestors(nodes: &[crate::Node], mut marked: Vec<bool>) -> Vec<bool> {
+/// Lowest common ancestor (or self) of `nodes`; None without one.
+fn common_ancestor(parents: &[Option<usize>], nodes: &[NodeId]) -> Option<usize> {
+    let chain = |mut n: usize| {
+        let mut chain = vec![n];
+        while let Some(p) = parents.get(n).copied().flatten() {
+            if chain.len() > parents.len() {
+                break;
+            }
+            chain.push(p);
+            n = p;
+        }
+        chain
+    };
+    let mut common = chain(nodes.first()?.0);
+    for node in &nodes[1..] {
+        let other = chain(node.0);
+        common.retain(|n| other.contains(n));
+    }
+    common.first().copied()
+}
+
+/// Parent of each node (the first one, if a malformed file has two).
+fn parents(nodes: &[crate::Node]) -> Vec<Option<usize>> {
     let mut parents = vec![None; nodes.len()];
     for (index, node) in nodes.iter().enumerate() {
         for child in &node.children {
@@ -272,50 +377,12 @@ fn with_ancestors(nodes: &[crate::Node], mut marked: Vec<bool>) -> Vec<bool> {
             }
         }
     }
-    let mut visited = vec![false; nodes.len()];
-    for start in 0..nodes.len() {
-        if !marked[start] || visited[start] {
-            continue;
-        }
-        let mut node = start;
-        while !std::mem::replace(&mut visited[node], true) {
-            marked[node] = true;
-            match parents[node] {
-                Some(parent) => node = parent,
-                None => break,
-            }
-        }
-    }
-    marked
+    parents
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn ancestors_of_marked_nodes_are_marked_once() {
-        let node = |children: &[usize]| crate::Node {
-            name: String::new(),
-            local: glam::Mat4::IDENTITY.to_cols_array_2d(),
-            children: children.iter().map(|c| NodeId(*c)).collect(),
-            meshes: std::sync::Arc::from([]),
-        };
-        // 0 → 1 → 2, 0 → 3; 4 alone; 5 ↔ 6 a malformed cycle.
-        let nodes = [
-            node(&[1, 3]),
-            node(&[2]),
-            node(&[]),
-            node(&[]),
-            node(&[]),
-            node(&[6]),
-            node(&[5]),
-        ];
-        let mut marked = vec![false; 7];
-        marked[2] = true;
-        marked[6] = true;
-        let got = with_ancestors(&nodes, marked);
-        assert_eq!(got, [true, true, true, false, false, true, true]);
-    }
     #[test]
     fn locals_must_be_storable_transforms() {
         let trs = glam::Mat4::from_scale_rotation_translation(
@@ -338,5 +405,13 @@ mod tests {
         let mut projective = glam::Mat4::IDENTITY.to_cols_array_2d();
         projective[0][3] = 0.5;
         assert!(!NodeEdits::valid_local(projective));
+        // Owner 2026-12-10: float error in the bottom row is set exact,
+        // a real projective row is not.
+        let mut noisy = trs.to_cols_array_2d();
+        noisy[1][3] = 3e-9;
+        noisy[3][3] = 1. - 6e-8;
+        assert!(!NodeEdits::valid_local(noisy));
+        assert!(NodeEdits::valid_local(NodeEdits::affine(noisy)));
+        assert_eq!(NodeEdits::affine(projective), projective);
     }
 }

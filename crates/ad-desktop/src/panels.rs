@@ -2,7 +2,7 @@
 //! nested foldable groups, a lamp switch, the right block with tabs
 //! («Здоровье», «Инфо», «Rigging», «Параметры»), the scene tree under its button in
 //! the viewport's top-left corner and Undo/Redo in its bottom-right corner.
-use super::{Actions, HealthPage, StatusStyle, Tab, TopMenu, ViewerUi};
+use super::{Actions, HealthPage, Mode, StatusStyle, Tab, TopMenu, ViewerUi};
 use crate::diagnostic_ui::triangle;
 use crate::hint::Hint;
 use crate::icons::Icon;
@@ -95,7 +95,6 @@ impl ViewerUi {
         root: &mut egui::Ui,
         width: f32,
         loading: bool,
-        read_only: bool,
         actions: &mut Actions,
     ) {
         self.menu_buttons.clear();
@@ -128,7 +127,8 @@ impl ViewerUi {
                             }
                         }
                     }
-                    if width > 1850. {
+                    // ADR-0075: four mode buttons need the room below 2400.
+                    if width > 2400. {
                         ui.strong("ASSET DOCTOR");
                         ui.separator();
                     }
@@ -176,7 +176,7 @@ impl ViewerUi {
                         .add_enabled(
                             idle && self.can_clear,
                             match self.icons.image(Icon::Hide, ICON) {
-                                Some(image) if width < 2000. => egui::Button::image(image)
+                                Some(image) if width < 2300. => egui::Button::image(image)
                                     .min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON)),
                                 _ => self
                                     .icons
@@ -203,7 +203,7 @@ impl ViewerUi {
                             && basic
                             && ui
                                 .add_enabled(
-                                    !loading && !read_only,
+                                    !loading,
                                     match self.icons.image(Icon::Queue, ICON) {
                                         Some(image) => egui::Button::image(image)
                                             .min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON)),
@@ -227,11 +227,11 @@ impl ViewerUi {
     }
 
     /// «Открыть…» / «Сохранить копию…»: icon and name; icon only below
-    /// 2000 points, where the view menus and the mode buttons need the room
+    /// 2300 points, where the view menus and the mode buttons need the room
     /// (name on hover).
     fn file_button(&self, icon: Icon, label: &str, width: f32) -> egui::Button<'static> {
         match self.icons.image(icon, ICON) {
-            Some(image) if width < 2000. => {
+            Some(image) if width < 2300. => {
                 egui::Button::image(image).min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON))
             }
             _ => self
@@ -1003,7 +1003,7 @@ impl ViewerUi {
         .disabled_hint("Видеокарта не поддерживает отрисовку линиями (fillModeNonSolid).");
         ui.checkbox(&mut self.show_axes, "Оси").hint("Мировые оси из начала координат: X красная, Y зелёная, Z синяя; отрицательные половины тусклее.");
         ui.checkbox(&mut self.show_bounds, "Габариты").hint("Ограничивающий бокс модели и её размеры (ширина x высота x глубина, в единицах файла).");
-        ui.checkbox(&mut self.skeleton_on, "Скелет").hint("Кости и суставы скина поверх модели в текущей позе. Клик по суставу выбирает его во вкладке Rigging.");
+        ui.checkbox(&mut self.skeleton_on, "Скелет").hint("Кости и суставы скина поверх модели — в режимах Rig и Animation. Клик по суставу выбирает его.");
     }
 
     fn light_menu(&mut self, ui: &mut egui::Ui) {
@@ -1333,10 +1333,6 @@ impl ViewerUi {
             ui.label("Откройте модель.");
             return;
         };
-        if !asset.document().can_place() {
-            ui.label("Корень модели анимирован клипом (сдвиг, поворот или масштаб): клип перезапишет размещение, поэтому модель не размещается. Объекты вне скина, суставов и анимации двигаются гизмо объекта.");
-            return;
-        }
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.model_gizmo_on, "Гизмо модели").hint("Стрелки X/Y/Z сдвигают модель, кольца поворачивают её вокруг Y и X, квадрат масштабирует равномерно — всё от нижней точки центра. Каждое отпускание — одна правка: Ctrl+Z отменит, «Сохранить» запишет в файл.");
             if ui.add_enabled(!self.placement.is_identity(), egui::Button::new("Сбросить положение")).clicked() {
@@ -1362,35 +1358,40 @@ impl ViewerUi {
             .max_size(570.)
             .show(root, |ui| {
                 ui.add_space(4.);
+                let mode = self.mode();
                 ui.horizontal(|ui| {
-                    // ADR-0068 §7: icons; the open tab also shows its name,
-                    // the others show it on hover (four tabs fit 330 points).
-                    for (tab, icon, label) in [
-                        (Tab::Health, Icon::Health, "Здоровье"),
-                        (Tab::Info, Icon::Info, "Инфо"),
-                        (Tab::Rigging, Icon::Skeleton, "Rigging"),
-                        (Tab::Params, Icon::CommandTerminal, "Параметры"),
-                    ] {
-                        let open = self.tab == tab;
-                        let button = match self.icons.image(icon, TAB_ICON) {
-                            Some(image) if open => {
-                                egui::Button::image_and_text(image, RichText::new(label).size(15.))
+                    if mode == Mode::Basic {
+                        // ADR-0068 §7: icons; the open tab also shows its
+                        // name, the others show it on hover.
+                        for (tab, icon, label) in [
+                            (Tab::Health, Icon::Health, "Здоровье"),
+                            (Tab::Info, Icon::Info, "Инфо"),
+                            (Tab::Params, Icon::CommandTerminal, "Параметры"),
+                        ] {
+                            let open = self.tab == tab;
+                            let button = match self.icons.image(icon, TAB_ICON) {
+                                Some(image) if open => egui::Button::image_and_text(
+                                    image,
+                                    RichText::new(label).size(15.),
+                                ),
+                                Some(image) => egui::Button::image(image),
+                                None => egui::Button::new(RichText::new(label).size(15.)),
+                            };
+                            let response = ui
+                                .add(button.selected(open).min_size(egui::vec2(0., 30.)))
+                                .hint(label);
+                            #[cfg(test)]
+                            {
+                                self.tab_rects.push((tab, response.rect));
                             }
-                            Some(image) => egui::Button::image(image),
-                            None => egui::Button::new(RichText::new(label).size(15.)),
-                        };
-                        let response = ui
-                            .add(button.selected(open).min_size(egui::vec2(0., 30.)))
-                            .hint(label);
-                        #[cfg(test)]
-                        {
-                            self.tab_rects.push((tab, response.rect));
+                            if response.clicked() {
+                                self.tab = tab;
+                            }
                         }
-                        if response.clicked() {
-                            self.tab = tab;
-                        }
+                    } else {
+                        // ADR-0075: Rig and Animation have one block each.
+                        ui.label(RichText::new(mode.label()).size(15.).strong());
                     }
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("Скрыть")
@@ -1402,10 +1403,16 @@ impl ViewerUi {
                     });
                 });
                 ui.separator();
-                if self.tab == Tab::Rigging {
+                if matches!(mode, Mode::Rig | Mode::Animation) {
+                    let part = if mode == Mode::Rig {
+                        super::rig_ui::Part::Rig
+                    } else {
+                        super::rig_ui::Part::Animation
+                    };
                     ui.add_enabled_ui(self.edit.busy.is_none(), |ui| {
                         super::rig_ui::show(
                             ui,
+                            part,
                             asset,
                             &self.icons,
                             self.playback,
@@ -1429,7 +1436,7 @@ impl ViewerUi {
                                     "Вкладка добавлена; её содержимое появится в следующих шагах.",
                                 );
                             }
-                            _ => self.info_tab(ui, asset),
+                            Tab::Info => self.info_tab(ui, asset),
                         });
                 }
             });
@@ -1469,7 +1476,6 @@ impl ViewerUi {
             }
         });
         ui.separator();
-        let read_only = asset.is_some_and(|asset| asset.document().is_read_only());
         // ADR-0070 §3a: each repair button asks its own rule
         // (`RepairKind::allowed_on`); triangle repairs work on deforming models.
         let can_preview = !loading && self.edit.busy.is_none();
@@ -1487,7 +1493,7 @@ impl ViewerUi {
                 let preview = crate::diagnostic_ui::repairs(ui, asset, can_preview, &mut buttons);
                 ui.separator();
                 let queue = ui
-                    .add_enabled(!read_only && !loading, egui::Button::new("Очередь ремонтов…"))
+                    .add_enabled(!loading, egui::Button::new("Очередь ремонтов…"))
                     .hint("Выполнить все доступные ремонты по очереди с проверкой после каждого шага.");
                 #[cfg(test)]
                 {
@@ -1518,7 +1524,7 @@ impl ViewerUi {
         let Some(asset) = asset else {
             ui.label("Откройте модель, чтобы увидеть её состав и размеры.");
             ui.add_space(16.);
-            ui.weak("Статические GLB: PNG/JPEG, цвета вершин, нормали, OPAQUE/MASK. PBR — предварительный режим. Скины и клипы GLB доступны во вкладке Rigging. BLEND и морф-цели пока не поддерживаются.");
+            ui.weak("Статические GLB: PNG/JPEG, цвета вершин, нормали, OPAQUE/MASK. PBR — предварительный режим. Скин и суставы — в режиме Rig, клипы, ключи и морф-цели — в режиме Animation. BLEND пока не поддерживается.");
             return;
         };
         use crate::accent::{pastel, stat};
@@ -1665,7 +1671,7 @@ impl ViewerUi {
         ui.add_space(16.);
         ui.separator();
         ui.weak("Металл и шероховатость: параметры × карты. Заполнение приблизительное. Свет окружения от панорамы (IBL) — в меню «Освещение» при показанном скайбоксе.");
-        ui.weak("Статические GLB: PNG/JPEG, цвета вершин, нормали, OPAQUE/MASK. PBR — предварительный режим. Скины и клипы GLB доступны во вкладке Rigging. BLEND и морф-цели пока не поддерживаются.");
+        ui.weak("Статические GLB: PNG/JPEG, цвета вершин, нормали, OPAQUE/MASK. PBR — предварительный режим. Скин и суставы — в режиме Rig, клипы, ключи и морф-цели — в режиме Animation. BLEND пока не поддерживается.");
     }
 
     /// Right-click menu: the object under the pointer (gizmo, delete, hide,
@@ -1706,15 +1712,14 @@ impl ViewerUi {
                             })
                             .strong(),
                         );
-                        // ADR-0070 3d: objects in the influence graph of a
-                        // deforming model are not moved or deleted.
-                        let editable = !asset.document().is_read_only()
-                            || !asset
-                                .document()
-                                .protected_nodes()
-                                .get(node.0)
-                                .copied()
-                                .unwrap_or(true);
+                        // ADR-0074: a joint inside a skeleton moves in the
+                        // Rig mode; everything else moves here (a skinned
+                        // mesh through its skeleton root).
+                        let editable = asset
+                            .document()
+                            .motions()
+                            .get(node.0)
+                            .is_some_and(|m| *m != ad_document::Motion::Joint);
                         if ui
                             .add_enabled(
                                 editable,

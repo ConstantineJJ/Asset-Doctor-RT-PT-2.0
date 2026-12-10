@@ -326,6 +326,10 @@ struct App {
     /// ADR-0070 smoke (--smoke-morph): the morph slider step (Some(2): done).
     smoke_morph: bool,
     morph_smoke: Option<u8>,
+    /// ADR-0075 smoke: Animation plays, Rig and Basic show the rest pose
+    /// and keep the clip, Animation plays again.
+    smoke_modes: bool,
+    modes_smoke: Option<u8>,
 }
 
 /// ADR-0068 step 5: a Compare model's clip: controls, the moment playback
@@ -507,6 +511,9 @@ impl App {
             }
             if self.smoke_morph && self.error.is_none() && self.morph_smoke != Some(2) {
                 self.error = Some("Morph slider smoke did not complete".into());
+            }
+            if self.smoke_modes && self.error.is_none() && self.modes_smoke != Some(4) {
+                self.error = Some("Mode smoke did not complete".into());
             }
             if self.smoke.is_some() && self.error.is_none() {
                 if !self.saw_resize
@@ -2937,7 +2944,16 @@ impl App {
                     placed.max[a] = placed.max[a].max(p[a]);
                 }
             }
-            let grounded = model_gizmo::on_floor(model_gizmo::centred(placement, placed), placed);
+            // ADR-0074: a keyed placement moves the roots and their keys and
+            // leaves the placement as it was — the next request starts there.
+            let keyed = asset.document().keyed_placement();
+            eprintln!("place_keyed={keyed}");
+            let current = if keyed {
+                asset.document().placement()
+            } else {
+                placement
+            };
+            let grounded = model_gizmo::on_floor(model_gizmo::centred(current, placed), placed);
             self.edit_queue = VecDeque::from([
                 EditKind::Place(placement),
                 EditKind::Undo,
@@ -3077,15 +3093,10 @@ impl App {
             Err(error) => view.error = Some(error),
         }
     }
-    /// HEAL-02: starts a queue on the current model (ADR-0038).
+    /// HEAL-02: starts a queue on the current model (ADR-0038). ADR-0070 §9:
+    /// deforming models too; each step asks its repair's own rule.
     fn start_queue(&mut self) {
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|asset| asset.document().is_read_only())
-            || self.importing
-            || self.saving
-        {
+        if self.current.is_none() || self.importing || self.saving {
             return;
         }
         if self.queue.as_ref().is_some_and(queue::Queue::running) {
@@ -3148,6 +3159,19 @@ impl App {
                     edits::repair_label(kind),
                     mesh.0
                 );
+                // ADR-0070 §9: a repair this model does not allow is skipped
+                // with its reason; the next frame picks the next step.
+                if let Some(asset) = self.current.as_ref()
+                    && !kind.allowed_on(asset.document())
+                {
+                    let reason = asset
+                        .document()
+                        .require_editable()
+                        .err()
+                        .map_or_else(|| "ремонт недоступен".to_owned(), |e| e.to_string());
+                    self.queue_skip(&reason);
+                    return;
+                }
                 if !self.request_edit(EditKind::from_repair(mesh, kind)) {
                     self.stop_queue("шаг не запущен");
                 }
@@ -3896,11 +3920,28 @@ impl App {
                     | A::Pan
                     | A::ToggleCompare
                     | A::ToggleHighlight
+                    | A::ModeBasic
+                    | A::ModeRig
+                    | A::ModeAnimation
+                    | A::ModeCompare
             )
         {
             return;
         }
+        // ADR-0075: object tools belong to Basic, playback to Animation.
+        let mode = self.ui.mode();
+        if (matches!(action, A::Grab | A::DeleteObject | A::ToggleModelGizmo)
+            && mode != viewer_ui::Mode::Basic)
+            || (matches!(action, A::TogglePlayback | A::FrameBack | A::FrameForward)
+                && mode != viewer_ui::Mode::Animation)
+        {
+            return;
+        }
         match action {
+            A::ModeBasic => self.set_mode(viewer_ui::Mode::Basic),
+            A::ModeRig => self.set_mode(viewer_ui::Mode::Rig),
+            A::ModeAnimation => self.set_mode(viewer_ui::Mode::Animation),
+            A::ModeCompare => self.set_mode(viewer_ui::Mode::Compare),
             A::ToggleCompare => self.compare_toggle = true,
             A::ToggleHighlight => {
                 if self.parked.is_some() {
@@ -3932,7 +3973,16 @@ impl App {
             A::ToggleModelGizmo => self.ui.model_gizmo_on = !self.ui.model_gizmo_on,
             A::ToggleOutline => self.ui.outline_on = !self.ui.outline_on,
             A::DeleteObject => self.delete_selected(),
-            A::ToggleLeftPanel => self.ui.show_tree = !self.ui.show_tree,
+            // ADR-0075: Q hides the left block of the mode on screen.
+            A::ToggleLeftPanel => {
+                if self.ui.mode() == viewer_ui::Mode::Rig {
+                    self.ui.show_skeleton = !self.ui.show_skeleton;
+                } else if self.ui.mode() == viewer_ui::Mode::Animation {
+                    self.ui.show_clips = !self.ui.show_clips;
+                } else {
+                    self.ui.show_tree = !self.ui.show_tree;
+                }
+            }
             A::ToggleSkeleton => {
                 self.ui.skeleton_on = !self.ui.skeleton_on;
                 self.ui.set_status(
@@ -3996,8 +4046,9 @@ impl App {
     /// pixels on screen) can still be clicked.
     fn pick_hit(&mut self, x: f64, y: f64) -> Option<(ad_document::NodeId, glam::Vec3)> {
         const RINGS: [f64; 3] = [0., 3., 6.];
-        // ADR-0068: nothing is selected in Compare.
-        if self.parked.is_some() {
+        // ADR-0068: nothing is selected in Compare; ADR-0075: objects are
+        // picked in Basic only.
+        if self.parked.is_some() || self.ui.work != viewer_ui::Mode::Basic {
             return None;
         }
         self.current.as_ref()?;
@@ -4254,29 +4305,21 @@ impl App {
             let picked = self.pick_at(x, y);
             self.ui.tree.select_only(picked);
         }
-        let nodes = self.top_level(self.ui.tree.all_selected());
+        let selected = self.ui.tree.all_selected();
+        // ADR-0074: a skinned mesh moves through its skeleton root; a joint
+        // inside a skeleton moves in the Rig mode.
+        let nodes = match self.movable(selected) {
+            Ok(nodes) => nodes,
+            Err(reason) => {
+                self.ui.set_status(format!("Захват: {reason}"), true);
+                return;
+            }
+        };
         let Some(&node) = nodes.first() else {
             self.ui
                 .set_status("Захват: наведите на объект или выделите объекты", true);
             return;
         };
-        // ADR-0070 3d: objects in the influence graph of a deforming model
-        // stay where they are.
-        if let Some(asset) = self.current.as_ref()
-            && asset.document().is_read_only()
-        {
-            let protected = asset.document().protected_nodes();
-            if nodes
-                .iter()
-                .any(|n| protected.get(n.0).copied().unwrap_or(false))
-            {
-                self.ui.set_status(
-                    "Захват: объект связан со скином, суставом или анимацией — его нельзя двигать",
-                    true,
-                );
-                return;
-            }
-        }
         // The objects' centre sticks to the pointer.
         self.ensure_pick_cache();
         let Some(cache) = self.pick_cache.as_ref() else {
@@ -4327,17 +4370,86 @@ impl App {
         self.ui.object_gizmo = None;
         self.ui.reset_placement_draft();
     }
+    /// ADR-0075: switch the workspace mode. Leaving a mode ends its drags,
+    /// gizmos and playback (as Esc), so nothing of it stays in the viewport;
+    /// the document, history, camera and view settings stay.
+    fn set_mode(&mut self, mode: viewer_ui::Mode) {
+        let current = self.ui.mode();
+        if mode == current {
+            return;
+        }
+        if mode == viewer_ui::Mode::Compare || current == viewer_ui::Mode::Compare {
+            // ADR-0068: parking and unparking happen in the Compare toggle.
+            self.compare_toggle = true;
+        }
+        if mode != viewer_ui::Mode::Compare {
+            self.ui.work = mode;
+        }
+        if self.model_pending || self.object_drag.is_some() {
+            self.ui
+                .set_status("Перетаскивание отменено: сменился режим", false);
+        }
+        self.reset_gizmo_state();
+        self.ui.end_mode_drags();
+        if current == viewer_ui::Mode::Animation {
+            self.playback.pause_for_edit();
+        }
+        eprintln!("mode from={} to={}", current.key(), mode.key());
+    }
+    /// ADR-0075: the pose an edit publishes with — the clip's frame in the
+    /// Animation mode, the rest pose elsewhere.
+    fn edit_frame(&self) -> Option<(usize, f32)> {
+        let controls = self.playback.controls;
+        (self.ui.mode() == viewer_ui::Mode::Animation)
+            .then_some(())
+            .and(controls.clip.map(|clip| (clip, controls.time)))
+    }
     /// The nodes the object gizmo works on: the top-level selected nodes
     /// (the primary one when nothing else is selected).
     fn gizmo_nodes(&mut self) -> Vec<ad_document::NodeId> {
         if self.ui.object_gizmo.is_none() {
             return Vec::new();
         }
-        let all = self.ui.tree.all_selected();
+        let mut all = self.ui.tree.all_selected();
         if all.is_empty() {
-            return self.ui.object_gizmo.into_iter().collect();
+            all = self.ui.object_gizmo.into_iter().collect();
         }
-        self.top_level(all)
+        // ADR-0074: joints (Rig mode) get no object gizmo; a skinned mesh
+        // is moved through its skeleton root.
+        self.movable(all).unwrap_or_default()
+    }
+    /// ADR-0074: the nodes a move of `nodes` really moves — a skinned-mesh
+    /// node becomes its skeleton root — top-level only; a joint inside a
+    /// skeleton gives the reason it does not move here.
+    fn movable(
+        &mut self,
+        nodes: Vec<ad_document::NodeId>,
+    ) -> Result<Vec<ad_document::NodeId>, String> {
+        let Some(asset) = self.current.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let document = asset.document();
+        let motion = document.motions();
+        let mut moved = Vec::new();
+        for node in nodes {
+            match motion.get(node.0).copied() {
+                Some(ad_document::Motion::Joint) => {
+                    return Err(
+                        "отдельный сустав двигается в режиме Rig; здесь скелет двигается за его корень".into(),
+                    );
+                }
+                Some(ad_document::Motion::Skinned) => match document.skeleton_root(node) {
+                    Some(root) => moved.push(root),
+                    None => {
+                        return Err("у этого скин-меша нет общего корня скелета".into());
+                    }
+                },
+                _ => moved.push(node),
+            }
+        }
+        moved.sort_by_key(|n| n.0);
+        moved.dedup();
+        Ok(self.top_level(moved))
     }
     /// Shift + click adds the object under the pointer, Ctrl + click removes
     /// it; a click on empty space with a modifier changes nothing.
@@ -4580,7 +4692,7 @@ impl App {
         height: u32,
     ) -> Option<(Vec<Option<[f32; 2]>>, Option<[f32; 2]>)> {
         let state = &self.ui.root_path;
-        if self.ui.tab != viewer_ui::Tab::Rigging || !state.show {
+        if self.ui.mode() != viewer_ui::Mode::Animation || !state.show {
             return None;
         }
         let motion = state.motion.as_ref()?;
@@ -4613,7 +4725,7 @@ impl App {
         let Some(asset) = self.current.as_ref() else {
             return Vec::new();
         };
-        if self.ui.tab != viewer_ui::Tab::Rigging || !self.ui.fit.is_current(asset.document()) {
+        if self.ui.mode() != viewer_ui::Mode::Rig || !self.ui.fit.is_current(asset.document()) {
             return Vec::new();
         }
         self.ui
@@ -4655,7 +4767,11 @@ impl App {
     /// shown, a clip chosen and paused, a joint with TRS channels.
     fn joint_gizmo(&self, width: u32, height: u32) -> Option<joint_gizmo::JointGizmo> {
         let controls = self.playback.controls;
-        if self.ui.tab != viewer_ui::Tab::Rigging || !self.ui.skeleton_on || controls.playing {
+        if self.ui.mode() == viewer_ui::Mode::Rig {
+            return self.rest_gizmo(width, height);
+        }
+        if self.ui.mode() != viewer_ui::Mode::Animation || !self.ui.skeleton_on || controls.playing
+        {
             return None;
         }
         let clip = controls.clip?;
@@ -4726,6 +4842,57 @@ impl App {
             glam::Vec2::new(width.max(1) as f32, height.max(1) as f32),
             |p| camera.project(p.to_array(), width, height),
         )
+    }
+    /// ADR-0075 step 2: the Rig mode's gizmo on the selected skin joint at
+    /// rest — arrows and planes move its rest position (RIG-03).
+    fn rest_gizmo(&self, width: u32, height: u32) -> Option<joint_gizmo::JointGizmo> {
+        if !self.ui.skeleton_on {
+            return None;
+        }
+        let asset = self.current.as_ref()?;
+        let document = asset.document();
+        let id = document.id().0;
+        let node = self
+            .ui
+            .context
+            .data(|d| d.get_temp::<ad_document::NodeId>(viewer_ui::skeleton_ui::joint_id(id)))?;
+        let rig = document.rig()?;
+        if !rig.skins.iter().any(|skin| skin.joints.contains(&node)) {
+            return None;
+        }
+        let rest = document.rest_transform(node)?;
+        let worlds = document
+            .view()
+            .node_worlds(None, &ad_document::Cancellation::default())
+            .ok()?;
+        let world = glam::Mat4::from_cols_array_2d(&(*worlds.get(node.0)?)?);
+        let parent = document
+            .nodes()
+            .iter()
+            .position(|n| n.children.contains(&node))
+            .map_or_else(
+                || Some(document.placement().matrix()),
+                |p| worlds[p].map(|m| glam::Mat4::from_cols_array_2d(&m)),
+            )?;
+        let camera = &self.camera;
+        let mut gizmo = joint_gizmo::build(
+            id,
+            node,
+            0,
+            0.,
+            world,
+            parent,
+            rest.rotation,
+            rest.translation,
+            self.ui.joint_local_axes,
+            joint_gizmo::RADIUS_PX * self.ui.joint_gizmo_size,
+            None,
+            glam::Vec3::from_array(camera.view_direction()),
+            glam::Vec2::new(width.max(1) as f32, height.max(1) as f32),
+            |p| camera.project(p.to_array(), width, height),
+        )?;
+        gizmo.rest = true;
+        Some(gizmo)
     }
     /// Point lamp frame: model centre and radius (half the box diagonal).
     fn lamp_frame(&self) -> Option<([f32; 3], f32)> {
@@ -4959,6 +5126,60 @@ impl App {
     /// ADR-0070 smoke: with the clip playing, a slider at weight 1 lifts
     /// the fixture's third vertex to 2 over the clip's weight; released, the
     /// clip's pose comes back.
+    /// ADR-0075 smoke (see `smoke_modes`).
+    fn advance_modes_smoke(&mut self) -> GpuResult<()> {
+        if !self.smoke_modes
+            || self.parked.is_some()
+            || self.modes_smoke == Some(4)
+            || self.editing
+            || self.renderer.as_ref().is_none_or(|r| r.mesh_frames < 10)
+        {
+            return Ok(());
+        }
+        let Some(asset) = self.current.as_ref() else {
+            return Ok(());
+        };
+        if asset.document().animation_clips().is_empty() {
+            return Err("Mode smoke needs a model with clips".into());
+        }
+        let posed = self.playback.shown_pose().is_some();
+        let clip = self.playback.controls.clip;
+        match self.modes_smoke {
+            None => {
+                self.set_mode(viewer_ui::Mode::Animation);
+                if !self.playback.controls.playing {
+                    self.toggle_playback();
+                }
+                self.modes_smoke = Some(0);
+            }
+            Some(0) if posed => {
+                eprintln!("modes_smoke animation posed=true clip={clip:?}");
+                self.set_mode(viewer_ui::Mode::Rig);
+                self.modes_smoke = Some(1);
+            }
+            Some(1) if !posed && self.playback.is_idle() => {
+                eprintln!(
+                    "modes_smoke rig rest=true clip_kept={} playing={}",
+                    clip.is_some(),
+                    self.playback.controls.playing
+                );
+                self.set_mode(viewer_ui::Mode::Basic);
+                self.modes_smoke = Some(2);
+            }
+            Some(2) if !posed => {
+                eprintln!("modes_smoke basic rest=true clip_kept={}", clip.is_some());
+                self.set_mode(viewer_ui::Mode::Animation);
+                self.toggle_playback();
+                self.modes_smoke = Some(3);
+            }
+            Some(3) if posed => {
+                eprintln!("modes_smoke animation_again posed=true clip={clip:?}");
+                self.modes_smoke = Some(4);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     fn advance_morph_smoke(&mut self) -> GpuResult<()> {
         if !self.smoke_morph
             || self.parked.is_some()
@@ -5003,8 +5224,10 @@ impl App {
     /// ADR-0066 smoke: the opened model autoplays a clip that the GPU can
     /// skin (no morph targets), and its first GPU frame is not checked yet.
     fn gpu_skin_expected(&self) -> bool {
+        // ADR-0075: clips play only in the Animation mode.
         !self.gpu_skin_checked
             && self.ui.autoplay
+            && self.ui.mode() == viewer_ui::Mode::Animation
             && self.renderer.as_ref().is_some_and(Renderer::gpu_skinning)
             && self.current.as_ref().is_some_and(|asset| {
                 let document = asset.document();
@@ -5598,12 +5821,9 @@ impl App {
             }
         }
         if let Some(clip_edit) = actions.clip_edit.take() {
-            let controls = self.playback.controls;
+            let frame = self.edit_frame();
             self.request_edit_with_clip(
-                EditKind::Animation(
-                    edits::AnimationEdit::Clip,
-                    controls.clip.map(|clip| (clip, controls.time)),
-                ),
+                EditKind::Animation(edits::AnimationEdit::Clip, frame),
                 Some(clip_edit),
             );
         }
@@ -5626,12 +5846,9 @@ impl App {
             self.ui.fit.running = false;
         }
         if let Some(joint_edit) = actions.joint_edit.take() {
-            let controls = self.playback.controls;
+            let frame = self.edit_frame();
             self.request_edit_with(
-                EditKind::Animation(
-                    edits::AnimationEdit::Joint,
-                    controls.clip.map(|clip| (clip, controls.time)),
-                ),
+                EditKind::Animation(edits::AnimationEdit::Joint, frame),
                 None,
                 Some(joint_edit),
             );
@@ -5703,12 +5920,12 @@ impl App {
             }
         }
         // ADR-0068 mode switch, slot clicks and the slot menu.
-        if actions.compare_toggle
-            || actions
-                .compare_mode
-                .is_some_and(|compare| compare != self.parked.is_some())
-        {
+        if actions.compare_toggle {
             self.compare_toggle = true;
+        }
+        // ADR-0075: a mode button.
+        if let Some(mode) = actions.mode {
+            self.set_mode(mode);
         }
         if actions.compare_show.is_some() {
             self.compare_show = actions.compare_show;
@@ -5811,8 +6028,7 @@ impl App {
                     EditKind::Undo => edits::AnimationEdit::Undo,
                     _ => edits::AnimationEdit::Redo,
                 };
-                let controls = self.playback.controls;
-                EditKind::Animation(action, controls.clip.map(|clip| (clip, controls.time)))
+                EditKind::Animation(action, self.edit_frame())
             } else {
                 kind
             };
@@ -5872,6 +6088,12 @@ impl App {
             return Ok(());
         }
         self.poll_import()?;
+        // ADR-0075: clips play only in the Animation mode (Compare keeps
+        // its own clip controls, ADR-0068).
+        self.playback.rest_only = matches!(
+            self.ui.mode(),
+            viewer_ui::Mode::Basic | viewer_ui::Mode::Rig
+        );
         if !self.suspended
             && !self.editing
             && let (Some(asset), Some(renderer)) = (&mut self.current, &mut self.renderer)
@@ -5977,6 +6199,7 @@ impl App {
         self.advance_compare_smoke()?;
         self.advance_edit_smoke()?;
         self.advance_morph_smoke()?;
+        self.advance_modes_smoke()?;
         self.advance_clear_smoke()?;
         if self.smoke_queue
             && self.queue.is_none()
@@ -6558,6 +6781,8 @@ fn run() -> GpuResult<()> {
     let mut smoke_gpu_fault = None;
     let mut smoke_edit = false;
     let mut smoke_morph = false;
+    let mut smoke_modes = false;
+    let mut start_mode = None;
     let mut smoke_clear = false;
     let mut smoke_clear_fault = false;
     let mut smoke_save = None;
@@ -6675,6 +6900,18 @@ fn run() -> GpuResult<()> {
             }
             "--smoke-edit" => smoke_edit = true,
             "--smoke-morph" => smoke_morph = true,
+            "--smoke-modes" => smoke_modes = true,
+            // ADR-0075: open in a mode (smoke runs of animated scenes).
+            "--mode" => {
+                let name = args.next().ok_or("--mode needs basic, rig or animation")?;
+                start_mode = Some(
+                    viewer_ui::Mode::ALL
+                        .into_iter()
+                        .filter(|m| *m != viewer_ui::Mode::Compare)
+                        .find(|m| m.key() == name)
+                        .ok_or("--mode needs basic, rig or animation")?,
+                );
+            }
             "--smoke-clear" => smoke_clear = true,
             "--smoke-clear-fault" => smoke_clear_fault = true,
             "--smoke-place" => {
@@ -6923,6 +7160,10 @@ fn run() -> GpuResult<()> {
         }
         _ => (None, None),
     };
+    // ADR-0075: `--mode` wins over the saved mode.
+    if let Some(mode) = start_mode {
+        ui.work = mode;
+    }
     let mut app = App {
         renderer: None,
         window: None,
@@ -7015,6 +7256,8 @@ fn run() -> GpuResult<()> {
         compare_smoke: None,
         smoke_morph,
         morph_smoke: None,
+        smoke_modes,
+        modes_smoke: None,
         smoke_clear: smoke_clear.then_some(0),
         smoke_clear_fault,
         measure: (!measure_paths.is_empty()).then(|| measure::Measure::new(measure_paths)),

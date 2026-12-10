@@ -118,18 +118,16 @@ impl Placement {
 }
 
 impl AssetDocument {
-    /// ADR-0070 3d: the placement is written into the scene roots; a root a
-    /// clip animates in TRS would have it overwritten, so such a model is not
-    /// placed (owner 2026-12-09).
-    pub fn can_place(&self) -> bool {
-        if !self.is_read_only() {
-            return true;
-        }
+    /// ADR-0074: a root a clip animates in TRS takes the placement into its
+    /// keys (the whole scene moves as one keyed move); the placement itself
+    /// stays, so each request is a move from the current state.
+    pub fn keyed_placement(&self) -> bool {
         let animated = self.trs_targets();
-        !self
-            .scene_roots()
-            .iter()
-            .any(|root| animated.get(root.0).copied().unwrap_or(false))
+        self.is_read_only()
+            && self
+                .scene_roots()
+                .iter()
+                .any(|root| animated.get(root.0).copied().unwrap_or(false))
     }
     /// Current placement of the model (identity after import).
     pub fn placement(&self) -> Placement {
@@ -145,17 +143,25 @@ impl AssetDocument {
         cancel: &Cancellation,
     ) -> AssetResult<PreparedRemoval> {
         self.verify_tag(expected, cancel)?;
-        if placement != self.placement && !self.can_place() {
-            return Err(AssetError::new(
-                ErrorCode::Unsupported,
-                "Корень модели анимирован клипом (сдвиг, поворот или масштаб): клип перезапишет размещение. Размещение модели недоступно.",
-            ));
-        }
         if !placement.valid() {
             return Err(AssetError::new(
                 ErrorCode::Unsupported,
                 "Placement must be finite with a scale between 1e-6 and 1e6",
             ));
+        }
+        // ADR-0074: a clip drives a scene root — the move goes into the
+        // roots and their keys; the placement itself stays.
+        if placement != self.placement && self.keyed_placement() {
+            let delta = self.placement.matrix().inverse() * placement.matrix();
+            let moves: Vec<_> = self
+                .scene_roots()
+                .into_iter()
+                .map(|root| {
+                    let local = glam::Mat4::from_cols_array_2d(&self.node_edits.local(self, root));
+                    (root, delta * local)
+                })
+                .collect();
+            return self.prepare_keyed_move(expected, &moves, cancel);
         }
         let first = self.parts.meshes.first().ok_or_else(|| {
             AssetError::new(

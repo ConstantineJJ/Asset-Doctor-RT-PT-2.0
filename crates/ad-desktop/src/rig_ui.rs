@@ -12,8 +12,19 @@ use ad_document::{
 };
 
 #[allow(clippy::too_many_arguments)]
+/// ADR-0075: which mode's right block `show` fills.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Part {
+    /// Clips, keys and root motion.
+    Animation,
+    /// Joint tree, joint card, fit, skin.
+    Rig,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut egui::Ui,
+    part: Part,
     asset: Option<&PreparedAsset>,
     icons: &crate::icons::Icons,
     mut controls: Controls,
@@ -26,34 +37,58 @@ pub(super) fn show(
     actions: &mut Actions,
 ) {
     let Some(asset) = asset else {
-        ui.label("Откройте GLB со скином или анимацией.");
+        ui.label(match part {
+            Part::Animation => "Откройте GLB с анимацией или скином.",
+            Part::Rig => "Откройте GLB со скином.",
+        });
         return;
     };
     let document = asset.document();
     let before = controls;
-    // Owner 2026-11-26: the top third creates clips and edits keys; the
-    // joint tree and the skin take the rest. Playback is at the bottom of
-    // the viewport. A right click on free space opens the Rigging menu.
-    let top = (ui.available_height() / 3.).max(150.);
+    // ADR-0075: the Animation mode has the clip tools, the Rig mode the
+    // skeleton; playback is at the bottom of the Animation viewport. A right
+    // click on free space opens the panel menu.
     let panel = ui
-        .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(("rig_top", document.id().0))
-                .max_height(top)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // ADR-0068 §7: the animation icon heads the clip tools.
-                    section_title(ui, icons, crate::icons::Icon::AnimationTimeline, "Анимация");
-                    animation_section(ui, document, &mut controls, local_axes, gizmo_size, actions);
-                    if let Some(clip) = controls.clip {
-                        ui.add_space(8.);
-                        root_motion_card(ui, document, clip, controls.time, root_path);
-                    }
-                });
-            ui.separator();
-            section_title(ui, icons, crate::icons::Icon::Skeleton, "Риг");
-            rig_section(ui, document, controls, fit, morph, actions);
-        })
+        .scope_builder(
+            egui::UiBuilder::new().sense(egui::Sense::click()),
+            |ui| match part {
+                Part::Animation => {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("animation_panel", document.id().0))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // ADR-0068 §7: the animation icon heads the clip tools.
+                            section_title(
+                                ui,
+                                icons,
+                                crate::icons::Icon::AnimationTimeline,
+                                "Анимация",
+                            );
+                            animation_section(
+                                ui,
+                                document,
+                                &mut controls,
+                                local_axes,
+                                gizmo_size,
+                                actions,
+                            );
+                            if let Some(clip) = controls.clip {
+                                ui.add_space(8.);
+                                root_motion_card(ui, document, clip, controls.time, root_path);
+                            }
+                            // ADR-0075 step 3: the morph sliders preview a
+                            // pose, shown only in the Animation mode.
+                            ui.add_space(8.);
+                            morph_card(ui, document, morph, actions);
+                        });
+                }
+                // The joint tree scrolls on its own and takes the rest.
+                Part::Rig => {
+                    section_title(ui, icons, crate::icons::Icon::Skeleton, "Риг");
+                    rig_section(ui, document, controls, fit, morph, actions);
+                }
+            },
+        )
         .response;
     panel.context_menu(|ui| {
         panel_menu(
@@ -98,37 +133,11 @@ fn animation_section(
     let clips = document.animation_clips();
     let clip = controls.clip.filter(|&clip| clip < clips.len());
     roomy(ui);
-    accent::card(ui, Accent::New, "Новая анимация", |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if document.is_read_only() {
-                let create = new_clip_edit(ui.ctx(), document);
-                if ui
-                    .add_enabled(create.is_some(), egui::Button::new("＋ Новый клип"))
-                    .hint("Создать клип с ключом поворота в исходной позе")
-                    .clicked()
-                {
-                    actions.clip_edit = create;
-                }
-            }
-            if ui
-                .add_enabled(
-                    clip.is_some() && !controls.playing,
-                    egui::Button::new("Дублировать клип"),
-                )
-                .hint("Новый клип — копия выбранного")
-                .clicked()
-                && let Some(clip) = clip
-            {
-                actions.clip_edit = Some(duplicate_edit(&clips[clip], clip, ""));
-            }
-        });
-    });
-    ui.add_space(8.);
     let Some(clip) = clip else {
         ui.weak(if clips.is_empty() {
             "В модели нет клипов. Создайте клип, чтобы ставить ключи."
         } else {
-            "Выберите клип в панели внизу вьюпорта, чтобы править его и ставить ключи."
+            "Выберите клип слева или в панели внизу вьюпорта, чтобы править его и ставить ключи."
         });
         return;
     };
@@ -403,16 +412,16 @@ fn form(id: egui::Id) -> egui::Grid {
 fn rig_section(
     ui: &mut egui::Ui,
     document: &AssetDocument,
-    controls: Controls,
+    _controls: Controls,
     fit: &mut crate::joint_fit::FitState,
     morph: Option<&ad_document::MorphPreview>,
     actions: &mut Actions,
 ) {
-    morph_card(ui, document, morph, actions);
-    let Some(rig) = document.rig() else {
+    let _ = morph;
+    if document.rig().is_none() {
         ui.label("У этой модели нет скина.");
         return;
-    };
+    }
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Скин и веса").strong());
         if rig_changed(document) {
@@ -421,7 +430,36 @@ fn rig_section(
             });
         }
     });
-    let selector_id = ui.id().with(("skin", document.id().0));
+    ui.weak("Суставы — в левой панели «Скелет» и во вьюпорте; ПКМ — меню.");
+    ui.add_space(6.);
+    egui::ScrollArea::vertical()
+        .id_salt(("rig_cards", document.id().0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            joint_card(ui, document, actions);
+            ui.add_space(6.);
+            fit_card(ui, document, fit, actions);
+        });
+}
+
+/// ADR-0075 step 2: the Rig mode's left block — the skin, its numbers and
+/// the joint hierarchy (selection is shared with the viewport).
+pub(super) fn skeleton_panel(
+    ui: &mut egui::Ui,
+    asset: Option<&PreparedAsset>,
+    controls: Controls,
+    actions: &mut Actions,
+) {
+    ui.strong("Скелет");
+    let Some(document) = asset.map(PreparedAsset::document) else {
+        ui.weak("Откройте GLB со скином.");
+        return;
+    };
+    let Some(rig) = document.rig() else {
+        ui.weak("У этой модели нет скина.");
+        return;
+    };
+    let selector_id = egui::Id::new(("rig_skin", document.id().0));
     let mut selected = ui
         .ctx()
         .data(|data| data.get_temp::<usize>(selector_id))
@@ -442,7 +480,6 @@ fn rig_section(
     selected = accent::wheel_choice(ui, &combo, selected, rig.skins.len());
     ui.ctx()
         .data_mut(|data| data.insert_temp(selector_id, selected));
-
     let skin = &rig.skins[selected];
     let report = &rig.reports[selected];
     ui.horizontal_wrapped(|ui| {
@@ -473,22 +510,140 @@ fn rig_section(
             pastel::PEACH,
         );
     }
-    ui.add_space(6.);
-    joint_card(ui, document, actions);
-    ui.add_space(6.);
-    fit_card(ui, document, fit, actions);
-    ui.add_space(6.);
     ui.separator();
-
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Суставы").strong());
-        ui.weak("· клик во вьюпорте тоже выбирает · ПКМ — меню");
+        ui.weak("· клик во вьюпорте тоже выбирает");
     });
     egui::ScrollArea::vertical()
         .id_salt((selector_id, selected))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             joint_tree(ui, document, skin, report, controls, actions)
+        });
+}
+
+/// ADR-0075 step 3: the Animation mode's left block — new and duplicated
+/// clips, the clip list (a click chooses one, paused at its start) and the
+/// nodes the chosen clip animates (a click opens one in the key editor).
+pub(super) fn clips_panel(
+    ui: &mut egui::Ui,
+    asset: Option<&PreparedAsset>,
+    controls: Controls,
+    actions: &mut Actions,
+) {
+    ui.strong("Анимация");
+    let Some(document) = asset.map(PreparedAsset::document) else {
+        ui.weak("Откройте GLB с анимацией или скином.");
+        return;
+    };
+    let clips = document.animation_clips();
+    let clip = controls.clip.filter(|&clip| clip < clips.len());
+    ui.horizontal_wrapped(|ui| {
+        if document.is_read_only() {
+            let create = new_clip_edit(ui.ctx(), document);
+            if ui
+                .add_enabled(create.is_some(), egui::Button::new("＋ Новый клип"))
+                .hint("Создать клип с ключом поворота в исходной позе")
+                .clicked()
+            {
+                actions.clip_edit = create;
+            }
+        }
+        if ui
+            .add_enabled(
+                clip.is_some() && !controls.playing,
+                egui::Button::new("Дублировать"),
+            )
+            .hint("Новый клип — копия выбранного")
+            .clicked()
+            && let Some(clip) = clip
+        {
+            actions.clip_edit = Some(duplicate_edit(&clips[clip], clip, ""));
+        }
+    });
+    ui.separator();
+    ui.label(egui::RichText::new(format!("Клипы · {}", clips.len())).strong());
+    if clips.is_empty() {
+        ui.weak("В модели нет клипов.");
+        return;
+    }
+    let half = (ui.available_height() * 0.45).max(120.);
+    egui::ScrollArea::vertical()
+        .id_salt(("clip_list", document.id().0))
+        .max_height(half)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (index, item) in clips.iter().enumerate() {
+                let label = format!("{}. {} · {:.2} с", index + 1, item.name, item.duration);
+                if ui
+                    .selectable_label(clip == Some(index), label)
+                    .hint("Выбрать клип: пауза в его начале")
+                    .clicked()
+                    && clip != Some(index)
+                {
+                    actions.playback = Some(Controls {
+                        clip: Some(index),
+                        time: 0.,
+                        playing: false,
+                        ..controls
+                    });
+                }
+            }
+        });
+    let Some(clip) = clip else {
+        ui.weak("Выберите клип — здесь появятся его узлы.");
+        return;
+    };
+    ui.separator();
+    // Nodes of the chosen clip with their channels, in node order.
+    let active = &clips[clip];
+    let mut rows: std::collections::BTreeMap<usize, (String, usize)> = Default::default();
+    for track in active.tracks() {
+        let row = rows.entry(track.node().0).or_default();
+        row.0.push(match track.kind() {
+            TrackKind::Translation => 'T',
+            TrackKind::Rotation => 'R',
+            TrackKind::Scale => 'S',
+        });
+        row.1 = row.1.max(track.times().len());
+    }
+    for track in active.weights() {
+        let row = rows.entry(track.node().0).or_default();
+        row.0.push('W');
+        row.1 = row.1.max(track.times().len());
+    }
+    ui.label(egui::RichText::new(format!("Узлы клипа · {}", rows.len())).strong());
+    ui.weak("T сдвиг · R поворот · S масштаб · W веса морфов");
+    let id = document.id().0;
+    let editing = ui
+        .ctx()
+        .data(|d| d.get_temp::<NodeId>(crate::viewer_ui::skeleton_ui::animation_node_id(id)));
+    egui::ScrollArea::vertical()
+        .id_salt(("clip_nodes", id, clip))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for (node, (kinds, keys)) in &rows {
+                let node = NodeId(*node);
+                let name = document
+                    .nodes()
+                    .get(node.0)
+                    .map_or("?", |n| n.name.as_str());
+                let label = format!("{name} · {kinds} · ключей {keys}");
+                if ui
+                    .selectable_label(editing == Some(node), label)
+                    .hint("Открыть узел в редакторе ключей")
+                    .clicked()
+                {
+                    crate::viewer_ui::skeleton_ui::select_joint(
+                        ui.ctx(),
+                        id,
+                        node,
+                        document.can_animate_node(node) && !controls.playing,
+                        actions,
+                    );
+                }
+            }
         });
 }
 
@@ -986,8 +1141,8 @@ struct JointDraft {
 }
 
 /// RIG-02: where the «Дочерние» choice is kept for this document.
-fn hold_id(document: &AssetDocument) -> egui::Id {
-    egui::Id::new(("joint_hold", document.id().0))
+pub(super) fn hold_id(document: &AssetDocument) -> egui::Id {
+    crate::viewer_ui::skeleton_ui::rest_hold_id(document.id().0)
 }
 
 /// World length of the bone from the parent node to `node` at rest.
@@ -1619,6 +1774,7 @@ fn key_editor(
     let mut node = ui
         .ctx()
         .data(|data| data.get_temp::<NodeId>(node_id))
+        .filter(|n| n.0 < document.nodes().len())
         .or_else(|| active.tracks().first().map(|t| t.node()))
         .or_else(|| {
             (0..document.nodes().len())

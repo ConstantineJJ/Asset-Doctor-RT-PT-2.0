@@ -77,6 +77,8 @@ struct Binding {
     vertices: bool,
     /// ADR-0036: NORMAL values were rewritten; written from the document.
     normals: bool,
+    /// ADR-0073: the triangle list differs from the file's.
+    indices_changed: bool,
 }
 /// One gathered vertex attribute of a compacted primitive (ADR-0033): the
 /// source accessor's elements, tightly packed with a 4-byte element stride.
@@ -293,6 +295,7 @@ fn bindings(
                     current: ordinal,
                     vertices: map.is_some(),
                     normals,
+                    indices_changed: count != current_indices.len() || map.is_some(),
                 });
             }
             ordinal += 1;
@@ -371,13 +374,21 @@ fn changed_admission(
     let document = view.document();
     let bin = parsed.glb.bin.as_deref().ok_or_else(invalid)?;
     strict_chunks(document.source(), parsed.glb.json.len(), bin.len())?;
+    // ADR-0071 (R8) / ADR-0073: every number survives the rewrite.
+    metadata::exact_numbers(&parsed.glb.json, cancel)?;
     let (meta, values) = metadata::parse(&parsed.glb.json, limits.metadata_values, cancel)?;
     if changed.is_empty() {
         // ADR-0041 amendment: only root transforms change; every other
         // member, including extras and extensions, is written back verbatim.
         metadata::placement_only(&meta, cancel)?;
     } else {
-        metadata::core_only(&meta, cancel)?;
+        // ADR-0073: extras, extensions and other members stay verbatim; a
+        // primitive whose triangles change must not carry metadata that
+        // could point at them.
+        metadata::accessor_bounds(&meta, cancel)?;
+        for binding in changed.iter().filter(|b| b.indices_changed) {
+            metadata::changed_primitive(&meta, binding.mesh, binding.primitive)?;
+        }
     }
     let mut items = values;
     let mut bin_len = bin.len();
@@ -841,6 +852,16 @@ pub fn prepare_glb(
             accessors.push(
                 json!({"bufferView":view,"componentType":5125,"count":count,"type":"SCALAR"}),
             );
+            if binding.indices_changed {
+                // ADR-0073: the index accessor keeps its label; the n-gon
+                // hint leaves the changed primitive.
+                if let Some(extras) =
+                    metadata::changed_primitive(&meta, binding.mesh, binding.primitive)?
+                {
+                    array(&mut meta, "accessors")?[accessor]["extras"] = extras;
+                }
+                metadata::drop_ngon(&mut meta, binding.mesh, binding.primitive);
+            }
             primitive_json(&mut meta, binding)?.insert("indices".into(), json!(accessor));
             appends.try_reserve(1).map_err(|_| budget())?;
             appends.push(Append::Indices(current_indices));

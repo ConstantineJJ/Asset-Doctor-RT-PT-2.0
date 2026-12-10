@@ -7,8 +7,143 @@ use std::fmt;
 pub(crate) fn unsupported() -> AssetError {
     AssetError::new(
         ErrorCode::Unsupported,
-        "Changed export requires certified core metadata without opaque extras/extensions or unknown fields",
+        "Файл устроен так, что AD не может переписать его без потерь (нестандартные блоки GLB, разреженные или внешние данные геометрии). Изменения не записываются, исходный файл не тронут.",
     )
+}
+
+/// ADR-0073: a primitive extension kept on a changed primitive. The n-gon hint
+/// of FB_ngon_encoding is removed from it (the triangles stay exactly the ones
+/// shown); material variants map materials, not triangles.
+pub(crate) const NGON: &str = "FB_ngon_encoding";
+const PRIMITIVE_KEPT: [&str; 2] = [NGON, "KHR_materials_variants"];
+
+pub(crate) fn present(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// ADR-0071 (R7) / ADR-0073: a primitive whose triangles change keeps the
+/// rest of the file verbatim; refused only when its own metadata could point
+/// at triangles by number — primitive extras, an extension of its mesh, an
+/// unknown primitive extension or an extension of its index accessor.
+/// Returns the index accessor's extras for the new index accessor.
+pub(crate) fn changed_primitive(
+    meta: &Value,
+    mesh: usize,
+    primitive: usize,
+) -> AssetResult<Option<Value>> {
+    let refused = |what: String| {
+        AssetError::new(
+            ErrorCode::Unsupported,
+            format!(
+                "У этой детали в файле есть свои метаданные ({what}). Они могут ссылаться на треугольники по номеру, и правка их испортит, поэтому эта правка детали не выполняется. Исходный файл не тронут."
+            ),
+        )
+    };
+    let invalid = || AssetError::new(ErrorCode::InvalidFormat, "GLB metadata is inconsistent");
+    let mesh_entry = meta
+        .get("meshes")
+        .and_then(|m| m.get(mesh))
+        .ok_or_else(invalid)?;
+    if let Some(Value::Object(extensions)) = mesh_entry.get("extensions")
+        && let Some(name) = extensions.keys().next()
+    {
+        return Err(refused(format!("расширение меша {name}")));
+    }
+    let entry = mesh_entry
+        .get("primitives")
+        .and_then(|p| p.get(primitive))
+        .ok_or_else(invalid)?;
+    if present(entry.get("extras")) {
+        return Err(refused("extras примитива".into()));
+    }
+    match entry.get("extensions") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(extensions)) => {
+            if let Some(name) = extensions
+                .keys()
+                .find(|k| !PRIMITIVE_KEPT.contains(&k.as_str()))
+            {
+                return Err(refused(format!("расширение примитива {name}")));
+            }
+        }
+        Some(_) => return Err(refused("extensions примитива".into())),
+    }
+    let Some(old) = entry.get("indices") else {
+        return Ok(None);
+    };
+    let accessor = old
+        .as_u64()
+        .and_then(|i| meta.get("accessors")?.get(usize::try_from(i).ok()?))
+        .ok_or_else(invalid)?;
+    if let Some(Value::Object(extensions)) = accessor.get("extensions")
+        && let Some(name) = extensions.keys().next()
+    {
+        return Err(refused(format!("расширение индексов {name}")));
+    }
+    Ok(accessor.get("extras").filter(|v| !v.is_null()).cloned())
+}
+
+/// ADR-0073: the n-gon hint leaves a primitive whose triangles changed; the
+/// extension leaves extensionsUsed / extensionsRequired when no primitive
+/// uses it any more.
+pub(crate) fn drop_ngon(meta: &mut Value, mesh: usize, primitive: usize) {
+    let Some(entry) = meta
+        .get_mut("meshes")
+        .and_then(|m| m.get_mut(mesh))
+        .and_then(|m| m.get_mut("primitives"))
+        .and_then(|p| p.get_mut(primitive))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let empty = match entry.get_mut("extensions").and_then(Value::as_object_mut) {
+        Some(extensions) => {
+            if extensions.remove(NGON).is_none() {
+                return;
+            }
+            extensions.is_empty()
+        }
+        None => return,
+    };
+    if empty {
+        entry.remove("extensions");
+    }
+    let used = meta
+        .get("meshes")
+        .and_then(Value::as_array)
+        .is_some_and(|meshes| {
+            meshes.iter().any(|m| {
+                m.get("primitives")
+                    .and_then(Value::as_array)
+                    .is_some_and(|p| {
+                        p.iter()
+                            .any(|p| p.get("extensions").and_then(|e| e.get(NGON)).is_some())
+                    })
+            })
+        });
+    if used {
+        return;
+    }
+    let Some(root) = meta.as_object_mut() else {
+        return;
+    };
+    for key in ["extensionsUsed", "extensionsRequired"] {
+        let now_empty = match root.get_mut(key).and_then(Value::as_array_mut) {
+            Some(names) => {
+                names.retain(|n| n.as_str() != Some(NGON));
+                names.is_empty()
+            }
+            None => false,
+        };
+        if now_empty {
+            root.remove(key);
+        }
+    }
 }
 struct Context<'a> {
     nodes: usize,
@@ -122,122 +257,23 @@ pub(crate) fn parse(
     })
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Root,
-    Asset,
-    Buffer,
-    View,
-    Accessor,
-    Mesh,
-    Primitive,
-    Node,
-    Scene,
-    Material,
-    Pbr,
-    Info,
-    Normal,
-    Occlusion,
-    Texture,
-    Sampler,
-    Image,
-    Camera,
-    Perspective,
-    Orthographic,
-}
-fn keys(kind: Kind) -> &'static [&'static str] {
-    match kind {
-        Kind::Root => &[
-            "asset",
-            "scene",
-            "scenes",
-            "nodes",
-            "meshes",
-            "buffers",
-            "bufferViews",
-            "accessors",
-            "materials",
-            "textures",
-            "images",
-            "samplers",
-            "cameras",
-            "skins",
-            "animations",
-            "extensionsUsed",
-            "extensionsRequired",
-        ],
-        Kind::Asset => &["version", "minVersion", "generator", "copyright"],
-        Kind::Buffer => &["byteLength", "uri", "name"],
-        Kind::View => &[
-            "buffer",
-            "byteOffset",
-            "byteLength",
-            "byteStride",
-            "target",
-            "name",
-        ],
-        Kind::Accessor => &[
-            "bufferView",
-            "byteOffset",
-            "componentType",
-            "normalized",
-            "count",
-            "type",
-            "max",
-            "min",
-            "sparse",
-            "name",
-        ],
-        Kind::Mesh => &["primitives", "weights", "name"],
-        Kind::Primitive => &["attributes", "indices", "material", "mode", "targets"],
-        Kind::Node => &[
-            "camera",
-            "children",
-            "skin",
-            "matrix",
-            "mesh",
-            "rotation",
-            "scale",
-            "translation",
-            "weights",
-            "name",
-        ],
-        Kind::Scene => &["nodes", "name"],
-        Kind::Material => &[
-            "name",
-            "pbrMetallicRoughness",
-            "normalTexture",
-            "occlusionTexture",
-            "emissiveTexture",
-            "emissiveFactor",
-            "alphaMode",
-            "alphaCutoff",
-            "doubleSided",
-        ],
-        Kind::Pbr => &[
-            "baseColorFactor",
-            "baseColorTexture",
-            "metallicFactor",
-            "roughnessFactor",
-            "metallicRoughnessTexture",
-        ],
-        Kind::Info => &["index", "texCoord"],
-        Kind::Normal => &["index", "texCoord", "scale"],
-        Kind::Occlusion => &["index", "texCoord", "strength"],
-        Kind::Texture => &["sampler", "source", "name"],
-        Kind::Sampler => &["magFilter", "minFilter", "wrapS", "wrapT", "name"],
-        Kind::Image => &["uri", "mimeType", "bufferView", "name"],
-        Kind::Camera => &["orthographic", "perspective", "type", "name"],
-        Kind::Perspective => &["aspectRatio", "yfov", "zfar", "znear"],
-        Kind::Orthographic => &["xmag", "ymag", "zfar", "znear"],
-    }
-}
-fn check(value: &Value, kind: Kind, cancel: &Cancellation) -> AssetResult<()> {
-    cancel.check()?;
-    let object = value.as_object().ok_or_else(unsupported)?;
-    if matches!(kind, Kind::Accessor) {
-        // gltf-json deliberately leaves min/max untyped. They cannot be opaque
-        // containers in a changed export, even when viewing accepted the source.
+/// ADR-0073: accessor min / max must be typed numbers of the accessor's
+/// shape (gltf-json leaves them untyped); the rest of the file is kept as
+/// it is, so this is the one whole-file check a changed export adds.
+pub(crate) fn accessor_bounds(meta: &Value, cancel: &Cancellation) -> AssetResult<()> {
+    let Some(accessors) = meta.get("accessors") else {
+        return Ok(());
+    };
+    for (i, accessor) in accessors
+        .as_array()
+        .ok_or_else(unsupported)?
+        .iter()
+        .enumerate()
+    {
+        if i % 4096 == 0 {
+            cancel.check()?;
+        }
+        let object = accessor.as_object().ok_or_else(unsupported)?;
         let components = match object.get("type").and_then(Value::as_str) {
             Some("SCALAR") => 1,
             Some("VEC2") => 2,
@@ -275,71 +311,6 @@ fn check(value: &Value, kind: Kind, cancel: &Cancellation) -> AssetResult<()> {
             }
         }
     }
-    for (key, v) in object {
-        if key == "extras" {
-            if !v.is_null() {
-                return Err(unsupported());
-            }
-            continue;
-        }
-        if key == "extensions" {
-            if !v.as_object().is_some_and(Map::is_empty) {
-                return Err(unsupported());
-            }
-            continue;
-        }
-        if !keys(kind).contains(&key.as_str()) {
-            return Err(unsupported());
-        }
-        let child = match (kind, key.as_str()) {
-            (Kind::Root, "asset") => Some((Kind::Asset, false)),
-            (Kind::Root, "meshes") => Some((Kind::Mesh, true)),
-            (Kind::Root, "buffers") => Some((Kind::Buffer, true)),
-            (Kind::Root, "bufferViews") => Some((Kind::View, true)),
-            (Kind::Root, "accessors") => Some((Kind::Accessor, true)),
-            (Kind::Root, "nodes") => Some((Kind::Node, true)),
-            (Kind::Root, "scenes") => Some((Kind::Scene, true)),
-            (Kind::Root, "materials") => Some((Kind::Material, true)),
-            (Kind::Root, "textures") => Some((Kind::Texture, true)),
-            (Kind::Root, "samplers") => Some((Kind::Sampler, true)),
-            (Kind::Root, "images") => Some((Kind::Image, true)),
-            (Kind::Root, "cameras") => Some((Kind::Camera, true)),
-            (Kind::Mesh, "primitives") => Some((Kind::Primitive, true)),
-            (Kind::Material, "pbrMetallicRoughness") => Some((Kind::Pbr, false)),
-            (Kind::Material, "normalTexture") => Some((Kind::Normal, false)),
-            (Kind::Material, "occlusionTexture") => Some((Kind::Occlusion, false)),
-            (Kind::Material, "emissiveTexture")
-            | (Kind::Pbr, "baseColorTexture" | "metallicRoughnessTexture") => {
-                Some((Kind::Info, false))
-            }
-            (Kind::Camera, "perspective") => Some((Kind::Perspective, false)),
-            (Kind::Camera, "orthographic") => Some((Kind::Orthographic, false)),
-            (Kind::Root, "extensionsUsed" | "extensionsRequired" | "skins" | "animations")
-            | (Kind::Mesh | Kind::Node, "weights")
-            | (Kind::Primitive, "targets") => {
-                if !v.as_array().is_some_and(Vec::is_empty) {
-                    return Err(unsupported());
-                }
-                None
-            }
-            (Kind::Accessor, "sparse") => {
-                if !v.is_null() {
-                    return Err(unsupported());
-                }
-                None
-            }
-            _ => None,
-        };
-        if let Some((child, array)) = child {
-            if array {
-                for item in v.as_array().ok_or_else(unsupported)? {
-                    check(item, child, cancel)?;
-                }
-            } else {
-                check(v, child, cancel)?;
-            }
-        }
-    }
     Ok(())
 }
 /// ADR-0041 amendment: a placement-only export rewrites the root node
@@ -364,9 +335,6 @@ pub(crate) fn placement_only(value: &Value, cancel: &Cancellation) -> AssetResul
         return Err(unsupported());
     }
     Ok(())
-}
-pub(crate) fn core_only(value: &Value, cancel: &Cancellation) -> AssetResult<()> {
-    check(value, Kind::Root, cancel)
 }
 
 /// ADR-0071 (R8): every number of the source JSON keeps its exact value when
@@ -430,11 +398,19 @@ pub(crate) fn exact_number(token: &str) -> bool {
     let Ok(value) = token.parse::<f64>() else {
         return false;
     };
-    value.is_finite()
-        && matches!(
-            (decimal(token), decimal(&format!("{value:e}"))),
-            (Some(a), Some(b)) if a == b
-        )
+    let Some(source) = decimal(token).filter(|_| value.is_finite()) else {
+        return false;
+    };
+    if decimal(&format!("{value:e}")).as_ref() == Some(&source) {
+        return true;
+    }
+    // ADR-0073: a token of at most 17 significant digits that is its own
+    // f64 correctly rounded to that many digits carries nothing beyond the
+    // f64 — e.g. 2.9802322387695312e-08 (Python), which the writer spells
+    // 2.9802322387695313e-8 (the exact value ends in …3125, a tie).
+    let digits = source.1.len();
+    (1..=17).contains(&digits)
+        && decimal(&format!("{value:.*e}", digits - 1)).as_ref() == Some(&source)
 }
 /// Canonical decimal: sign, significant digits without leading or trailing
 /// zeros, and the power of ten of the last digit; zero has no digits.

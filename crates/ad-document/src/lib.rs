@@ -22,7 +22,7 @@ pub use joint_edit::JointEdit;
 pub use joint_fit::{FitConfidence, JointFit};
 pub use material::MaterialKey;
 pub use morph::{MorphPreview, MorphPrimitive, MorphTarget, Morphs, WeightTrack};
-pub use node_edits::{NodeEdits, NodeOp};
+pub use node_edits::{Motion, NodeEdits, NodeOp};
 pub use placement::Placement;
 pub use skin::{Influence, Rig, RigInspection, Skin, SkinReport};
 pub use skin_animation::{

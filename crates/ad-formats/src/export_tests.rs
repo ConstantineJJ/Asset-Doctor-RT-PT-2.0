@@ -223,6 +223,9 @@ fn implicit_indices_inactive_primitives_and_multiple_scenes_preserve_source_bind
     assert_eq!(gltf::Gltf::from_slice(v.bytes()).unwrap().scenes().len(), 2);
 }
 
+/// ADR-0073: file extras and unknown members survive a changed export
+/// verbatim; an extension of the changed mesh (it could name triangles) and
+/// an unknown GLB chunk still block it.
 #[test]
 fn opaque_metadata_and_unknown_chunks_copy_exactly_but_block_changed_output() {
     for what in 0..4 {
@@ -248,7 +251,20 @@ fn opaque_metadata_and_unknown_chunks_copy_exactly_but_block_changed_output() {
         let mut d = fixture(&source);
         assert_eq!(&**export(&d).unwrap().bytes(), source.as_slice());
         remove(&mut d, 0);
-        assert!(matches!(export(&d),Err(e) if e.code==ErrorCode::Unsupported));
+        let exported = export(&d);
+        if matches!(what, 1 | 3) {
+            assert!(matches!(exported, Err(e) if e.code == ErrorCode::Unsupported));
+            continue;
+        }
+        let out = exported.unwrap();
+        let out = out.bytes();
+        let n = u32::from_le_bytes(out[12..16].try_into().unwrap()) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&out[20..20 + n]).unwrap();
+        match what {
+            0 => assert_eq!(json["extras"], serde_json::json!({"author":"retained"})),
+            2 => assert_eq!(json["ownerCustomField"], serde_json::json!({"data":17})),
+            _ => {}
+        }
     }
 }
 
@@ -438,7 +454,8 @@ fn preflight_refuses_unsupported_changed_export_before_apply_and_agrees_with_exp
         assert_eq!(d.revision(), 0, "preflight never mutates");
         remove(&mut d, 0);
         let exported = export(&d);
-        if what == 4 {
+        // ADR-0073: root extras (0) and unknown members (2) are kept.
+        if matches!(what, 0 | 2 | 4) {
             verdict.unwrap();
             exported.unwrap();
         } else {
@@ -589,7 +606,7 @@ fn placement_export_writes_root_transforms_in_their_own_form() {
 
 /// ADR-0041 amendment: a placement-only export keeps extras, extensions and
 /// unknown members verbatim, writes a turned root rotation and proves the
-/// reimport; changing geometry of such a file stays refused.
+/// reimport; ADR-0073: a geometry change of such a file keeps them too.
 #[test]
 fn placement_export_keeps_opaque_metadata_and_writes_rotation() {
     use ad_document::Placement;
@@ -667,10 +684,19 @@ fn placement_export_keeps_opaque_metadata_and_writes_rotation() {
     }
     let empty = serde_json::json!({"nodes": [], "animations": [], "skins": []});
     crate::metadata::placement_only(&empty, &c).unwrap();
-    // A geometry change of the same file still needs certified metadata.
+    // ADR-0073: a geometry change of the same file keeps them as well.
     let mut changed = fixture(&source);
     remove(&mut changed, 0);
-    assert!(export(&changed).is_err());
+    let out = export(&changed).unwrap();
+    let out = out.bytes();
+    let n = u32::from_le_bytes(out[12..16].try_into().unwrap()) as usize;
+    let json: serde_json::Value = serde_json::from_slice(&out[20..20 + n]).unwrap();
+    assert_eq!(
+        json["nodes"][0]["extensions"],
+        serde_json::json!({"EXT_custom":{"a":1}})
+    );
+    assert_eq!(json["extensionsUsed"], serde_json::json!(["EXT_custom"]));
+    assert_eq!(json["unknownTopLevel"], serde_json::json!([1, 2]));
 }
 
 /// ADR-0048: a moved child is written as a matrix, a deleted node leaves the
@@ -894,4 +920,81 @@ fn detaching_a_child_of_a_shared_parent_is_refused_during_edit_preflight() {
     let err = preflight_changed_export(&view, export_limits, import_limits, &c).unwrap_err();
     assert_eq!(err.code, ErrorCode::Unsupported);
     assert!(doc.node_edits().is_empty());
+}
+
+/// ADR-0073: a Blender / Tripo style file — a material extension, node
+/// extras and FB_ngon_encoding on every primitive. A triangle repair keeps
+/// the material extension and the extras, drops the n-gon hint only from the
+/// changed primitive and leaves extensionsUsed when no primitive uses it.
+#[test]
+fn a_repair_keeps_material_extensions_and_drops_the_ngon_hint_of_the_changed_primitive() {
+    let (mut j, b) = tiny();
+    let ngon = serde_json::json!({"FB_ngon_encoding": {}});
+    j["meshes"] = serde_json::json!([
+        {"primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0,"extensions":ngon}]},
+        {"primitives":[{"attributes":{"POSITION":0},"indices":1,"extensions":ngon}]}
+    ]);
+    j["nodes"] = serde_json::json!([{"mesh":0,"extras":{"tripo":1}},{"mesh":1}]);
+    j["scenes"] = serde_json::json!([{"nodes":[0,1]}]);
+    j["materials"] = serde_json::json!([
+        {"extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":2.975_000_083_446_502_7}}}
+    ]);
+    j["extensionsUsed"] =
+        serde_json::json!(["KHR_materials_emissive_strength", "FB_ngon_encoding"]);
+    let source = bytes(j, b);
+    let json_of = |glb: &VerifiedGlb| -> serde_json::Value {
+        let out = glb.bytes();
+        let n = u32::from_le_bytes(out[12..16].try_into().unwrap()) as usize;
+        serde_json::from_slice(&out[20..20 + n]).unwrap()
+    };
+    let mut d = fixture(&source);
+    remove(&mut d, 0);
+    let json = json_of(&export(&d).unwrap());
+    let first = &json["meshes"][0]["primitives"][0];
+    assert!(first.get("extensions").is_none(), "{first}");
+    assert_eq!(json["meshes"][1]["primitives"][0]["extensions"], ngon);
+    assert_eq!(
+        json["extensionsUsed"],
+        serde_json::json!(["KHR_materials_emissive_strength", "FB_ngon_encoding"])
+    );
+    assert_eq!(json["nodes"][0]["extras"], serde_json::json!({"tripo":1}));
+    assert_eq!(
+        json["materials"][0]["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"]
+            .as_f64(),
+        Some(2.975_000_083_446_502_7)
+    );
+    remove(&mut d, 1);
+    let json = json_of(&export(&d).unwrap());
+    assert!(
+        json["meshes"][1]["primitives"][0]
+            .get("extensions")
+            .is_none()
+    );
+    assert_eq!(
+        json["extensionsUsed"],
+        serde_json::json!(["KHR_materials_emissive_strength"])
+    );
+}
+
+/// ADR-0073: an unknown extension of the changed primitive could number its
+/// triangles — the repair is refused before «Применить», naming it.
+#[test]
+fn an_unknown_primitive_extension_refuses_the_repair_by_name() {
+    let (mut j, b) = tiny();
+    j["meshes"][0]["primitives"][0]["extensions"] = serde_json::json!({"OWNER_faces": {"n": 2}});
+    j["extensionsUsed"] = serde_json::json!(["OWNER_faces"]);
+    let mut d = fixture(&bytes(j, b));
+    let c = Cancellation::default();
+    let l = ImportLimits::default();
+    let plan = d
+        .prepare_triangle_removal(d.tag(), MeshId(0), &[0], l, &c)
+        .unwrap();
+    let view = d
+        .candidate_view(plan.candidate(&d, &c).unwrap(), &c)
+        .unwrap();
+    let error = preflight_changed_export(&view, ExportLimits::default(), l, &c).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unsupported);
+    assert!(error.message.contains("OWNER_faces"), "{}", error.message);
+    remove(&mut d, 0);
+    assert!(export(&d).is_err());
 }

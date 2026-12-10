@@ -82,6 +82,9 @@ pub(crate) struct Skeleton {
     pub restructured: bool,
     /// Nodes with a new rest transform.
     pub rested: BTreeSet<usize>,
+    /// ADR-0074: object edits; a keyed move takes the moved nodes' own
+    /// object edits into their rest transforms.
+    pub edits: crate::NodeEdits,
 }
 
 impl Skeleton {
@@ -92,7 +95,7 @@ impl Skeleton {
             self.rig.as_ref(),
             self.bases.len(),
             self.renamed.len(),
-        )
+        ) + self.edits.bytes()
     }
 }
 
@@ -120,6 +123,24 @@ fn skeleton_bytes(
             + rig.node_skins.len() * 16
     });
     nodes + skins + bases * 48 + renamed * 32
+}
+
+/// An inverse bind computed from affine matrices is affine; float error
+/// leaves its bottom row near (0, 0, 0, 1), which the file and the import
+/// require exactly (owner 2026-12-09: rest moves of 23 of 78 joints of a
+/// Tripo robot were refused on read-back).
+fn affine(mut m: glam::Mat4) -> glam::Mat4 {
+    m.x_axis.w = 0.;
+    m.y_axis.w = 0.;
+    m.z_axis.w = 0.;
+    m.w_axis.w = 1.;
+    m
+}
+
+/// RIG-03: the inverse bind of a joint whose rest world moved from `old`
+/// to `new`, so the mesh stays where it was at rest.
+fn rebound(new: glam::Mat4, old: glam::Mat4, bind: glam::Mat4) -> glam::Mat4 {
+    affine(new.inverse() * old * bind)
 }
 
 fn refused(message: &str) -> AssetError {
@@ -218,7 +239,7 @@ impl AssetDocument {
                     }
                     report.unused_joints.push(skin.joints.len());
                     skin.joints.push(NodeId(index));
-                    skin.inverse_bind.push(bind.to_cols_array_2d());
+                    skin.inverse_bind.push(affine(bind).to_cols_array_2d());
                     joined = true;
                 }
                 if !joined {
@@ -263,6 +284,7 @@ impl AssetDocument {
                         clips,
                         restructured: false,
                         rested: BTreeSet::new(),
+                        edits: self.node_edits.clone(),
                     }),
                 );
             }
@@ -322,6 +344,97 @@ impl AssetDocument {
                 clips,
                 restructured,
                 rested,
+                edits: self.node_edits.clone(),
+            }),
+        )
+    }
+
+    /// ADR-0074: move nodes whose transform a clip drives (or a skeleton's
+    /// root joint) to new rest locals; every key of their translation,
+    /// rotation and scale channels takes the same parent-space move, so the
+    /// clips play at the new place. Inverse binds stay: a moved root joint
+    /// carries its skin with it. One Undo step (the skeleton alternate).
+    pub(crate) fn prepare_keyed_move(
+        &self,
+        expected: DocumentTag,
+        moves: &[(NodeId, glam::Mat4)],
+        cancel: &Cancellation,
+    ) -> AssetResult<PreparedRemoval> {
+        use crate::skin_animation::Similarity;
+        self.verify_tag(expected, cancel)?;
+        let mut nodes = self.parts.nodes.clone();
+        let mut bases = self.animation_bases.clone();
+        let mut clips = self.copy_clip_list(0)?;
+        let mut rested = self.rested.clone();
+        let mut edits = self.node_edits.clone();
+        let mut moved = false;
+        let mut seen = BTreeSet::new();
+        for &(node, local) in moves {
+            cancel.check()?;
+            if node.0 >= nodes.len() || !seen.insert(node.0) {
+                return Err(refused("Неверный список перемещаемых объектов"));
+            }
+            let keyed = clips
+                .iter()
+                .any(|clip| clip.tracks().iter().any(|t| t.node() == node));
+            let next = if keyed {
+                if edits.locals.contains_key(&node.0) {
+                    return Err(refused(
+                        "У этого объекта уже есть отдельная правка положения; отмените её, затем двигайте объект с анимацией.",
+                    ));
+                }
+                let Some(base) = bases[node.0] else {
+                    return Err(refused(
+                        "У этого объекта матричная трансформация — с анимацией его здесь не сдвинуть.",
+                    ));
+                };
+                let by = Similarity::of(local * base.matrix().inverse()).ok_or_else(|| {
+                    refused(
+                        "Объект с анимацией двигается, поворачивается и масштабируется только равномерно (без растяжения по осям), иначе ключи клипа не сохранить точно.",
+                    )
+                })?;
+                let next = by.apply(base);
+                for clip in clips.iter_mut() {
+                    if clip.tracks().iter().any(|t| t.node() == node) {
+                        *clip = Arc::new(clip.moved(node, next, &by));
+                    }
+                }
+                next
+            } else {
+                // No keys: the new local itself, as translation, rotation and
+                // scale (its own object edit, if any, is taken in).
+                if !crate::NodeEdits::valid_local(local.to_cols_array_2d()) {
+                    return Err(refused(
+                        "Новое положение объекта нельзя записать (сдвиг осей или неверный масштаб).",
+                    ));
+                }
+                edits.locals.remove(&node.0);
+                let (scale, rotation, translation) = local.to_scale_rotation_translation();
+                Transform {
+                    translation: translation.to_array(),
+                    rotation: rotation.normalize().to_array(),
+                    scale: scale.to_array(),
+                }
+            };
+            nodes[node.0].local = next.matrix().to_cols_array_2d();
+            bases[node.0] = Some(next);
+            rested.insert(node.0);
+            moved = true;
+        }
+        if !moved {
+            return self.skeleton_plan(expected, None);
+        }
+        self.skeleton_plan(
+            expected,
+            Some(Skeleton {
+                nodes,
+                rig: self.rig.clone(),
+                bases,
+                renamed: self.renamed.clone(),
+                clips,
+                restructured: true,
+                rested,
+                edits,
             }),
         )
     }
@@ -372,7 +485,7 @@ impl AssetDocument {
             self.rig.as_ref(),
             self.animation_bases.len(),
             self.renamed.len(),
-        )
+        ) + self.node_edits.bytes()
     }
 
     /// Swaps the skeleton state (publication and Undo/Redo).
@@ -384,6 +497,7 @@ impl AssetDocument {
         std::mem::swap(&mut self.animation_clips, &mut skeleton.clips);
         std::mem::swap(&mut self.restructured, &mut skeleton.restructured);
         std::mem::swap(&mut self.rested, &mut skeleton.rested);
+        std::mem::swap(&mut self.node_edits, &mut skeleton.edits);
     }
     /// Nodes whose rest transform changed since opening.
     pub fn rested_nodes(&self) -> &BTreeSet<usize> {
@@ -710,7 +824,11 @@ fn rest_joint(
                 continue;
             };
             let new = world(nodes, joint.0);
-            let bind = new.inverse() * *old * Mat4::from_cols_array_2d(&skin.inverse_bind[slot]);
+            let bind = rebound(
+                new,
+                *old,
+                Mat4::from_cols_array_2d(&skin.inverse_bind[slot]),
+            );
             if !bind.is_finite() || bind.determinant() == 0. {
                 return Err(refused("Перепривязка дала вырожденную матрицу"));
             }
@@ -929,4 +1047,36 @@ pub(crate) fn valid_skeleton(document: &AssetDocument, skeleton: &Skeleton) -> A
         return Err(bad());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rebind_tests {
+    use super::*;
+    /// Owner 2026-12-09: a Tripo robot's root (a near half turn with the
+    /// axes swapped) moved 1 cm at rest; the rebind's bottom row must stay
+    /// exactly (0, 0, 0, 1) — the file and the import require it.
+    #[test]
+    fn a_rebind_keeps_the_bottom_row_exact() {
+        // Rest world and inverse bind of the robot's L_Thigh (from the file).
+        let old = glam::Mat4::from_cols_array_2d(&[
+            [0.017_576_016, -0.014_713_819, 0.999_737_1, 0.],
+            [0.175_764_86, -0.984_275_94, -0.017_575_99, 0.],
+            [0.984_275_76, 0.176_026_58, -0.014_713_237, 0.],
+            [0.044_899_683, 0.489_995_03, -0.001_952_029_5, 1.],
+        ]);
+        let bind = glam::Mat4::from_cols_array_2d(&[
+            [0.017_576_298, 0.175_764_8, 0.984_275_16, -0.],
+            [-0.014_713_885, -0.984_274_74, 0.176_025_96, 0.],
+            [0.999_737_3, -0.017_576_417, -0.014_714_436, -0.],
+            [0.008_372_109, 0.474_363_9, -0.130_474_18, 1.],
+        ]);
+        let mut new = old;
+        new.w_axis.x += 0.01;
+        let m = rebound(new, old, bind);
+        assert_eq!(
+            [m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w],
+            [0., 0., 0., 1.]
+        );
+        assert!((new * m).abs_diff_eq(old * bind, 1e-5));
+    }
 }

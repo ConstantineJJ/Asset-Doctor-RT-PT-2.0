@@ -48,6 +48,10 @@ pub struct JointGizmo {
     /// The joint's local rotation and translation at `time` (no preview).
     pub rotation: [f32; 4],
     pub translation: [f32; 3],
+    /// ADR-0075 step 2: the Rig mode's rest-pose gizmo — arrows and planes
+    /// only; a release writes the joint's new rest position (RIG-03), not a
+    /// key.
+    pub rest: bool,
 }
 
 /// Builds the gizmo of a joint whose world matrix is `world` and parent
@@ -150,6 +154,7 @@ pub fn build(
         parent_inverse: parent.inverse().to_cols_array_2d(),
         rotation,
         translation,
+        rest: false,
     })
 }
 

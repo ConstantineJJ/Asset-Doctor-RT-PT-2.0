@@ -1,6 +1,6 @@
 //! ADR-0068 Multi Compare interface: the mode buttons, ten coloured slots
 //! under the top bar, the bottom block and the Basic «Compare» button.
-use super::{Actions, ViewerUi};
+use super::{Actions, Mode, ViewerUi};
 use crate::compare::{Arrangement, SLOT_COLORS, SLOTS, SubMode, View};
 use crate::diagnostic_ui::triangle;
 use crate::hint::Hint;
@@ -16,36 +16,51 @@ const CLIP_BUTTON: f32 = 20.;
 const CELL_BUTTON: f32 = 18.;
 
 impl ViewerUi {
-    /// Two icon buttons in the top bar: «Basic» and «Multi Compare».
+    /// ADR-0075: four mode buttons in the top bar — Basic, Rig, Animation,
+    /// Multi Compare (keys 1…4).
     pub(super) fn mode_buttons(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
-        let compare = self.compare.is_some();
-        for (icon, to_compare, hint) in [
-            (Icon::Basic, false, "Basic — обычный редактор · Enter"),
+        let current = self.mode();
+        for (mode, icon, hint) in [
             (
+                Mode::Basic,
+                Icon::Basic,
+                "Basic — анализ, ремонт, объекты · 1",
+            ),
+            (
+                Mode::Rig,
+                Icon::Skeleton,
+                "Rig — суставы, скин, подгонка · 2",
+            ),
+            (
+                Mode::Animation,
+                Icon::AnimationTimeline,
+                "Animation — клипы, ключи, таймлайн · 3",
+            ),
+            (
+                Mode::Compare,
                 Icon::Compare,
-                true,
-                "Multi Compare — сравнение до 10 моделей · Enter",
+                "Multi Compare — сравнение до 10 моделей · 4 или Enter",
             ),
         ] {
-            let selected = compare == to_compare;
+            let selected = current == mode;
             // Owner 2026-12-09: with «авто-Compare» off the Compare icon is
             // black and white (the mode still opens with a click).
-            let image = if to_compare && !self.auto_compare {
-                self.icons.image_grey(icon, 40.)
+            let image = if mode == Mode::Compare && !self.auto_compare {
+                self.icons.image_grey(icon, 34.)
             } else {
-                self.icons.image(icon, 40.)
+                self.icons.image(icon, 34.)
             };
             let button = match image {
                 Some(image) => egui::Button::image(image),
-                None => egui::Button::new(if to_compare { "Compare" } else { "Basic" }),
+                None => egui::Button::new(mode.label()),
             };
             let response = ui
-                .add(button.selected(selected).min_size(egui::vec2(48., 48.)))
+                .add(button.selected(selected).min_size(egui::vec2(42., 42.)))
                 .hint(hint);
             #[cfg(test)]
-            self.mode_rects.push((to_compare, response.rect));
+            self.mode_rects.push((mode, response.rect));
             if response.clicked() && !selected {
-                actions.compare_mode = Some(to_compare);
+                actions.mode = Some(mode);
             }
         }
         // Owner 2026-12-09: «авто-Compare» — a model dropped or opened while
