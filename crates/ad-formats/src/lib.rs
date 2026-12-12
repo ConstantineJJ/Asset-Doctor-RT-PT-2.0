@@ -31,6 +31,8 @@ mod export_tests;
 #[cfg(test)]
 mod export_vertex_tests;
 #[cfg(test)]
+mod hostile_tests;
+#[cfg(test)]
 mod index_metadata_tests;
 mod morph;
 #[cfg(test)]

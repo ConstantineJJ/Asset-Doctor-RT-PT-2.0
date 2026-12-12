@@ -4609,6 +4609,122 @@ FORMAT=32-bit_rle_rgbe
         click(&mut ui, None, rect, size);
         assert!(ui.previous_crash.is_none());
     }
+    /// ADR-0076 P9.5: a skeleton of 2000 joints in one chain, its deepest
+    /// joint selected (the Rig tree opens the path to it) — drawn on a
+    /// test thread's ordinary stack without running out of it.
+    #[test]
+    fn a_very_deep_skeleton_draws_without_running_out_of_stack() {
+        use serde_json::json;
+        let joints = 2000usize;
+        let mut bin = Vec::new();
+        for v in [0f32, 0., 0., 1., 0., 0., 0., 1., 0.] {
+            bin.extend(v.to_le_bytes());
+        }
+        for i in [0u16, 1, 2] {
+            bin.extend(i.to_le_bytes());
+        }
+        bin.extend([0, 0]);
+        let joints_at = bin.len();
+        for _ in 0..3 {
+            bin.extend([0u8, 0, 0, 0]);
+        }
+        let weights_at = bin.len();
+        for _ in 0..3 {
+            for w in [1f32, 0., 0., 0.] {
+                bin.extend(w.to_le_bytes());
+            }
+        }
+        let binds_at = bin.len();
+        for _ in 0..joints {
+            for v in [
+                1f32, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ] {
+                bin.extend(v.to_le_bytes());
+            }
+        }
+        // Node 0 holds the mesh; nodes 1..=joints are a chain of joints.
+        let mut nodes = vec![json!({"mesh": 0, "skin": 0})];
+        for j in 0..joints {
+            let mut node = json!({"name": format!("J{j}"), "translation": [0, 0.01, 0]});
+            if j + 1 < joints {
+                node["children"] = json!([j + 2]);
+            }
+            nodes.push(node);
+        }
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 6},
+                {"buffer": 0, "byteOffset": joints_at, "byteLength": 12},
+                {"buffer": 0, "byteOffset": weights_at, "byteLength": 48},
+                {"buffer": 0, "byteOffset": binds_at, "byteLength": joints * 64}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]},
+                {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4"},
+                {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": 4, "componentType": 5126, "count": joints, "type": "MAT4"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3}, "indices": 1}]}],
+            "skins": [{"joints": (1..=joints).collect::<Vec<_>>(), "inverseBindMatrices": 4}],
+            "nodes": nodes,
+            "scenes": [{"nodes": [0, 1]}],
+            "scene": 0
+        });
+        let mut text = serde_json::to_vec(&doc).unwrap();
+        while !text.len().is_multiple_of(4) {
+            text.push(b' ');
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let mut glb = Vec::new();
+        for word in [
+            0x46546c67u32,
+            2,
+            (28 + text.len() + bin.len()) as u32,
+            text.len() as u32,
+            0x4e4f534a,
+        ] {
+            glb.extend(word.to_le_bytes());
+        }
+        glb.extend(text);
+        glb.extend((bin.len() as u32).to_le_bytes());
+        glb.extend(0x004e4942u32.to_le_bytes());
+        glb.extend(bin);
+        let path =
+            std::env::temp_dir().join(format!("ad-deep-skeleton-{}.glb", std::process::id()));
+        std::fs::write(&path, &glb).unwrap();
+        let asset = crate::imports::prepare(&crate::worker::Request {
+            ticket: 1,
+            input: path.clone(),
+            cancel: ad_document::Cancellation::default(),
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let document = asset.document();
+        assert_eq!(document.rig().unwrap().skins[0].joints.len(), joints);
+        let mut ui = ViewerUi {
+            work: Mode::Rig,
+            show_skeleton: true,
+            ..Default::default()
+        };
+        let deepest = ad_document::NodeId(joints);
+        ui.context.data_mut(|d| {
+            d.insert_temp(skeleton_ui::joint_id(document.id().0), deepest);
+        });
+        warm(&mut ui, Some(&asset), (1600., 1000.));
+        let (out, _, _) = ui.layout(raw(1600., 1000.), Some(&asset), false);
+        let text = format!("{:?}", out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(
+            text.contains(&format!("J{}", joints - 1)),
+            "the deepest joint is listed"
+        );
+    }
     #[test]
     fn lamp_gizmo_captures_the_pointer_and_reports_drags() {
         let mut ui = ViewerUi::default();

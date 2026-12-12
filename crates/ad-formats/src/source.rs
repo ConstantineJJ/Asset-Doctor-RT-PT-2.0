@@ -173,6 +173,15 @@ pub(crate) fn parse<'a>(
         {
             return Err(invalid("Animation channel references a missing sampler"));
         }
+        // ADR-0076 P9.5: gltf 1.4.1 looks the target node up unchecked
+        // (a panic) before its validation reports it.
+        if animation
+            .channels
+            .iter()
+            .any(|channel| channel.target.node.value() >= root.nodes.len())
+        {
+            return Err(invalid("Animation channel targets a missing node"));
+        }
     }
     let doc = gltf::Document::from_json(root)
         .map_err(|e| invalid(&format!("glTF validation failed: {e}")))?;
