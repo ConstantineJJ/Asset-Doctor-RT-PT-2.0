@@ -43,6 +43,7 @@ mod skybox_library;
 mod ui_model;
 mod updates;
 mod viewer_ui;
+mod window_fit;
 mod worker;
 
 use ad_document::{Cancellation, DocumentId, ErrorCode, MeshId};
@@ -99,6 +100,8 @@ fn icon() -> GpuResult<Icon> {
 enum SmokeStage {
     Initial,
     Resizing(u64),
+    /// ADR-0076 P9.6: the window was sent to another place (`--smoke-move-to`).
+    Moving(u64, Instant),
     Minimizing(Instant),
     Restoring(u64),
     Closing,
@@ -332,6 +335,11 @@ struct App {
     /// ADR-0075 smoke: Animation plays, Rig and Basic show the rest pose
     /// and keep the clip, Animation plays again.
     smoke_modes: bool,
+    /// ADR-0076 P9.6 smoke: move the window here (outer position, physical
+    /// pixels) after the resize step — onto a monitor of another scale.
+    smoke_move: Option<(i32, i32)>,
+    /// ADR-0076 P9.6: scale changes seen (a monitor of another scale).
+    scale_changes: u32,
     modes_smoke: Option<u8>,
     /// ADR-0076 P9.2 smoke: a main-thread panic after the first frames.
     smoke_crash: bool,
@@ -612,30 +620,61 @@ impl App {
     }
 
     fn create(&mut self, event_loop: &ActiveEventLoop) -> GpuResult<()> {
+        // ADR-0076 P9.1/P9.6: the window comes back where it was closed, on a
+        // monitor that is still there, at that monitor's scale and inside it;
+        // the first window is 1200 × 760 logical pixels.
+        let monitors: Vec<_> = event_loop.available_monitors().collect();
+        let screens: Vec<window_fit::Screen> = monitors
+            .iter()
+            .map(|monitor| {
+                let (at, size) = (monitor.position(), monitor.size());
+                window_fit::Screen {
+                    x: at.x,
+                    y: at.y,
+                    width: size.width,
+                    height: size.height,
+                    scale: monitor.scale_factor(),
+                }
+            })
+            .collect();
+        let primary = event_loop
+            .primary_monitor()
+            .and_then(|p| monitors.iter().position(|m| *m == p));
+        let place = self.ui.window_place.filter(viewer_ui::WindowPlace::valid);
+        let fitted = window_fit::fit(place, &screens, primary);
         let mut attributes = Window::default_attributes()
             .with_title(format!("{APP_TITLE} | GLB viewer prototype"))
-            .with_inner_size(PhysicalSize::new(1200, 760))
-            .with_min_inner_size(PhysicalSize::new(320, 240))
+            .with_inner_size(PhysicalSize::new(fitted.width, fitted.height))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(
+                window_fit::MIN_LOGICAL.0,
+                window_fit::MIN_LOGICAL.1,
+            ))
+            .with_maximized(fitted.maximized)
             .with_window_icon(Some(icon()?));
-        // ADR-0076 P9.1: the window comes back where it was closed; its
-        // place only when that point is on a monitor that is still there.
-        if let Some(place) = self.ui.window_place.filter(viewer_ui::WindowPlace::valid) {
-            attributes = attributes
-                .with_inner_size(PhysicalSize::new(place.width, place.height))
-                .with_maximized(place.maximized);
-            let corner = (place.x + 40, place.y + 20);
-            let shown = event_loop.available_monitors().any(|monitor| {
-                let (at, size) = (monitor.position(), monitor.size());
-                (at.x..at.x + size.width as i32).contains(&corner.0)
-                    && (at.y..at.y + size.height as i32).contains(&corner.1)
-            });
-            if shown {
-                attributes =
-                    attributes.with_position(winit::dpi::PhysicalPosition::new(place.x, place.y));
-            }
+        if let Some((x, y)) = fitted.position {
+            attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+        eprintln!(
+            "monitors count={} primary={primary:?} screens={}",
+            screens.len(),
+            screens
+                .iter()
+                .map(|s| format!("{}x{}@{},{}x{}", s.width, s.height, s.x, s.y, s.scale))
+                .collect::<Vec<_>>()
+                .join(";")
+        );
+        if let Some(place) = place {
             eprintln!(
-                "window_place restored={}x{} at={},{} on_monitor={shown} maximized={}",
-                place.width, place.height, place.x, place.y, place.maximized
+                "window_place restored={}x{} at={},{} on_monitor={} maximized={} rescaled={} clamped={} placed={:?}",
+                fitted.width,
+                fitted.height,
+                place.x,
+                place.y,
+                fitted.position.is_some(),
+                place.maximized,
+                fitted.rescaled,
+                fitted.clamped,
+                fitted.position
             );
         }
         let window = Arc::new(event_loop.create_window(attributes)?);
@@ -4502,8 +4541,10 @@ impl App {
             width: 1200,
             height: 760,
             maximized,
+            scale_percent: 0,
         });
         place.maximized = maximized;
+        place.scale_percent = (window.scale_factor() * 100.).round().clamp(50., 800.) as u16;
         if !maximized {
             let size = window.inner_size();
             if let Ok(at) = window.outer_position() {
@@ -6612,6 +6653,35 @@ impl App {
                     *stage = SmokeStage::Resizing(frames);
                     eprintln!("smoke_request_resize");
                 }
+                SmokeStage::Resizing(before)
+                    if self.saw_resize && frames >= *before + 5 && self.smoke_move.is_some() =>
+                {
+                    let (x, y) = self.smoke_move.take().expect("checked");
+                    eprintln!(
+                        "smoke_request_move to={x},{y} scale={}",
+                        window.scale_factor()
+                    );
+                    window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                    *stage = SmokeStage::Moving(frames, Instant::now());
+                }
+                SmokeStage::Moving(before, at)
+                    if frames >= *before + 5
+                        && (self.scale_changes > 0 || at.elapsed() > Duration::from_secs(3)) =>
+                {
+                    let size = window.inner_size();
+                    eprintln!(
+                        "move_smoke scale={} changes={} pixels_per_point={} ui_scale={} size={}x{}",
+                        window.scale_factor(),
+                        self.scale_changes,
+                        self.ui.context.pixels_per_point(),
+                        self.ui.ui_scale,
+                        size.width,
+                        size.height
+                    );
+                    window.set_minimized(true);
+                    *stage = SmokeStage::Minimizing(Instant::now());
+                    eprintln!("smoke_request_minimize");
+                }
                 SmokeStage::Resizing(before) if self.saw_resize && frames >= *before + 5 => {
                     window.set_minimized(true);
                     *stage = SmokeStage::Minimizing(Instant::now());
@@ -6968,6 +7038,16 @@ impl ApplicationHandler for App {
                 self.remember_window_place();
                 Ok(())
             }
+            // ADR-0076 P9.6: a monitor of another scale (or a changed
+            // Windows scale). egui takes the new scale from this event; the
+            // size Windows proposes arrives as `Resized` and rebuilds the
+            // swapchain there.
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale_changes += 1;
+                eprintln!("scale_changed to={scale_factor}");
+                self.remember_window_place();
+                Ok(())
+            }
             WindowEvent::CloseRequested => {
                 self.remember_window_place();
                 eprintln!("native_close_requested");
@@ -7101,6 +7181,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_edit = false;
     let mut smoke_morph = false;
     let mut smoke_modes = false;
+    let mut smoke_move = None;
     let mut smoke_crash = false;
     let mut smoke_recover = false;
     let mut vsync_arg = None;
@@ -7284,6 +7365,18 @@ fn run() -> GpuResult<()> {
             "--smoke-edit" => smoke_edit = true,
             "--smoke-morph" => smoke_morph = true,
             "--smoke-modes" => smoke_modes = true,
+            "--smoke-move-to" => {
+                let value = args.next().ok_or("--smoke-move-to needs X,Y")?;
+                let (x, y) = value.split_once(',').ok_or("--smoke-move-to needs X,Y")?;
+                smoke_move = Some((
+                    x.trim()
+                        .parse::<i32>()
+                        .map_err(|_| "--smoke-move-to needs X,Y")?,
+                    y.trim()
+                        .parse::<i32>()
+                        .map_err(|_| "--smoke-move-to needs X,Y")?,
+                ));
+            }
             // ADR-0076 P9.1: graphics choices for one run (not saved).
             "--vsync" => {
                 let value = args.next().ok_or("--vsync needs on or off")?;
@@ -7686,6 +7779,8 @@ fn run() -> GpuResult<()> {
         smoke_morph,
         morph_smoke: None,
         smoke_modes,
+        smoke_move,
+        scale_changes: 0,
         modes_smoke: None,
         smoke_crash,
         session,

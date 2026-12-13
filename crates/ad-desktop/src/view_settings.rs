@@ -82,7 +82,7 @@ impl ViewerUi {
             // ADR-0076 P9.1: the window's place and size at close.
             "window_place": self.window_place.map(|p| json!({
                 "x": p.x, "y": p.y, "width": p.width, "height": p.height,
-                "maximized": p.maximized,
+                "maximized": p.maximized, "scale_percent": p.scale_percent,
             })),
             // ADR-0076 P9.1: the card (at the next start) and vertical sync.
             "graphics": {
@@ -251,6 +251,13 @@ impl ViewerUi {
                         width: u32::try_from(int("width")?).ok()?,
                         height: u32::try_from(int("height")?).ok()?,
                         maximized: place.get("maximized").and_then(Value::as_bool)?,
+                        scale_percent: match place.get("scale_percent") {
+                            None | Some(Value::Null) => 0,
+                            Some(v) => v
+                                .as_u64()
+                                .filter(|v| (50..=800).contains(v))
+                                .map(|v| v as u16)?,
+                        },
                     };
                     p.valid().then_some(p)
                 };
@@ -512,6 +519,7 @@ mod tests {
             width: 2400,
             height: 1300,
             maximized: true,
+            scale_percent: 150,
         };
         let ui = ViewerUi {
             window_place: Some(place),
@@ -531,6 +539,26 @@ mod tests {
         assert!(
             warnings.iter().any(|w| w.contains("window_place")),
             "{warnings:?}"
+        );
+        // ADR-0076 P9.6: a P9.1 file without the scale reads as unknown (0);
+        // an impossible scale warns.
+        let mut old = ViewerUi::default();
+        let mut quiet = Vec::new();
+        old.apply_view_settings(
+            &json!({"version": 1, "window_place": {"x": 5, "y": 6, "width": 800, "height": 600, "maximized": false}}),
+            &mut quiet,
+        );
+        assert!(quiet.is_empty(), "{quiet:?}");
+        assert_eq!(old.window_place.map(|p| p.scale_percent), Some(0));
+        let mut odd = ViewerUi::default();
+        odd.apply_view_settings(
+            &json!({"version": 1, "window_place": {"x": 5, "y": 6, "width": 800, "height": 600, "maximized": false, "scale_percent": 9000}}),
+            &mut quiet,
+        );
+        assert_eq!(odd.window_place, None);
+        assert!(
+            quiet.iter().any(|w| w.contains("window_place")),
+            "{quiet:?}"
         );
     }
     /// ADR-0076 P9.1: the card choice and vertical sync are kept; a broken

@@ -110,6 +110,9 @@ pub struct WindowPlace {
     pub width: u32,
     pub height: u32,
     pub maximized: bool,
+    /// ADR-0076 P9.6: the monitor's scale in percent when it was saved
+    /// (0: unknown, a P9.1 file), so another scale keeps the logical size.
+    pub scale_percent: u16,
 }
 impl WindowPlace {
     /// Sizes the window accepts (the minimum is 320 × 240).
