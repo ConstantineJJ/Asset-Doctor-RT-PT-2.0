@@ -16,11 +16,13 @@ struct Tally {
     count: usize,
     samples: [[u32; 2]; 16],
     len: usize,
+    set: crate::SetDigest,
 }
 impl Tally {
     // Edges arrive in lexicographic order, once per unique source pair.
     fn observe(&mut self, pair: [u32; 2]) {
         self.count += 1;
+        self.set.add(crate::identity::edge_key(pair));
         if self.len < 16 {
             self.samples[self.len] = pair;
             self.len += 1;
@@ -35,6 +37,7 @@ impl Tally {
             mesh,
             count: self.count,
             samples: Samples::Edges(samples),
+            set: self.set,
             severity: if code == Code::BoundaryEdge {
                 Severity::Information
             } else {

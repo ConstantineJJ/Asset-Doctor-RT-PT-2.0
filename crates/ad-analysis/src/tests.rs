@@ -751,3 +751,49 @@ fn candidate_view_analysis_equals_analysis_after_a_real_commit() {
     assert_eq!(candidate.coverage, after.coverage);
     assert_ne!(candidate.findings, before.findings);
 }
+
+/// ADR-0079 (А2): every rule's set digest equals the digest of its full
+/// element list — edges by their vertex pair, components by their smallest
+/// vertex, vertices and triangles by ordinal.
+#[test]
+fn set_digests_match_the_full_element_lists_of_every_rule_kind() {
+    let doc = topology(&[&[0, 1, 2, 0, 1, 3, 0, 1, 4]]);
+    let report = analyze(&doc, Limits::default(), &Cancellation::default()).unwrap();
+    for finding in &report.findings {
+        let keys: Vec<u64> = match &finding.samples {
+            Samples::Edges(pairs) => pairs
+                .iter()
+                .map(|p| (u64::from(p[0].min(p[1])) << 32) | u64::from(p[0].max(p[1])))
+                .collect(),
+            Samples::Indices { indices, .. } | Samples::Uv { indices, .. } => {
+                indices.iter().map(|&i| u64::from(i)).collect()
+            }
+            Samples::Components(c) => c
+                .iter()
+                .map(|s| u64::from(s.representative_vertex))
+                .collect(),
+            Samples::MissingUv { .. } => Vec::new(),
+        };
+        if finding.count <= 16 && !matches!(finding.samples, Samples::MissingUv { .. }) {
+            assert_eq!(finding.set, SetDigest::of(keys), "{:?}", finding.code);
+            assert_eq!(
+                finding.set.count as usize, finding.count,
+                "{:?}",
+                finding.code
+            );
+        }
+    }
+    // Two separate triangles: two components, named by vertices 0 and 3.
+    let doc = from_primitives(vec![primitive(
+        vec![[0.; 3]; 6],
+        false,
+        vec![0, 1, 2, 3, 4, 5],
+    )]);
+    let report = analyze(&doc, Limits::default(), &Cancellation::default()).unwrap();
+    let components = report
+        .findings
+        .iter()
+        .find(|f| f.code == Code::DisconnectedComponents)
+        .unwrap();
+    assert_eq!(components.set, SetDigest::of([0, 3]));
+}

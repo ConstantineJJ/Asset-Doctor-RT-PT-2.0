@@ -76,6 +76,7 @@ fn group(channels: &mut [Channel], code: Code, mesh: MeshId) -> AssetResult<Vec<
                     element,
                     indices,
                 },
+                set: tally.set,
             });
         }
     }
@@ -103,6 +104,7 @@ pub(crate) fn analyze(
                     count: 1,
                     severity: Severity::Information,
                     samples: Samples::MissingUv { set: 0 },
+                    set: crate::SetDigest::default(),
                 })
             },
         );

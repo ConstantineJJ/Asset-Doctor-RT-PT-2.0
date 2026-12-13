@@ -9,6 +9,7 @@ mod morph;
 mod node_edits;
 mod normals;
 mod placement;
+pub mod sha256;
 mod skin;
 mod skin_animation;
 mod skin_gpu;

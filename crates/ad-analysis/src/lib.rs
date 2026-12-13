@@ -2,6 +2,7 @@
 mod components;
 mod coverage;
 mod edges;
+mod identity;
 mod uv;
 mod vertices;
 use ad_document::{
@@ -9,6 +10,7 @@ use ad_document::{
     MeshId,
 };
 pub use coverage::{Coverage, LimitReason};
+pub use identity::{SetDigest, fingerprint};
 pub use vertices::{StreamGap, VertexStreams};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +90,9 @@ pub struct Finding {
     pub mesh: MeshId,
     pub count: usize,
     pub samples: Samples,
+    /// ADR-0079 (А2): the digest of the full element set (all `count`
+    /// elements, not only the samples).
+    pub set: SetDigest,
 }
 pub struct Report {
     pub document_id: DocumentId,
@@ -136,10 +141,12 @@ struct Tally {
     count: usize,
     samples: [u32; 16],
     len: usize,
+    set: SetDigest,
 }
 impl Tally {
     fn observe(&mut self, index: u32) {
         self.count += 1;
+        self.set.add(u64::from(index));
         let position = self.samples[..self.len].partition_point(|&v| v < index);
         if position < 16 {
             let end = self.len.min(15);
@@ -160,6 +167,7 @@ impl Tally {
                 element,
                 indices: samples,
             },
+            set: self.set,
             severity: if code == Code::MissingNormals {
                 Severity::Information
             } else {

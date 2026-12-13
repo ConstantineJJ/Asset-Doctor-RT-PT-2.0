@@ -11,10 +11,13 @@ struct Summary {
     count: usize,
     samples: [ComponentSample; 16],
     len: usize,
+    set: crate::SetDigest,
 }
 impl Summary {
     fn observe(&mut self, sample: ComponentSample) {
         self.count += 1;
+        // A component is named by its smallest vertex (its representative).
+        self.set.add(u64::from(sample.representative_vertex));
         if self.len < 16 {
             self.samples[self.len] = sample;
             self.len += 1;
@@ -30,6 +33,7 @@ impl Summary {
             count: self.count,
             severity: Severity::Information,
             samples: Samples::Components(samples),
+            set: self.set,
         })
     }
 }

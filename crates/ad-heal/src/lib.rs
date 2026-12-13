@@ -725,6 +725,8 @@ mod deforming_weld_tests;
 #[cfg(test)]
 mod degenerate_tests;
 #[cfg(test)]
+mod identity_tests;
+#[cfg(test)]
 mod merge_tests;
 #[cfg(test)]
 mod normals_tests;
