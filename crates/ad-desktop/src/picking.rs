@@ -532,6 +532,8 @@ mod tests {
     fn draw(start: u32, count: u32, alpha: f32, cutoff: Option<f32>) -> DrawRange {
         DrawRange {
             node: NodeId(start as usize / 6),
+            mesh: ad_document::MeshId(0),
+            vertex_start: 0,
             index_start: start,
             index_count: count,
             base_color: [1., 1., 1., alpha],

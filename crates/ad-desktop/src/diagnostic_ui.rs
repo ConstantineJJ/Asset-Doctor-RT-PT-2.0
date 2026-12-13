@@ -130,6 +130,10 @@ pub fn card(finding: &ad_analysis::Finding) -> Card {
 
 /// State of the card carousel.
 pub struct Carousel {
+    /// The card's rect last frame: the swipe area is registered under the
+    /// card's buttons with it (ADR-0082, owner 13.12: a swipe area added
+    /// after the buttons took their clicks).
+    card: egui::Rect,
     pub index: usize,
     /// Horizontal drag of the current swipe, points.
     pub swipe: f32,
@@ -139,10 +143,13 @@ pub struct Carousel {
     pub next_rect: egui::Rect,
     #[cfg(test)]
     pub card_rect: egui::Rect,
+    #[cfg(test)]
+    pub show_rect: egui::Rect,
 }
 impl Default for Carousel {
     fn default() -> Self {
         Self {
+            card: egui::Rect::NOTHING,
             index: 0,
             swipe: 0.,
             #[cfg(test)]
@@ -151,6 +158,8 @@ impl Default for Carousel {
             next_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             card_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            show_rect: egui::Rect::NOTHING,
         }
     }
 }
@@ -201,6 +210,7 @@ pub fn analysis(
     carousel: &mut Carousel,
     can_preview: bool,
     buttons: &mut PreviewButtons,
+    show: &mut Option<usize>,
 ) -> Option<PreviewRequest> {
     let mut preview = None;
     ui.weak("Исходные примитивы, включая неактивные; каждый проверен один раз. Экземпляры и преобразования просмотра не учитываются. Ремонт не выполняется.");
@@ -323,6 +333,15 @@ pub fn analysis(
             } else {
                 Color32::from_rgb(240, 170, 90)
             };
+            // Swipe: a horizontal drag across the card turns it. Registered
+            // before the card's widgets, so its buttons lie on top of it.
+            let swipe = carousel.card.is_positive().then(|| {
+                ui.interact(
+                    carousel.card,
+                    ui.id().with("card_swipe"),
+                    egui::Sense::drag(),
+                )
+            });
             let frame = egui::Frame::group(ui.style())
                 .fill(ui.visuals().faint_bg_color)
                 .stroke(egui::Stroke::new(1.5, accent))
@@ -339,6 +358,17 @@ pub fn analysis(
                 ui.strong(text.label);
                 ui.add_space(4.);
                 ui.label(&text.metadata);
+                // ADR-0082 (review A): every element on the model.
+                let shown = ui
+                    .button("Показать на модели")
+                    .hint("Камера на деталь; подсвечены все элементы находки во всех экземплярах детали (до 200 000).");
+                #[cfg(test)]
+                {
+                    carousel.show_rect = shown.rect;
+                }
+                if shown.clicked() {
+                    *show = Some(carousel.index);
+                }
                 ui.add(egui::Label::new(egui::RichText::new(&text.samples).weak()).wrap());
                 if let Some((kind, hint)) = text.repair {
                     ui.add_space(6.);
@@ -362,22 +392,19 @@ pub fn analysis(
             {
                 carousel.card_rect = shown.response.rect;
             }
-            // Swipe: a horizontal drag across the card turns it.
-            let swipe = ui.interact(
-                shown.response.rect,
-                ui.id().with("card_swipe"),
-                egui::Sense::drag(),
-            );
-            if swipe.dragged() {
-                carousel.swipe += swipe.drag_delta().x;
-            }
-            if swipe.drag_stopped() {
-                if carousel.swipe <= -60. && carousel.index + 1 < count {
-                    carousel.index += 1;
-                } else if carousel.swipe >= 60. && carousel.index > 0 {
-                    carousel.index -= 1;
+            carousel.card = shown.response.rect;
+            if let Some(swipe) = swipe {
+                if swipe.dragged() {
+                    carousel.swipe += swipe.drag_delta().x;
                 }
-                carousel.swipe = 0.;
+                if swipe.drag_stopped() {
+                    if carousel.swipe <= -60. && carousel.index + 1 < count {
+                        carousel.index += 1;
+                    } else if carousel.swipe >= 60. && carousel.index > 0 {
+                        carousel.index -= 1;
+                    }
+                    carousel.swipe = 0.;
+                }
             }
             // Position dots (at most 15, the current one bright).
             let dots = count.min(15);

@@ -67,6 +67,8 @@ impl ViewerUi {
             "joint_axes_local": self.joint_local_axes,
             "joint_gizmo_size": self.joint_gizmo_size,
             "outline_width": self.outline_width,
+            // ADR-0082 (owner 13.12): «Параметры» · Basic.
+            "focus_color": self.focus_color,
             "ui_scale": self.ui_scale,
             "autoplay": self.autoplay,
             "auto_compare": self.auto_compare,
@@ -464,6 +466,17 @@ impl ViewerUi {
                 },
             }
         }
+        match value.get("focus_color") {
+            None => {}
+            Some(v) => match v.as_array().map(|a| {
+                a.iter()
+                    .map(|c| c.as_u64().filter(|c| *c <= 255).map(|c| c as u8))
+                    .collect::<Option<Vec<u8>>>()
+            }) {
+                Some(Some(c)) if c.len() == 3 => self.focus_color = [c[0], c[1], c[2]],
+                _ => bad.push("focus_color".into()),
+            },
+        }
         if let Some(layout) = value.get("layout") {
             flag(layout, "right_block", &mut self.show_summary, &mut bad);
             flag(layout, "tree", &mut self.show_tree, &mut bad);
@@ -509,6 +522,30 @@ impl ViewerUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// ADR-0082 (owner 13.12): the finding colour is kept; a bad one warns
+    /// and keeps the default.
+    #[test]
+    fn the_finding_colour_is_kept_and_a_bad_one_warns() {
+        let ui = ViewerUi {
+            focus_color: [64, 224, 255],
+            ..Default::default()
+        };
+        let mut back = ViewerUi::default();
+        let mut warnings = Vec::new();
+        back.apply_view_settings(&ui.view_settings(), &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back.focus_color, [64, 224, 255]);
+        let mut bad = ViewerUi::default();
+        bad.apply_view_settings(
+            &json!({"version": 1, "focus_color": [300, 0, 0]}),
+            &mut warnings,
+        );
+        assert_eq!(bad.focus_color, super::super::FOCUS_COLOR);
+        assert!(
+            warnings.iter().any(|w| w.contains("focus_color")),
+            "{warnings:?}"
+        );
+    }
     /// ADR-0076 P9.1 (owner 2026-12-10): the window's place and size come
     /// back; an impossible size warns and keeps none.
     #[test]

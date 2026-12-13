@@ -11,11 +11,10 @@ struct EdgeRecord {
 }
 const EDGE_CODES: [Code; 2] = [Code::BoundaryEdge, Code::HighIncidenceEdge];
 
-#[derive(Default)]
 struct Tally {
     count: usize,
-    samples: [[u32; 2]; 16],
-    len: usize,
+    samples: Vec<[u32; 2]>,
+    cap: usize,
     set: crate::SetDigest,
 }
 impl Tally {
@@ -23,15 +22,16 @@ impl Tally {
     fn observe(&mut self, pair: [u32; 2]) {
         self.count += 1;
         self.set.add(crate::identity::edge_key(pair));
-        if self.len < 16 {
-            self.samples[self.len] = pair;
-            self.len += 1;
+        if self.samples.len() < self.cap {
+            self.samples.push(pair);
         }
     }
     fn finding(self, mesh: MeshId, code: Code) -> AssetResult<Finding> {
         let mut samples = Vec::new();
-        samples.try_reserve_exact(self.len).map_err(|_| budget())?;
-        samples.extend_from_slice(&self.samples[..self.len]);
+        samples
+            .try_reserve_exact(self.samples.len())
+            .map_err(|_| budget())?;
+        samples.extend_from_slice(&self.samples);
         Ok(Finding {
             code,
             mesh,
@@ -66,6 +66,9 @@ pub(crate) fn analyze(
     cancel: &Cancellation,
 ) -> AssetResult<()> {
     for index in 0..view.primitives().len() {
+        if limits.only.is_some_and(|only| only.0 != index) {
+            continue;
+        }
         let mesh_id = MeshId(index);
         let mut count = 0usize;
         let mut excluded = 0usize;
@@ -112,7 +115,7 @@ pub(crate) fn analyze(
         cancel.check()?;
         edges.sort_unstable(); // Bounded in-place, not internally interruptible.
         cancel.check()?;
-        let (boundary, high) = scan_sorted(&edges, || cancel.check())?;
+        let (boundary, high) = scan_sorted(&edges, limits.samples, || cancel.check())?;
         for (tally, code) in [
             (boundary, Code::BoundaryEdge),
             (high, Code::HighIncidenceEdge),
@@ -127,9 +130,16 @@ pub(crate) fn analyze(
 
 fn scan_sorted(
     edges: &[EdgeRecord],
+    cap: usize,
     mut check: impl FnMut() -> AssetResult<()>,
 ) -> AssetResult<(Tally, Tally)> {
-    let (mut boundary, mut high) = (Tally::default(), Tally::default());
+    let tally = || Tally {
+        count: 0,
+        samples: Vec::new(),
+        cap,
+        set: crate::SetDigest::default(),
+    };
+    let (mut boundary, mut high) = (tally(), tally());
     let mut cursor = 0usize;
     while cursor < edges.len() {
         check()?;
@@ -170,7 +180,7 @@ mod tests {
             .collect();
         let cancel = Cancellation::default();
         let mut probes = 0;
-        let result = scan_sorted(&edges, || {
+        let result = scan_sorted(&edges, 16, || {
             probes += 1;
             if probes == 2 {
                 cancel.cancel();

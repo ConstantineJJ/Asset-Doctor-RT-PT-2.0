@@ -18,6 +18,7 @@ mod crash;
 mod data_dir;
 mod diagnostic_ui;
 mod edits;
+mod finding_focus;
 mod gizmo_paint;
 mod helpers;
 mod hint;
@@ -213,6 +214,10 @@ struct App {
     last_view: (u32, u32),
     /// ADR-0041 gizmo drag preview, kept until its placement edit finishes.
     model_preview: Option<model_gizmo::Delta>,
+    /// ADR-0082 (review A): the finding shown on the model.
+    focus: Option<finding_focus::Focus>,
+    /// ADR-0082 smoke: 0 off, 1 show the first finding, 2 shown, 3 logged.
+    smoke_focus: u8,
     model_pending: bool,
     /// Ring being turned (its knob follows the preview).
     model_turning: Option<usize>,
@@ -4997,6 +5002,84 @@ impl App {
             .and_then(|p| self.camera.project(p, width, height));
         Some((points, now))
     }
+    /// ADR-0082 (review A): every element of a finding on the model, the
+    /// camera on them. `index` is the card's place in the current report.
+    fn show_finding(&mut self, index: usize) {
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        let finding = match asset.diagnostics() {
+            Ok(report) if report.matches(asset.document()) => report.findings.get(index),
+            _ => None,
+        };
+        let Some(finding) = finding else {
+            self.ui
+                .set_status("Анализ обновляется; покажите находку ещё раз", true);
+            return;
+        };
+        let started = Instant::now();
+        match finding_focus::build(asset, finding, &ad_document::Cancellation::default()) {
+            Ok(focus) => {
+                if let Some(bounds) = finding_focus::camera_bounds(&focus, asset.snapshot().bounds)
+                {
+                    self.camera.fit(bounds);
+                }
+                eprintln!(
+                    "finding_focus code={} mesh={} count={} fetched={} drawn={} instances={} ms={}",
+                    &focus.title[..4],
+                    focus.mesh.0,
+                    focus.count,
+                    focus.fetched,
+                    focus.drawn,
+                    focus.instances,
+                    started.elapsed().as_millis()
+                );
+                self.ui.set_status(
+                    format!("На модели: {} · элементов {}", focus.title, focus.count),
+                    false,
+                );
+                self.focus = Some(focus);
+            }
+            Err(error) => {
+                self.focus = None;
+                self.ui.set_status(error.message, true);
+            }
+        }
+    }
+    /// ADR-0082: the shown finding projected on the viewport (Basic only);
+    /// dropped once the model changes.
+    fn focus_overlay(&mut self, width: u32, height: u32) {
+        if self
+            .focus
+            .as_ref()
+            .is_some_and(|f| self.current.as_ref().is_none_or(|a| !f.matches(a)))
+        {
+            self.focus = None;
+            eprintln!("finding_focus dropped (model changed)");
+        }
+        self.ui.focus_info = self.focus.as_ref().map(|f| viewer_ui::FocusInfo {
+            title: f.title.clone(),
+            count: f.count,
+            fetched: f.fetched,
+            instances: f.instances,
+        });
+        self.ui.focus_uv = match self.focus.as_ref() {
+            Some(f) if self.ui.mode() == viewer_ui::Mode::Basic => {
+                let segments = f
+                    .segments
+                    .iter()
+                    .filter_map(|[a, b]| self.camera.project_segment(*a, *b, width, height))
+                    .collect();
+                let points = f
+                    .points
+                    .iter()
+                    .filter_map(|p| self.camera.project(*p, width, height))
+                    .collect();
+                Some((segments, points))
+            }
+            _ => None,
+        };
+    }
     /// RIG-05: current and suggested joint positions in the viewport (and
     /// whether each is selected), for fresh results in the Rigging tab.
     #[allow(clippy::type_complexity)]
@@ -5722,6 +5805,31 @@ impl App {
         self.ui.joint_gizmo = self.joint_gizmo(view_w, view_h);
         self.ui.root_path_uv = self.root_path_overlay(view_w, view_h);
         self.ui.fit_uv = self.fit_overlay(view_w, view_h);
+        if self.smoke_focus == 1
+            && self.current.as_ref().is_some_and(|a| {
+                a.diagnostics()
+                    .as_ref()
+                    .is_ok_and(|r| r.matches(a.document()) && !r.findings.is_empty())
+            })
+        {
+            self.smoke_focus = 2;
+            self.show_finding(0);
+        }
+        self.focus_overlay(view_w, view_h);
+        if self.smoke_focus == 2 {
+            self.smoke_focus = 3;
+            let (segments, points) = self
+                .ui
+                .focus_uv
+                .as_ref()
+                .map_or((0, 0), |(s, p)| (s.len(), p.len()));
+            let on_screen = self.ui.focus_uv.as_ref().is_some_and(|(s, p)| {
+                let inside =
+                    |q: &[f32; 2]| (0.0..=1.0).contains(&q[0]) && (0.0..=1.0).contains(&q[1]);
+                s.iter().any(|(a, b)| inside(a) || inside(b)) || p.iter().any(inside)
+            });
+            eprintln!("focus_smoke segments={segments} points={points} on_screen={on_screen}");
+        }
         // ADR-0041 model gizmo at the (previewed) bottom centre.
         // The gizmo follows the selection (owner 2026-11-25): objects
         // selected -> object gizmo on them; nothing selected -> the model.
@@ -6323,6 +6431,12 @@ impl App {
         }
         if let Some((mesh, kind)) = actions.preview {
             self.request_edit(EditKind::from_repair(mesh, kind));
+        }
+        if let Some(index) = actions.show_finding {
+            self.show_finding(index);
+        }
+        if actions.clear_focus && self.focus.take().is_some() {
+            eprintln!("finding_focus cleared");
         }
         if actions.discard_preview && self.pending_preview.take().is_some() {
             self.ui
@@ -7184,6 +7298,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_morph = false;
     let mut smoke_modes = false;
     let mut smoke_move = None;
+    let mut smoke_focus = false;
     let mut smoke_crash = false;
     let mut smoke_recover = false;
     let mut vsync_arg = None;
@@ -7367,6 +7482,7 @@ fn run() -> GpuResult<()> {
             "--smoke-edit" => smoke_edit = true,
             "--smoke-morph" => smoke_morph = true,
             "--smoke-modes" => smoke_modes = true,
+            "--smoke-focus" => smoke_focus = true,
             "--smoke-move-to" => {
                 let value = args.next().ok_or("--smoke-move-to needs X,Y")?;
                 let (x, y) = value.split_once(',').ok_or("--smoke-move-to needs X,Y")?;
@@ -7817,6 +7933,8 @@ fn run() -> GpuResult<()> {
         pending_skybox_folder: false,
         last_view: (1, 1),
         model_preview: None,
+        focus: None,
+        smoke_focus: u8::from(smoke_focus),
         model_pending: false,
         model_turning: None,
         smoke_place,

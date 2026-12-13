@@ -1592,16 +1592,54 @@ impl ViewerUi {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match self.tab {
                             Tab::Health => self.health_tab(ui, asset, loading, actions),
-                            Tab::Params => {
-                                ui.strong("Параметры");
-                                ui.weak(
-                                    "Вкладка добавлена; её содержимое появится в следующих шагах.",
-                                );
-                            }
+                            Tab::Params => self.params_tab(ui),
                             Tab::Info => self.info_tab(ui, asset),
                         });
                 }
             });
+    }
+
+    /// «Параметры» (owner 11.12/13.12): the settings of the open mode.
+    /// Basic: the colour of a finding shown on the model (ADR-0082).
+    fn params_tab(&mut self, ui: &mut egui::Ui) {
+        ui.strong(format!("Параметры · {}", self.mode().label()));
+        ui.add_space(6.);
+        Self::heading(ui, "Находка на модели");
+        ui.horizontal(|ui| {
+            ui.label("Цвет подсветки");
+            ui.color_edit_button_srgb(&mut self.focus_color)
+                .hint("Цвет рёбер и точек находки, показанной кнопкой «Показать на модели» во вкладке «Здоровье».");
+            if ui
+                .add_enabled(
+                    self.focus_color != super::FOCUS_COLOR,
+                    egui::Button::new("Сбросить"),
+                )
+                .clicked()
+            {
+                self.focus_color = super::FOCUS_COLOR;
+            }
+        });
+        ui.horizontal(|ui| {
+            for (name, color) in [
+                ("Жёлтый", super::FOCUS_COLOR),
+                ("Бирюзовый", [64, 224, 255]),
+                ("Пурпурный", [255, 80, 220]),
+                ("Зелёный", [96, 240, 120]),
+                ("Белый", [255, 255, 255]),
+            ] {
+                let [r, g, b] = color;
+                let swatch = egui::Button::new("")
+                    .fill(Color32::from_rgb(r, g, b))
+                    .min_size(egui::vec2(22., 22.))
+                    .selected(self.focus_color == color);
+                if ui.add(swatch).hint(name).clicked() {
+                    self.focus_color = color;
+                }
+            }
+        });
+        ui.weak(
+            "Видна на светлых и тёмных материалах по-разному: выберите заметный для своих моделей.",
+        );
     }
 
     fn health_tab(
@@ -1643,14 +1681,38 @@ impl ViewerUi {
         let can_preview = !loading && self.edit.busy.is_none();
         let mut buttons = Vec::new();
         let preview = match self.health_page {
-            HealthPage::Analysis => crate::diagnostic_ui::analysis(
-                ui,
-                asset,
-                &self.icons,
-                &mut self.carousel,
-                can_preview,
-                &mut buttons,
-            ),
+            HealthPage::Analysis => {
+                let preview = crate::diagnostic_ui::analysis(
+                    ui,
+                    asset,
+                    &self.icons,
+                    &mut self.carousel,
+                    can_preview,
+                    &mut buttons,
+                    &mut actions.show_finding,
+                );
+                // ADR-0082: what is shown on the model, and a way back.
+                if let Some(info) = &self.focus_info {
+                    ui.add_space(4.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "На модели: {} · элементов {}{} · экземпляров {}",
+                            info.title,
+                            info.count,
+                            if info.fetched < info.count {
+                                format!(" (показано {})", info.fetched)
+                            } else {
+                                String::new()
+                            },
+                            info.instances
+                        ));
+                        if ui.small_button("Убрать").clicked() {
+                            actions.clear_focus = true;
+                        }
+                    });
+                }
+                preview
+            }
             HealthPage::Repair => {
                 let preview = crate::diagnostic_ui::repairs(ui, asset, can_preview, &mut buttons);
                 ui.separator();

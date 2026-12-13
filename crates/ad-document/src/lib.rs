@@ -228,6 +228,10 @@ pub struct Bounds {
 pub struct DrawRange {
     /// Scene node this instance belongs to (Work-Tree, picking).
     pub node: NodeId,
+    /// ADR-0082: the primitive drawn, and where its first vertex sits in
+    /// the snapshot (vertex `v` of the primitive is `vertex_start + v`).
+    pub mesh: MeshId,
+    pub vertex_start: u32,
     pub index_start: u32,
     pub index_count: u32,
     pub base_color: [f32; 4],
@@ -801,6 +805,8 @@ impl DocumentView<'_> {
             }
             result.draws.push(DrawRange {
                 node: node_id,
+                mesh: mesh_id,
+                vertex_start: offset,
                 index_start: result.indices.len() as u32,
                 index_count: self.indices(mesh_id).len() as u32,
                 base_color: mesh.base_color,

@@ -100,3 +100,32 @@ pub fn fingerprint(view: &DocumentView, finding: &Finding) -> AssetResult<String
     h.update(&finding.set.xor.to_le_bytes());
     Ok(format!("sha256:{}", hex(&h.finish())))
 }
+
+/// ADR-0082 (review A): the same finding (rule, primitive and UV set) with
+/// up to `cap` samples, sorted, from a run over that primitive only — for
+/// showing every element on the model. `None` when the rule finds nothing
+/// there now or could not finish on it (its coverage tells why).
+pub fn detail(
+    view: &DocumentView,
+    finding: &Finding,
+    cap: usize,
+    cancel: &ad_document::Cancellation,
+) -> AssetResult<Option<Finding>> {
+    let uv_set = |f: &Finding| match &f.samples {
+        Samples::Uv { set, .. } | Samples::MissingUv { set } => Some(*set),
+        _ => None,
+    };
+    let report = crate::analyze_view(
+        view,
+        crate::Limits {
+            samples: cap.max(16),
+            only: Some(finding.mesh),
+            ..Default::default()
+        },
+        cancel,
+    )?;
+    Ok(report
+        .findings
+        .into_iter()
+        .find(|f| f.mesh == finding.mesh && f.code == finding.code && uv_set(f) == uv_set(finding)))
+}

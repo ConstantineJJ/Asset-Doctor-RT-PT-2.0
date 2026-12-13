@@ -6,27 +6,40 @@ use crate::{
 const CODE: Code = Code::DisconnectedComponents;
 const INACTIVE: u32 = u32::MAX;
 
-#[derive(Default)]
 struct Summary {
     count: usize,
-    samples: [ComponentSample; 16],
-    len: usize,
+    samples: Vec<ComponentSample>,
+    cap: usize,
     set: crate::SetDigest,
 }
+impl Default for Summary {
+    fn default() -> Self {
+        Self::with_cap(16)
+    }
+}
 impl Summary {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            count: 0,
+            samples: Vec::new(),
+            cap,
+            set: crate::SetDigest::default(),
+        }
+    }
     fn observe(&mut self, sample: ComponentSample) {
         self.count += 1;
         // A component is named by its smallest vertex (its representative).
         self.set.add(u64::from(sample.representative_vertex));
-        if self.len < 16 {
-            self.samples[self.len] = sample;
-            self.len += 1;
+        if self.samples.len() < self.cap {
+            self.samples.push(sample);
         }
     }
     fn finding(self, mesh: MeshId) -> AssetResult<Finding> {
         let mut samples = Vec::new();
-        samples.try_reserve_exact(self.len).map_err(|_| budget())?;
-        samples.extend_from_slice(&self.samples[..self.len]);
+        samples
+            .try_reserve_exact(self.samples.len())
+            .map_err(|_| budget())?;
+        samples.extend_from_slice(&self.samples);
         Ok(Finding {
             code: CODE,
             mesh,
@@ -85,6 +98,7 @@ impl Forest {
     fn measure(
         mut self,
         faces: &[[u32; 3]],
+        cap: usize,
         mut check: impl FnMut() -> AssetResult<()>,
     ) -> AssetResult<Summary> {
         for i in 0..self.vertices {
@@ -115,7 +129,7 @@ impl Forest {
             let root = self.root(a);
             self.triangles[root] += 1;
         }
-        let mut summary = Summary::default();
+        let mut summary = Summary::with_cap(cap);
         // No unions follow. Consuming the forest lets member counts mark roots
         // already summarized, without another vertex-sized allocation. Ascending
         // source indices make the first encounter the stable minimum member.
@@ -156,6 +170,9 @@ pub(crate) fn analyze(
 ) -> AssetResult<()> {
     for (index, mesh) in view.primitives().iter().enumerate() {
         cancel.check()?;
+        if limits.only.is_some_and(|only| only.0 != index) {
+            continue;
+        }
         let mesh_id = MeshId(index);
         let faces = view.indices(mesh_id).as_chunks::<3>().0;
         let mut excluded = 0usize;
@@ -180,7 +197,7 @@ pub(crate) fn analyze(
             report.omit(CODE, mesh_id, LimitReason::Allocation);
             continue;
         };
-        let summary = forest.measure(faces, || cancel.check())?;
+        let summary = forest.measure(faces, limits.samples, || cancel.check())?;
         report.retain(
             CODE,
             mesh_id,
@@ -205,7 +222,7 @@ mod tests {
         let faces = vec![[0, 1, 2]; 2050];
         let mut probes = 0;
         let cancel = Cancellation::default();
-        let result = Forest::reserve(3).unwrap().measure(&faces, || {
+        let result = Forest::reserve(3).unwrap().measure(&faces, 16, || {
             probes += 1;
             if probes == 3 {
                 cancel.cancel();
@@ -218,7 +235,7 @@ mod tests {
         let result =
             Forest::reserve(2050)
                 .unwrap()
-                .measure(&[[0, 1, 2], [1024, 1025, 1026]], || {
+                .measure(&[[0, 1, 2], [1024, 1025, 1026]], 16, || {
                     probes += 1;
                     if probes == 6 {
                         cancel.cancel();

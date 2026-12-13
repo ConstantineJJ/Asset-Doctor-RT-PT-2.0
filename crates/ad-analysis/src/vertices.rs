@@ -150,6 +150,9 @@ pub(crate) fn analyze(
 ) -> AssetResult<()> {
     for (i, mesh) in view.primitives().iter().enumerate() {
         cancel.check()?;
+        if limits.only.is_some_and(|only| only.0 != i) {
+            continue;
+        }
         let id = MeshId(i);
         let n = mesh.positions.len();
         // ADR-0070 3b: a candidate's own influences and targets.
@@ -180,7 +183,7 @@ pub(crate) fn analyze(
         // the earliest vertex and every later member is reported once.
         order.sort_unstable_by(|&a, &b| streams.order(a, b).then(a.cmp(&b)));
         cancel.check()?;
-        let mut tally = Tally::default();
+        let mut tally = Tally::with_cap(limits.samples);
         for (k, pair) in order.windows(2).enumerate() {
             if k % 1024 == 0 {
                 cancel.check()?;

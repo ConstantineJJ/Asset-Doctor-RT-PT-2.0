@@ -122,3 +122,37 @@ fn another_rule_on_the_same_elements_is_another_fingerprint() {
     };
     assert!(fingerprint(&document.view(), &missing).is_err());
 }
+
+/// ADR-0082: the detailed run over one primitive finds the same set (the
+/// same digest and fingerprint) and keeps every element up to its cap.
+#[test]
+fn a_detailed_finding_has_every_element_and_the_same_identity() {
+    let c = Cancellation::default();
+    let document = crate::tests::domain(vec![vec![[0, 1, 2]; 3], vec![[0, 1, 2]; 21]]);
+    let r = report(&document);
+    let finding = find(&r, 1, Code::DuplicateTriangle).unwrap();
+    let view = document.view();
+    let detail = ad_analysis::detail(&view, finding, 100_000, &c)
+        .unwrap()
+        .unwrap();
+    assert_eq!((detail.count, detail.set), (finding.count, finding.set));
+    match &detail.samples {
+        ad_analysis::Samples::Indices { indices, .. } => {
+            assert_eq!(indices, &(1..=20).collect::<Vec<u32>>())
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        fingerprint(&view, &detail).unwrap(),
+        fingerprint(&view, finding).unwrap()
+    );
+    // A cap below the count keeps that many, and says so by its count.
+    let short = ad_analysis::detail(&view, finding, 18, &c)
+        .unwrap()
+        .unwrap();
+    match &short.samples {
+        ad_analysis::Samples::Indices { indices, .. } => assert_eq!(indices.len(), 18),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(short.count, 20);
+}

@@ -237,6 +237,10 @@ pub struct Actions {
     pub cancel: bool,
     /// Start a read-only repair preview for this source primitive.
     pub preview: Option<(ad_document::MeshId, ad_heal::RepairKind)>,
+    /// ADR-0082: show the finding with this place in the report on the model.
+    pub show_finding: Option<usize>,
+    /// ADR-0082: stop showing it.
+    pub clear_focus: bool,
     pub apply: bool,
     pub discard_preview: bool,
     pub undo: bool,
@@ -357,6 +361,18 @@ pub struct HistoryUi {
     pub only_session: bool,
     pub confirm_clear: bool,
 }
+/// ADR-0082: the default colour of a finding shown on the model.
+pub const FOCUS_COLOR: [u8; 3] = [255, 214, 64];
+
+/// ADR-0082: the shown finding, for the «Здоровье» tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusInfo {
+    pub title: String,
+    pub count: usize,
+    pub fetched: usize,
+    pub instances: usize,
+}
+
 /// One history record as a single readable line.
 pub fn history_line(r: &crate::history::Record) -> String {
     let mesh = r
@@ -636,6 +652,13 @@ pub struct ViewerUi {
     pub fit: crate::joint_fit::FitState,
     #[allow(clippy::type_complexity)]
     pub fit_uv: Vec<(Option<[f32; 2]>, Option<[f32; 2]>, bool)>,
+    /// ADR-0082: the shown finding — segments and points (0..1, y down).
+    #[allow(clippy::type_complexity)]
+    pub focus_uv: Option<(Vec<([f32; 2], [f32; 2])>, Vec<[f32; 2]>)>,
+    pub focus_info: Option<FocusInfo>,
+    /// ADR-0082 (owner 13.12): the colour of a finding shown on the model,
+    /// chosen in «Параметры» (Basic).
+    pub focus_color: [u8; 3],
     /// ANIM-05: root motion card state and its projected path (points,
     /// the point at the current time).
     pub root_path: crate::root_motion::PathState,
@@ -961,6 +984,9 @@ impl Default for ViewerUi {
             auto_compare_rect: egui::Rect::NOTHING,
             fit: Default::default(),
             fit_uv: Vec::new(),
+            focus_uv: None,
+            focus_info: None,
+            focus_color: FOCUS_COLOR,
             morph_preview: None,
             can_clear: false,
             confirm_clear: false,
@@ -2126,6 +2152,9 @@ impl ViewerUi {
                 }
                 if mode==Mode::Rig && asset.is_some() && !self.fit_uv.is_empty() {
                     self.fit_ui(root);
+                }
+                if mode==Mode::Basic && asset.is_some() && self.focus_uv.is_some() {
+                    self.focus_ui(root);
                 }
                 if mode==Mode::Animation && asset.is_some() && let Some(path)=self.root_path_uv.take() {
                     self.root_path_ui(root,&path);
@@ -3401,6 +3430,37 @@ FORMAT=32-bit_rle_rgbe
             size,
         );
         assert_eq!(ui.carousel.index, 1);
+    }
+    /// ADR-0082 (owner 13.12): a click on the middle of «Показать на модели»
+    /// (and on its corners) shows the finding; the card's swipe area must not
+    /// take it.
+    #[test]
+    fn the_show_on_model_button_takes_clicks_on_itself() {
+        let asset = fixture("Geometry_Findings.glb");
+        let mut ui = ViewerUi::default();
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let button = ui.carousel.show_rect;
+        assert!(button.is_positive());
+        for at in [
+            button.right_bottom() - egui::vec2(3., 3.),
+            button.center(),
+            button.left_top() + egui::vec2(3., 3.),
+            button.right_top() + egui::vec2(-3., 3.),
+            button.left_bottom() + egui::vec2(3., -3.),
+        ] {
+            // The pointer comes to the spot first, then presses (a jump
+            // while pressed would be a swipe).
+            let mut hover = raw(size.0, size.1);
+            hover.events = vec![egui::Event::PointerMoved(at)];
+            let (out, _, _) = ui.layout(hover, Some(&asset), false);
+            out.drop_without_applying_deltas();
+            let at = egui::Rect::from_center_size(at, egui::vec2(1., 1.));
+            let actions = click(&mut ui, Some(&asset), at, size);
+            assert_eq!(actions.show_finding, Some(0), "click at {:?}", at.center());
+            assert_eq!(ui.carousel.index, 0);
+            warm(&mut ui, Some(&asset), size);
+        }
     }
     #[test]
     fn lamp_handles_turn_only_azimuth_or_only_elevation() {
