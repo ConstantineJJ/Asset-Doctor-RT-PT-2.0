@@ -59,7 +59,7 @@ pub(crate) const OUTLINE_COLORS: [[u8; 3]; 18] = [
 ];
 /// View menus of the top bar, left to right (ADR-0045 amendment).
 /// Owner 2026-11-29: «Освещение» lives inside «Окружение».
-const VIEW_MENUS: [(TopMenu, &str, &str); 8] = [
+const VIEW_MENUS: [(TopMenu, &str, &str); 7] = [
     (TopMenu::View, "Вид", "Вид"),
     (
         TopMenu::Shading,
@@ -67,7 +67,6 @@ const VIEW_MENUS: [(TopMenu, &str, &str); 8] = [
         "Шейдинг",
     ),
     (TopMenu::Grid, "Сетка и помощники", "Сетка"),
-    (TopMenu::Lamp, "Лампа", "Лампа"),
     (TopMenu::Exposure, "Экспозиция и сила света", "Экспозиция"),
     (TopMenu::Scene, "Сцена", "Сцена"),
     (TopMenu::Sky, "Окружение и освещение", "Окружение"),
@@ -81,7 +80,6 @@ fn menu_icon(menu: TopMenu) -> Option<Icon> {
         TopMenu::View => Icon::View,
         TopMenu::Shading => Icon::Shading,
         TopMenu::Grid => Icon::Retopology,
-        TopMenu::Lamp => Icon::Lighting,
         TopMenu::Exposure => Icon::Exposure,
         TopMenu::Scene => Icon::GridFloor,
         TopMenu::Sky => Icon::Environment,
@@ -522,7 +520,6 @@ impl ViewerUi {
                             TopMenu::View => self.view_menu(ui),
                             TopMenu::Shading => self.shading_menu(ui),
                             TopMenu::Grid => self.grid_menu(ui),
-                            TopMenu::Lamp => self.lamp_menu(ui, actions),
                             TopMenu::Exposure => self.exposure_menu(ui),
                             TopMenu::Scene => self.scene_menu(ui),
                             TopMenu::Sky => {
@@ -1206,7 +1203,7 @@ impl ViewerUi {
         }
     }
 
-    fn lamp_menu(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
+    pub(super) fn lamp_menu(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
         ui.checkbox(&mut self.lighting.enabled, "Лампа включена")
             .hint("Выключенная лампа не светит; остаются заполнение и свет окружения.");
         let kelvin = ui
@@ -1686,10 +1683,13 @@ impl ViewerUi {
                     ui,
                     asset,
                     &self.icons,
-                    &mut self.carousel,
+                    &mut self.carousels,
                     can_preview,
                     &mut buttons,
                     &mut actions.show_finding,
+                    self.scan.as_deref(),
+                    self.scanning,
+                    &mut actions.scan,
                 );
                 // ADR-0082: what is shown on the model, and a way back.
                 if let Some(info) = &self.focus_info {
@@ -1878,24 +1878,41 @@ impl ViewerUi {
                 "",
                 pastel::PEACH,
             );
-            ui.collapsing("Исходная локальная матрица", |ui| {
-                for r in 0..4 {
-                    ui.monospace(format!(
-                        "{:.3}  {:.3}  {:.3}  {:.3}",
-                        node.local[0][r], node.local[1][r], node.local[2][r], node.local[3][r]
-                    ));
-                }
-            });
+            crate::flyout::show(
+                ui,
+                "node_matrix",
+                "Исходная локальная матрица",
+                crate::flyout::Side::Left,
+                |ui| {
+                    for r in 0..4 {
+                        ui.monospace(format!(
+                            "{:.3}  {:.3}  {:.3}  {:.3}",
+                            node.local[0][r], node.local[1][r], node.local[2][r], node.local[3][r]
+                        ));
+                    }
+                },
+            );
         }
         // ADR-0077 (F5): what the file holds.
-        egui::CollapsingHeader::new("Состав файла glTF")
-            .default_open(true)
-            .show(ui, |ui| file_facts(ui, asset.document()));
-        ui.collapsing("Ограничения просмотра", |ui| {
-            for note in asset.document().notes() {
-                ui.weak(note);
-            }
-        });
+        // Owner 13.12: extra sections open beside the panel.
+        crate::flyout::show(
+            ui,
+            "file_facts",
+            "Состав файла glTF",
+            crate::flyout::Side::Left,
+            |ui| file_facts(ui, asset.document()),
+        );
+        crate::flyout::show(
+            ui,
+            "notes",
+            "Ограничения просмотра",
+            crate::flyout::Side::Left,
+            |ui| {
+                for note in asset.document().notes() {
+                    ui.weak(note);
+                }
+            },
+        );
         ui.add_space(16.);
         ui.separator();
         ui.weak("Металл и шероховатость: параметры × карты. Заполнение приблизительное. Свет окружения от панорамы (IBL) — в меню «Освещение» при показанном скайбоксе.");

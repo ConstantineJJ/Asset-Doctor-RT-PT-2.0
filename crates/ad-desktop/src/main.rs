@@ -19,6 +19,7 @@ mod data_dir;
 mod diagnostic_ui;
 mod edits;
 mod finding_focus;
+mod flyout;
 mod gizmo_paint;
 mod helpers;
 mod hint;
@@ -39,6 +40,7 @@ mod recovery;
 mod rig_playback;
 mod root_motion;
 mod saving;
+mod scan;
 mod skybox;
 mod skybox_library;
 mod ui_model;
@@ -354,6 +356,13 @@ struct App {
     /// folder (None: not kept, e.g. smoke runs), the state last written,
     /// when the current unsaved state was first seen and the last attempt.
     autosaves: recovery::Autosaves,
+    /// ADR-0083: the scan shown in «Здоровье» (Fast from the report until a
+    /// deeper one is run), and the worker running a deeper one.
+    scan: Option<std::sync::Arc<scan::Scan>>,
+    scans: scan::Scans,
+    scan_running: Option<scan::Level>,
+    /// ADR-0083 smoke: 0 off, 1 start a Full scan, 2 waiting, 3 done.
+    smoke_scan: u8,
     autosave_folder: Option<PathBuf>,
     autosaved: Option<ad_document::DocumentStamp>,
     autosave_seen: Option<(ad_document::DocumentTag, Instant)>,
@@ -545,6 +554,7 @@ impl App {
                     || (self.smoke_gpu_fault.is_some() && !self.gpu_fault_preserved)
                     || (self.smoke_edit && !self.edit_smoke_done)
                     || (self.smoke_queue && !self.queue_smoke_done)
+                    || matches!(self.smoke_scan, 1 | 2)
                     || !matches!(self.smoke_guard, 0 | 3)
                     || mesh_frames < 15
                     || (pbr_required && pbr_frames < 15)
@@ -5002,14 +5012,121 @@ impl App {
             .and_then(|p| self.camera.project(p, width, height));
         Some((points, now))
     }
-    /// ADR-0082 (review A): every element of a finding on the model, the
-    /// camera on them. `index` is the card's place in the current report.
-    fn show_finding(&mut self, index: usize) {
+    /// ADR-0083: runs a scan at `level` in the background (Fast is the
+    /// report the program already has).
+    fn start_scan(&mut self, level: scan::Level) {
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        self.scan_running = Some(level);
+        self.scans.request(scan::ScanInput {
+            session: asset.session.clone(),
+            snapshot: asset.snapshot().clone(),
+            level,
+        });
+        eprintln!("scan_started level={}", level.number());
+        self.ui
+            .set_status(format!("Сканирование «{}»…", level.label()), false);
+    }
+    /// ADR-0083: the current model's scan — a finished deeper scan of this
+    /// revision, else Fast from its report; a stale running scan is dropped.
+    fn advance_scan(&mut self) {
+        if let Some(done) = self.scans.poll()
+            && done.ticket == self.scans.ticket()
+        {
+            let level = self.scan_running.take();
+            match done.result {
+                Ok(scan) => {
+                    let fresh = self.current.as_ref().is_some_and(|a| {
+                        a.document().id() == scan.document
+                            && a.document().revision() == scan.revision
+                    });
+                    eprintln!(
+                        "scan_done level={} cards={} ms={} fresh={fresh}",
+                        scan.level.number(),
+                        scan.cards.len(),
+                        scan.millis
+                    );
+                    if fresh {
+                        self.ui.set_status(
+                            format!(
+                                "Сканирование «{}» готово: карточек {} · {:.1} с",
+                                scan.level.label(),
+                                scan.cards.len(),
+                                scan.millis as f64 / 1000.
+                            ),
+                            false,
+                        );
+                        if self.smoke_scan == 2 {
+                            self.smoke_scan = 3;
+                            let [top, middle, bottom] = scan::ribbons(&scan);
+                            eprintln!(
+                                "scan_smoke level={} top={} middle={} bottom={} not_run={} check={}",
+                                scan.level.number(),
+                                top.len(),
+                                middle.len(),
+                                bottom.len(),
+                                scan.cards
+                                    .iter()
+                                    .filter(|c| c.code == "НЕ ВЫПОЛНЕНО")
+                                    .count(),
+                                scan.cards
+                                    .iter()
+                                    .find(|c| c.code == "СВЕРКА")
+                                    .map_or("-", |c| c.lines[0].as_str())
+                            );
+                        }
+                        self.scan = Some(std::sync::Arc::new(scan));
+                    }
+                }
+                Err(error) => {
+                    eprintln!("scan_failed level={level:?} {}", error.message);
+                    self.ui.set_status(
+                        format!("Сканирование не завершено: {}", error.message),
+                        true,
+                    );
+                }
+            }
+        }
+        if self.smoke_scan == 1
+            && self.current.as_ref().is_some_and(|a| {
+                a.diagnostics()
+                    .as_ref()
+                    .is_ok_and(|r| r.matches(a.document()))
+            })
+        {
+            self.smoke_scan = 2;
+            self.start_scan(scan::Level::Full);
+        }
+        match self.current.as_ref() {
+            Some(asset) => {
+                let (id, revision) = (asset.document().id(), asset.document().revision());
+                if self
+                    .scan
+                    .as_ref()
+                    .is_none_or(|s| (s.document, s.revision) != (id, revision))
+                {
+                    self.scan = match asset.diagnostics() {
+                        Ok(report) if report.matches(asset.document()) => {
+                            Some(std::sync::Arc::new(scan::fast(asset.document(), report)))
+                        }
+                        _ => None,
+                    };
+                }
+            }
+            None => self.scan = None,
+        }
+        self.ui.scan = self.scan.clone();
+        self.ui.scanning = self.scan_running;
+    }
+    /// ADR-0082 (review A): every element of a finding on the model; the
+    /// camera only turns to it.
+    fn show_finding(&mut self, key: scan::FindingKey) {
         let Some(asset) = self.current.as_ref() else {
             return;
         };
         let finding = match asset.diagnostics() {
-            Ok(report) if report.matches(asset.document()) => report.findings.get(index),
+            Ok(report) if report.matches(asset.document()) => key.find(report).map(|(_, f)| f),
             _ => None,
         };
         let Some(finding) = finding else {
@@ -5020,9 +5137,11 @@ impl App {
         let started = Instant::now();
         match finding_focus::build(asset, finding, &ad_document::Cancellation::default()) {
             Ok(focus) => {
-                if let Some(bounds) = finding_focus::camera_bounds(&focus, asset.snapshot().bounds)
-                {
-                    self.camera.fit(bounds);
+                // Owner 13.12: the camera keeps its place and distance; it
+                // only turns so the finding faces it.
+                if let Some(b) = focus.bounds {
+                    self.camera
+                        .face(std::array::from_fn(|i| (b.min[i] + b.max[i]) * 0.5));
                 }
                 eprintln!(
                     "finding_focus code={} mesh={} count={} fetched={} drawn={} instances={} ms={}",
@@ -5813,7 +5932,16 @@ impl App {
             })
         {
             self.smoke_focus = 2;
-            self.show_finding(0);
+            let first = self.current.as_ref().and_then(|a| {
+                a.diagnostics()
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.findings.first())
+                    .map(scan::FindingKey::of)
+            });
+            if let Some(key) = first {
+                self.show_finding(key);
+            }
         }
         self.focus_overlay(view_w, view_h);
         if self.smoke_focus == 2 {
@@ -5987,8 +6115,17 @@ impl App {
         };
         // The far plane reaches every model and the floor, also when the
         // camera is focused on one of them (owner 2026-11-29: the cut line).
+        // Owner 13.12 («невидимая стена»): in Basic too — after the camera
+        // framed a small part (a finding, an object) the far plane followed
+        // that part and cut the rest of the model, its floor and shadows.
+        let scene_bounds = compare_bounds.or_else(|| {
+            self.current
+                .as_ref()
+                .filter(|_| self.parked.is_none())
+                .map(|asset| asset.snapshot().bounds)
+        });
         self.camera
-            .reach_bounds(compare_bounds.filter(|_| !viewports_on));
+            .reach_bounds(scene_bounds.filter(|_| !viewports_on));
         let renderer = self.renderer.as_mut().expect("Drawable renderer checked");
         renderer.set_outline(outline);
         let (width, height) = frame.scene.map_or((1, 1), |r| (r.width, r.height));
@@ -6432,8 +6569,11 @@ impl App {
         if let Some((mesh, kind)) = actions.preview {
             self.request_edit(EditKind::from_repair(mesh, kind));
         }
-        if let Some(index) = actions.show_finding {
-            self.show_finding(index);
+        if let Some(key) = actions.show_finding {
+            self.show_finding(key);
+        }
+        if let Some(level) = actions.scan {
+            self.start_scan(level);
         }
         if actions.clear_focus && self.focus.take().is_some() {
             eprintln!("finding_focus cleared");
@@ -6534,6 +6674,9 @@ impl App {
             return Ok(());
         }
         self.poll_import()?;
+        // ADR-0083: before any early return, so a finished scan is taken
+        // also while an import or an edit runs.
+        self.advance_scan();
         // ADR-0075: clips play only in the Animation mode (Compare keeps
         // its own clip controls, ADR-0068).
         self.playback.rest_only = matches!(
@@ -6830,6 +6973,7 @@ impl App {
                         && frames >= *before + 5
                         && !self.smoke_crash
                         && self.restored_from.is_none()
+                        && !matches!(self.smoke_scan, 1 | 2)
                         && self.recovering.is_none() =>
                 {
                     native::request_close(window)?;
@@ -7299,6 +7443,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_modes = false;
     let mut smoke_move = None;
     let mut smoke_focus = false;
+    let mut smoke_scan = false;
     let mut smoke_crash = false;
     let mut smoke_recover = false;
     let mut vsync_arg = None;
@@ -7483,6 +7628,7 @@ fn run() -> GpuResult<()> {
             "--smoke-morph" => smoke_morph = true,
             "--smoke-modes" => smoke_modes = true,
             "--smoke-focus" => smoke_focus = true,
+            "--smoke-scan" => smoke_scan = true,
             "--smoke-move-to" => {
                 let value = args.next().ok_or("--smoke-move-to needs X,Y")?;
                 let (x, y) = value.split_once(',').ok_or("--smoke-move-to needs X,Y")?;
@@ -7903,6 +8049,10 @@ fn run() -> GpuResult<()> {
         smoke_crash,
         session,
         autosaves: recovery::new_autosaves(),
+        scan: None,
+        scans: scan::new_scans(),
+        scan_running: None,
+        smoke_scan: u8::from(smoke_scan),
         autosave_folder,
         autosaved: None,
         autosave_seen: None,

@@ -59,7 +59,8 @@ pub enum TopMenu {
     View,
     Shading,
     Grid,
-    Lamp,
+    // Owner 13.12: «Лампа» left the top bar (the lamp button in the Basic
+    // bar opens its settings on a right click).
     Exposure,
     Scene,
     Sky,
@@ -237,8 +238,10 @@ pub struct Actions {
     pub cancel: bool,
     /// Start a read-only repair preview for this source primitive.
     pub preview: Option<(ad_document::MeshId, ad_heal::RepairKind)>,
-    /// ADR-0082: show the finding with this place in the report on the model.
-    pub show_finding: Option<usize>,
+    /// ADR-0082: show this finding on the model.
+    pub show_finding: Option<crate::scan::FindingKey>,
+    /// ADR-0083: scan the model at this level.
+    pub scan: Option<crate::scan::Level>,
     /// ADR-0082: stop showing it.
     pub clear_focus: bool,
     pub apply: bool,
@@ -689,6 +692,8 @@ pub struct ViewerUi {
     #[cfg(test)]
     basic_gizmo_rects: [egui::Rect; 2],
     #[cfg(test)]
+    lamp_button_rect: egui::Rect,
+    #[cfg(test)]
     basic_place_rects: [egui::Rect; 2],
     #[cfg(test)]
     reset_view_rect: egui::Rect,
@@ -718,7 +723,11 @@ pub struct ViewerUi {
     /// ADR-0075: the mode outside Multi Compare (never `Mode::Compare`).
     pub work: Mode,
     health_page: HealthPage,
-    carousel: crate::diagnostic_ui::Carousel,
+    /// ADR-0083: the three card ribbons (Deep/Full, Fast/Balanced, System).
+    carousels: [crate::diagnostic_ui::Carousel; 3],
+    /// ADR-0083: the current scan's cards, and the level running now.
+    pub scan: Option<std::sync::Arc<crate::scan::Scan>>,
+    pub scanning: Option<crate::scan::Level>,
     /// Lamp part under the pointer or held in the last frame.
     lamp_hot: Option<LampPart>,
     help: bool,
@@ -937,7 +946,9 @@ impl Default for ViewerUi {
             work: Mode::Basic,
             playback: crate::rig_playback::Controls::default(),
             health_page: HealthPage::Analysis,
-            carousel: Default::default(),
+            carousels: Default::default(),
+            scan: None,
+            scanning: None,
             lamp_hot: None,
             help: false,
             tree: SceneTree::default(),
@@ -964,6 +975,8 @@ impl Default for ViewerUi {
             basic_bar_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             basic_gizmo_rects: [egui::Rect::NOTHING; 2],
+            #[cfg(test)]
+            lamp_button_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             basic_place_rects: [egui::Rect::NOTHING; 2],
             #[cfg(test)]
@@ -2906,7 +2919,6 @@ mod tests {
                 TopMenu::View,
                 TopMenu::Shading,
                 TopMenu::Grid,
-                TopMenu::Lamp,
                 TopMenu::Exposure,
                 TopMenu::Scene,
                 TopMenu::Sky,
@@ -2929,9 +2941,9 @@ mod tests {
         click(&mut ui, None, view, size);
         assert_eq!(ui.menu, Some(TopMenu::View));
         // Another menu button switches menus.
-        let lamp = rect_of(TopMenu::Lamp);
-        click(&mut ui, None, lamp, size);
-        assert_eq!(ui.menu, Some(TopMenu::Lamp));
+        let exposure = rect_of(TopMenu::Exposure);
+        click(&mut ui, None, exposure, size);
+        assert_eq!(ui.menu, Some(TopMenu::Exposure));
         // A press in the viewport closes the menu.
         let (out, rect, _) = ui.layout(raw(size.0, size.1), None, false);
         out.drop_without_applying_deltas();
@@ -3182,7 +3194,6 @@ FORMAT=32-bit_rle_rgbe
                 TopMenu::Settings,
                 TopMenu::View,
                 TopMenu::Grid,
-                TopMenu::Lamp,
                 TopMenu::Exposure,
                 TopMenu::Scene,
                 TopMenu::Sky,
@@ -3354,6 +3365,14 @@ FORMAT=32-bit_rle_rgbe
             })
             .collect()
     }
+    /// ADR-0083: the cards main gives the UI (Fast from the report).
+    fn with_scan(ui: &mut ViewerUi, asset: &PreparedAsset) {
+        let report = asset.diagnostics().as_ref().unwrap();
+        ui.scan = Some(std::sync::Arc::new(crate::scan::fast(
+            asset.document(),
+            report,
+        )));
+    }
     fn warm(ui: &mut ViewerUi, asset: Option<&PreparedAsset>, size: (f32, f32)) {
         for _ in 0..3 {
             let (out, _, _) = ui.layout(raw(size.0, size.1), asset, false);
@@ -3376,20 +3395,21 @@ FORMAT=32-bit_rle_rgbe
         let count = asset.diagnostics().as_ref().unwrap().findings.len();
         assert!(count >= 3, "{count}");
         let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
         let size = (1300., 1000.);
         warm(&mut ui, Some(&asset), size);
-        assert_eq!(ui.carousel.index, 0);
-        let next = ui.carousel.next_rect;
+        assert_eq!(ui.carousels[1].index, 0);
+        let next = ui.carousels[1].next_rect;
         click(&mut ui, Some(&asset), next, size);
-        assert_eq!(ui.carousel.index, 1);
-        let prev = ui.carousel.prev_rect;
+        assert_eq!(ui.carousels[1].index, 1);
+        let prev = ui.carousels[1].prev_rect;
         // egui hit-tests with the last frame: hover once over the button that
         // has just become enabled, as a real pointer does.
         warm(&mut ui, Some(&asset), size);
         click(&mut ui, Some(&asset), prev, size);
-        assert_eq!(ui.carousel.index, 0);
+        assert_eq!(ui.carousels[1].index, 0);
         // Right arrow with the pointer over the panel.
-        let card = ui.carousel.card_rect;
+        let card = ui.carousels[1].card_rect;
         assert!(card.is_positive());
         for key in [
             egui::Key::ArrowRight,
@@ -3410,9 +3430,9 @@ FORMAT=32-bit_rle_rgbe
             let (out, _, _) = ui.layout(input, Some(&asset), false);
             out.drop_without_applying_deltas();
         }
-        assert_eq!(ui.carousel.index, 1);
+        assert_eq!(ui.carousels[1].index, 1);
         // Swipe left on the card: next card; swipe right: back.
-        let card = ui.carousel.card_rect;
+        let card = ui.carousels[1].card_rect;
         drag(
             &mut ui,
             Some(&asset),
@@ -3420,8 +3440,8 @@ FORMAT=32-bit_rle_rgbe
             egui::vec2(-120., 0.),
             size,
         );
-        assert_eq!(ui.carousel.index, 2);
-        let card = ui.carousel.card_rect;
+        assert_eq!(ui.carousels[1].index, 2);
+        let card = ui.carousels[1].card_rect;
         drag(
             &mut ui,
             Some(&asset),
@@ -3429,7 +3449,91 @@ FORMAT=32-bit_rle_rgbe
             egui::vec2(120., 0.),
             size,
         );
-        assert_eq!(ui.carousel.index, 1);
+        assert_eq!(ui.carousels[1].index, 1);
+    }
+    /// Owner 13.12: the lamp button in the Basic bar shows or hides the
+    /// lamp's icon; a right click opens every lamp setting.
+    #[test]
+    fn the_lamp_button_toggles_the_icon_and_opens_its_settings() {
+        let asset = fixture("Pbr_Factors.glb");
+        let mut ui = ViewerUi::default();
+        let size = (1600., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let button = ui.lamp_button_rect;
+        assert!(button.is_positive());
+        let shown = ui.lamp_icon;
+        click(&mut ui, Some(&asset), button, size);
+        assert_eq!(ui.lamp_icon, !shown);
+        warm(&mut ui, Some(&asset), size);
+        click(&mut ui, Some(&asset), button, size);
+        assert_eq!(ui.lamp_icon, shown);
+        // Right click: the settings menu (its first line is the lamp switch).
+        for pressed in [true, false] {
+            let mut input = raw(size.0, size.1);
+            input.events = vec![
+                egui::Event::PointerMoved(button.center()),
+                egui::Event::PointerButton {
+                    pos: button.center(),
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ];
+            let (out, _, _) = ui.layout(input, Some(&asset), false);
+            out.drop_without_applying_deltas();
+        }
+        let (out, _, _) = ui.layout(raw(size.0, size.1), Some(&asset), false);
+        let text = format!("{:?}", out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(
+            text.contains("Лампа включена"),
+            "the lamp settings are open"
+        );
+    }
+    /// Owner 13.12: a typed card number goes straight to that card (Enter
+    /// or «»»); a number past the end goes to the last card.
+    #[test]
+    fn a_typed_card_number_goes_straight_to_that_card() {
+        let asset = fixture("Geometry_Findings.glb");
+        let count = asset.diagnostics().as_ref().unwrap().findings.len();
+        assert!(count >= 3, "{count}");
+        let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let type_number = |ui: &mut ViewerUi, text: &str, enter: bool| {
+            let field = ui.carousels[1].jump_rect;
+            click(ui, Some(&asset), field, size);
+            let mut input = raw(size.0, size.1);
+            input.events = vec![key(egui::Key::End)];
+            input
+                .events
+                .extend(std::iter::repeat_n(key(egui::Key::Backspace), 8));
+            input.events.push(egui::Event::Text(text.into()));
+            if enter {
+                input.events.push(key(egui::Key::Enter));
+            }
+            let (out, _, _) = ui.layout(input, Some(&asset), false);
+            out.drop_without_applying_deltas();
+            warm(ui, Some(&asset), size);
+        };
+        type_number(&mut ui, "3", true);
+        assert_eq!(ui.carousels[1].index, 2);
+        type_number(&mut ui, "9999", true);
+        assert_eq!(ui.carousels[1].index, count - 1);
+        // Typed without Enter, then «»».
+        type_number(&mut ui, "2", false);
+        assert_eq!(ui.carousels[1].index, count - 1);
+        let go = ui.carousels[1].go_rect;
+        click(&mut ui, Some(&asset), go, size);
+        assert_eq!(ui.carousels[1].index, 1);
     }
     /// ADR-0082 (owner 13.12): a click on the middle of «Показать на модели»
     /// (and on its corners) shows the finding; the card's swipe area must not
@@ -3438,9 +3542,10 @@ FORMAT=32-bit_rle_rgbe
     fn the_show_on_model_button_takes_clicks_on_itself() {
         let asset = fixture("Geometry_Findings.glb");
         let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
         let size = (1300., 1000.);
         warm(&mut ui, Some(&asset), size);
-        let button = ui.carousel.show_rect;
+        let button = ui.carousels[1].show_rect;
         assert!(button.is_positive());
         for at in [
             button.right_bottom() - egui::vec2(3., 3.),
@@ -3457,8 +3562,15 @@ FORMAT=32-bit_rle_rgbe
             out.drop_without_applying_deltas();
             let at = egui::Rect::from_center_size(at, egui::vec2(1., 1.));
             let actions = click(&mut ui, Some(&asset), at, size);
-            assert_eq!(actions.show_finding, Some(0), "click at {:?}", at.center());
-            assert_eq!(ui.carousel.index, 0);
+            let first =
+                crate::scan::FindingKey::of(&asset.diagnostics().as_ref().unwrap().findings[0]);
+            assert_eq!(
+                actions.show_finding,
+                Some(first),
+                "click at {:?}",
+                at.center()
+            );
+            assert_eq!(ui.carousels[1].index, 0);
             warm(&mut ui, Some(&asset), size);
         }
     }

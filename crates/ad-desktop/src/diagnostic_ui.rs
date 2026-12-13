@@ -130,6 +130,14 @@ pub fn card(finding: &ad_analysis::Finding) -> Card {
 
 /// State of the card carousel.
 pub struct Carousel {
+    /// The ribbon's place last frame (the arrows turn the hovered ribbon).
+    area: egui::Rect,
+    /// Owner 13.12: the number typed to go straight to a card.
+    jump: String,
+    #[cfg(test)]
+    pub jump_rect: egui::Rect,
+    #[cfg(test)]
+    pub go_rect: egui::Rect,
     /// The card's rect last frame: the swipe area is registered under the
     /// card's buttons with it (ADR-0082, owner 13.12: a swipe area added
     /// after the buttons took their clicks).
@@ -149,6 +157,12 @@ pub struct Carousel {
 impl Default for Carousel {
     fn default() -> Self {
         Self {
+            area: egui::Rect::NOTHING,
+            jump: String::new(),
+            #[cfg(test)]
+            jump_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            go_rect: egui::Rect::NOTHING,
             card: egui::Rect::NOTHING,
             index: 0,
             swipe: 0.,
@@ -203,14 +217,18 @@ fn arrow_button(ui: &mut egui::Ui, enabled: bool, dir: egui::Vec2, hint: &str) -
 /// «Анализ»: summary, coverage and one finding card at a time. Cards change
 /// with the ◀ ▶ buttons, a horizontal swipe on the card, or the Left/Right
 /// keys while the pointer is over the panel. Returns a requested preview.
+#[allow(clippy::too_many_arguments)]
 pub fn analysis(
     ui: &mut egui::Ui,
     asset: Option<&PreparedAsset>,
     icons: &crate::icons::Icons,
-    carousel: &mut Carousel,
+    carousels: &mut [Carousel; 3],
     can_preview: bool,
     buttons: &mut PreviewButtons,
-    show: &mut Option<usize>,
+    show: &mut Option<crate::scan::FindingKey>,
+    scan: Option<&crate::scan::Scan>,
+    scanning: Option<crate::scan::Level>,
+    scan_request: &mut Option<crate::scan::Level>,
 ) -> Option<PreviewRequest> {
     let mut preview = None;
     ui.weak("Исходные примитивы, включая неактивные; каждый проверен один раз. Экземпляры и преобразования просмотра не учитываются. Ремонт не выполняется.");
@@ -232,197 +250,95 @@ pub fn analysis(
                     "Анализ частичный. Сохранённые замечания доступны; часть проверок не завершена.",
                 );
             }
-            ui.collapsing("Объём проверок", |ui| {
-                for c in &report.coverage {
-                    let reason = match c.reason {
-                        None => "завершено",
-                        Some(ad_analysis::LimitReason::Findings) => "лимит результатов",
-                        Some(ad_analysis::LimitReason::Scratch) => "лимит памяти",
-                        Some(ad_analysis::LimitReason::Allocation) => "недостаточно памяти",
-                        Some(ad_analysis::LimitReason::Unsupported) => {
-                            ad_analysis::StreamGap::Uncovered.reason()
-                        }
-                        Some(ad_analysis::LimitReason::MorphTangents) => {
-                            ad_analysis::StreamGap::MorphTangents.reason()
-                        }
-                    };
-                    let label = coverage_text(c, report.primitives);
-                    let detail = format!(
-                        "{label}. Пропущенные примитивы: {:?}. Исключено граней с повторными индексами: {}. Первое ограничение: {}.",
-                        c.omitted_samples().iter().map(|m| m.0).collect::<Vec<_>>(),
-                        c.excluded_triangles,
-                        reason
-                    );
-                    ui.add(egui::Label::new(label).truncate()).hint(detail);
-                }
-            });
-            let count = report.findings.len();
-            if count == 0 {
-                // ADR-0068 §7: a check when every check ran, a warning sign
-                // when some did not finish.
-                ui.horizontal(|ui| {
-                    let icon = if report.is_complete() {
-                        crate::icons::Icon::Ok
-                    } else {
-                        crate::icons::Icon::Warning
-                    };
-                    if let Some(image) = icons.image(icon, 24.) {
-                        ui.add(image);
+            // Owner 13.12: opens beside the panel.
+            crate::flyout::show(
+                ui,
+                "coverage",
+                "Объём проверок",
+                crate::flyout::Side::Left,
+                |ui| {
+                    for c in &report.coverage {
+                        let reason = match c.reason {
+                            None => "завершено",
+                            Some(ad_analysis::LimitReason::Findings) => "лимит результатов",
+                            Some(ad_analysis::LimitReason::Scratch) => "лимит памяти",
+                            Some(ad_analysis::LimitReason::Allocation) => "недостаточно памяти",
+                            Some(ad_analysis::LimitReason::Unsupported) => {
+                                ad_analysis::StreamGap::Uncovered.reason()
+                            }
+                            Some(ad_analysis::LimitReason::MorphTangents) => {
+                                ad_analysis::StreamGap::MorphTangents.reason()
+                            }
+                        };
+                        let label = coverage_text(c, report.primitives);
+                        let detail = format!(
+                            "{label}. Пропущенные примитивы: {:?}. Исключено граней с повторными индексами: {}. Первое ограничение: {}.",
+                            c.omitted_samples().iter().map(|m| m.0).collect::<Vec<_>>(),
+                            c.excluded_triangles,
+                            reason
+                        );
+                        ui.add(egui::Label::new(label).truncate()).hint(detail);
                     }
-                    ui.label(empty_result_text(report));
-                });
-                return None;
-            }
-            carousel.index = carousel.index.min(count - 1);
-            // The whole visible panel, not only what is laid out so far.
-            let hovered = ui
-                .ctx()
-                .pointer_hover_pos()
-                .is_some_and(|p| ui.clip_rect().contains(p));
-            ui.add_space(6.);
-            ui.horizontal(|ui| {
-                let prev = arrow_button(
-                    ui,
-                    carousel.index > 0,
-                    egui::vec2(-1., 0.),
-                    "Предыдущая карточка · стрелка влево или свайп вправо",
-                );
-                #[cfg(test)]
-                {
-                    carousel.prev_rect = prev.rect;
-                }
-                if prev.clicked() {
-                    carousel.index -= 1;
-                }
-                if let Some(image) = icons.image(crate::icons::Icon::Warning, 20.) {
-                    ui.add(image).hint(format!("Замечаний: {count}"));
-                }
-                ui.label(format!("Карточка {} из {}", carousel.index + 1, count));
-                let next = arrow_button(
-                    ui,
-                    carousel.index + 1 < count,
-                    egui::vec2(1., 0.),
-                    "Следующая карточка · стрелка вправо или свайп влево",
-                );
-                #[cfg(test)]
-                {
-                    carousel.next_rect = next.rect;
-                }
-                if next.clicked() {
-                    carousel.index += 1;
-                }
-            });
-            if hovered && !ui.ctx().egui_wants_keyboard_input() {
-                let (left, right) = ui.input(|i| {
-                    (
-                        i.key_pressed(egui::Key::ArrowLeft),
-                        i.key_pressed(egui::Key::ArrowRight),
-                    )
-                });
-                if left && carousel.index > 0 {
-                    carousel.index -= 1;
-                }
-                if right && carousel.index + 1 < count {
-                    carousel.index += 1;
-                }
-            }
-            let finding = &report.findings[carousel.index];
-            let text = card(finding);
-            let accent = if finding.severity == ad_analysis::Severity::Information {
-                Color32::from_rgb(110, 160, 230)
-            } else {
-                Color32::from_rgb(240, 170, 90)
+                },
+            );
+            // ADR-0083: scanning by execution level, and the cards in three
+            // ribbons (owner 13.12).
+            level_buttons(ui, scan, scanning, scan_request);
+            let Some(scan) =
+                scan.filter(|s| s.document == document.id() && s.revision == document.revision())
+            else {
+                ui.weak("Карточки готовятся…");
+                return preview;
             };
-            // Swipe: a horizontal drag across the card turns it. Registered
-            // before the card's widgets, so its buttons lie on top of it.
-            let swipe = carousel.card.is_positive().then(|| {
-                ui.interact(
-                    carousel.card,
-                    ui.id().with("card_swipe"),
-                    egui::Sense::drag(),
-                )
-            });
-            let frame = egui::Frame::group(ui.style())
-                .fill(ui.visuals().faint_bg_color)
-                .stroke(egui::Stroke::new(1.5, accent))
-                .corner_radius(8.)
-                .inner_margin(12.);
-            let shown = frame.show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                // Text selection would take the swipe drag.
-                ui.style_mut().interaction.selectable_labels = false;
-                ui.horizontal(|ui| {
-                    ui.colored_label(accent, egui::RichText::new(text.code).strong().size(18.));
-                    ui.label(text.severity);
-                });
-                ui.strong(text.label);
-                ui.add_space(4.);
-                ui.label(&text.metadata);
-                // ADR-0082 (review A): every element on the model.
-                let shown = ui
-                    .button("Показать на модели")
-                    .hint("Камера на деталь; подсвечены все элементы находки во всех экземплярах детали (до 200 000).");
-                #[cfg(test)]
-                {
-                    carousel.show_rect = shown.rect;
-                }
-                if shown.clicked() {
-                    *show = Some(carousel.index);
-                }
-                ui.add(egui::Label::new(egui::RichText::new(&text.samples).weak()).wrap());
-                if let Some((kind, hint)) = text.repair {
-                    ui.add_space(6.);
-                    let allowed = kind.allowed_on(document);
-                    let button = ui
-                        .add_enabled(
-                            can_preview && allowed,
-                            egui::Button::new("Предпросмотр ремонта…"),
-                        )
-                        .hint(repair_hint(hint, allowed));
-                    buttons.push((kind, button.rect));
-                    if button.clicked() {
-                        preview = Some((finding.mesh, kind));
-                    }
-                } else {
-                    ui.add_space(6.);
-                    ui.weak("Автоматического ремонта для этого правила нет.");
-                }
-            });
-            #[cfg(test)]
+            let [top, middle, bottom] = crate::scan::ribbons(scan);
+            for (i, (title, cards)) in [
+                ("Углублённые и полные", top),
+                ("Быстрые и сбалансированные", middle),
+                ("Система", bottom),
+            ]
+            .into_iter()
+            .enumerate()
             {
-                carousel.card_rect = shown.response.rect;
-            }
-            carousel.card = shown.response.rect;
-            if let Some(swipe) = swipe {
-                if swipe.dragged() {
-                    carousel.swipe += swipe.drag_delta().x;
-                }
-                if swipe.drag_stopped() {
-                    if carousel.swipe <= -60. && carousel.index + 1 < count {
-                        carousel.index += 1;
-                    } else if carousel.swipe >= 60. && carousel.index > 0 {
-                        carousel.index -= 1;
+                let carousel = &mut carousels[i];
+                ui.push_id(("ribbon", i), |ui| {
+                    ui.add_space(6.);
+                    ui.strong(title);
+                    if cards.is_empty() {
+                        if i == 1 {
+                            ui.horizontal(|ui| {
+                                let icon = if report.is_complete() {
+                                    crate::icons::Icon::Ok
+                                } else {
+                                    crate::icons::Icon::Warning
+                                };
+                                if let Some(image) = icons.image(icon, 24.) {
+                                    ui.add(image);
+                                }
+                                ui.label(empty_result_text(report));
+                            });
+                        } else {
+                            ui.weak(if i == 0 {
+                                "Карточек нет: запустите «Углублённый» или «Полный»."
+                            } else {
+                                "Системных карточек нет."
+                            });
+                        }
+                        return;
                     }
-                    carousel.swipe = 0.;
-                }
-            }
-            // Position dots (at most 15, the current one bright).
-            let dots = count.min(15);
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.), egui::Sense::hover());
-            let first = carousel.index.saturating_sub(dots / 2).min(count - dots);
-            for i in 0..dots {
-                let x = rect.center().x + (i as f32 - (dots as f32 - 1.) / 2.) * 12.;
-                let current = first + i == carousel.index;
-                ui.painter().circle_filled(
-                    egui::pos2(x, rect.center().y),
-                    if current { 4. } else { 2.5 },
-                    if current {
-                        accent
-                    } else {
-                        ui.visuals().weak_text_color()
-                    },
-                );
+                    if let Some(request) = ribbon(
+                        ui,
+                        &cards,
+                        report,
+                        document,
+                        icons,
+                        carousel,
+                        can_preview,
+                        buttons,
+                        show,
+                    ) {
+                        preview = Some(request);
+                    }
+                });
             }
         }
         Some((_, Err(error))) => {
@@ -441,6 +357,277 @@ pub fn analysis(
     ui.add_space(8.);
     ui.weak("Связность — по индексам, без склеивания позиций и подсчёта физических деталей. UV: наличие UV0, точная площадь, диапазон всех каналов. Перекрытия UV, ориентация, материалы и скелет не проверяются.");
     preview
+}
+
+/// ADR-0083: one ribbon of cards — arrows, a number field, swipes, the
+/// card coloured by its level, «Показать на модели» and the repair preview
+/// for a finding.
+#[allow(clippy::too_many_arguments)]
+fn ribbon(
+    ui: &mut egui::Ui,
+    cards: &[&crate::scan::ScanCard],
+    report: &ad_analysis::Report,
+    document: &ad_document::AssetDocument,
+    icons: &crate::icons::Icons,
+    carousel: &mut Carousel,
+    can_preview: bool,
+    buttons: &mut PreviewButtons,
+    show: &mut Option<crate::scan::FindingKey>,
+) -> Option<PreviewRequest> {
+    let mut preview = None;
+    let count = cards.len();
+    carousel.index = carousel.index.min(count - 1);
+    // This ribbon only (last frame's place), so the arrows turn the
+    // ribbon under the pointer.
+    let hovered = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|p| carousel.area.contains(p));
+    let top = ui.cursor().top();
+    ui.add_space(6.);
+    ui.horizontal(|ui| {
+        let prev = arrow_button(
+            ui,
+            carousel.index > 0,
+            egui::vec2(-1., 0.),
+            "Предыдущая карточка · стрелка влево или свайп вправо",
+        );
+        #[cfg(test)]
+        {
+            carousel.prev_rect = prev.rect;
+        }
+        if prev.clicked() {
+            carousel.index -= 1;
+        }
+        let _ = icons;
+        // Owner 13.12: type a card's number and go straight to it
+        // (Enter or «»»).
+        ui.label("Карточка");
+        let field_id = ui.id().with("card_jump");
+        let editing = ui.ctx().memory(|m| m.has_focus(field_id));
+        if !editing {
+            carousel.jump = (carousel.index + 1).to_string();
+        }
+        let width = 10. + 9. * count.to_string().len() as f32;
+        let field = ui
+            .add(
+                egui::TextEdit::singleline(&mut carousel.jump)
+                    .id(field_id)
+                    .desired_width(width)
+                    .char_limit(7)
+                    .horizontal_align(egui::Align::Center),
+            )
+            .hint(format!(
+                "Номер карточки от 1 до {count}: впишите и нажмите Enter или «»»"
+            ));
+        carousel.jump.retain(|c| c.is_ascii_digit());
+        ui.label(format!("из {count}"));
+        let go = ui
+            .add_enabled(count > 1, egui::Button::new("»"))
+            .hint("Перейти к карточке с вписанным номером");
+        #[cfg(test)]
+        {
+            carousel.jump_rect = field.rect;
+            carousel.go_rect = go.rect;
+        }
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (entered || go.clicked())
+            && let Ok(number) = carousel.jump.parse::<usize>()
+        {
+            carousel.index = number.clamp(1, count) - 1;
+            carousel.jump = (carousel.index + 1).to_string();
+        }
+        let next = arrow_button(
+            ui,
+            carousel.index + 1 < count,
+            egui::vec2(1., 0.),
+            "Следующая карточка · стрелка вправо или свайп влево",
+        );
+        #[cfg(test)]
+        {
+            carousel.next_rect = next.rect;
+        }
+        if next.clicked() {
+            carousel.index += 1;
+        }
+    });
+    if hovered && !ui.ctx().egui_wants_keyboard_input() {
+        let (left, right) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+            )
+        });
+        if left && carousel.index > 0 {
+            carousel.index -= 1;
+        }
+        if right && carousel.index + 1 < count {
+            carousel.index += 1;
+        }
+    }
+    let shown_card = cards[carousel.index];
+    let finding = shown_card
+        .finding
+        .and_then(|key| key.find(report))
+        .map(|(_, f)| f);
+    let [r, g, b] = shown_card.level.color();
+    let accent = Color32::from_rgb(r, g, b);
+    // Swipe: a horizontal drag across the card turns it. Registered
+    // before the card's widgets, so its buttons lie on top of it.
+    let swipe = carousel.card.is_positive().then(|| {
+        ui.interact(
+            carousel.card,
+            ui.id().with("card_swipe"),
+            egui::Sense::drag(),
+        )
+    });
+    let frame = egui::Frame::group(ui.style())
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(egui::Stroke::new(1.5, accent))
+        .corner_radius(8.)
+        .inner_margin(12.);
+    let shown = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        // Text selection would take the swipe drag.
+        ui.style_mut().interaction.selectable_labels = false;
+        ui.horizontal(|ui| {
+            ui.colored_label(
+                accent,
+                egui::RichText::new(&shown_card.code).strong().size(18.),
+            );
+            if let Some(severity) = shown_card.severity {
+                ui.label(severity);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.colored_label(
+                    accent,
+                    format!("{} {}", shown_card.level.mark(), shown_card.level.label()),
+                )
+                .hint(shown_card.level.hint());
+            });
+        });
+        ui.strong(&shown_card.title);
+        ui.add_space(4.);
+        if let Some(first) = shown_card.lines.first() {
+            ui.label(first);
+        }
+        // ADR-0082 (review A): every element on the model.
+        if let Some(key) = shown_card.finding {
+            let shown = ui
+                .button("Показать на модели")
+                .hint("Подсветить все элементы находки во всех экземплярах детали (до 200 000); камера только поворачивается к ней.");
+            #[cfg(test)]
+            {
+                carousel.show_rect = shown.rect;
+            }
+            if shown.clicked() {
+                *show = Some(key);
+            }
+        }
+        for line in shown_card.lines.iter().skip(1) {
+            ui.add(egui::Label::new(egui::RichText::new(line).weak()).wrap());
+        }
+        let repair = finding.and_then(|f| card(f).repair.map(|r| (f, r)));
+        if let Some((finding, (kind, hint))) = repair {
+            ui.add_space(6.);
+            let allowed = kind.allowed_on(document);
+            let button = ui
+                .add_enabled(
+                    can_preview && allowed,
+                    egui::Button::new("Предпросмотр ремонта…"),
+                )
+                .hint(repair_hint(hint, allowed));
+            buttons.push((kind, button.rect));
+            if button.clicked() {
+                preview = Some((finding.mesh, kind));
+            }
+        } else if finding.is_some() {
+            ui.add_space(6.);
+            ui.weak("Автоматического ремонта для этого правила нет.");
+        }
+    });
+    #[cfg(test)]
+    {
+        carousel.card_rect = shown.response.rect;
+    }
+    carousel.card = shown.response.rect;
+    if let Some(swipe) = swipe {
+        if swipe.dragged() {
+            carousel.swipe += swipe.drag_delta().x;
+        }
+        if swipe.drag_stopped() {
+            if carousel.swipe <= -60. && carousel.index + 1 < count {
+                carousel.index += 1;
+            } else if carousel.swipe >= 60. && carousel.index > 0 {
+                carousel.index -= 1;
+            }
+            carousel.swipe = 0.;
+        }
+    }
+    // Position dots (at most 15, the current one bright).
+    let dots = count.min(15);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 14.), egui::Sense::hover());
+    let first = carousel.index.saturating_sub(dots / 2).min(count - dots);
+    for i in 0..dots {
+        let x = rect.center().x + (i as f32 - (dots as f32 - 1.) / 2.) * 12.;
+        let current = first + i == carousel.index;
+        ui.painter().circle_filled(
+            egui::pos2(x, rect.center().y),
+            if current { 4. } else { 2.5 },
+            if current {
+                accent
+            } else {
+                ui.visuals().weak_text_color()
+            },
+        );
+    }
+
+    carousel.area = egui::Rect::from_min_max(
+        egui::pos2(ui.min_rect().left(), top),
+        egui::pos2(ui.max_rect().right(), ui.cursor().top()),
+    );
+    preview
+}
+
+/// ADR-0083: the four scan buttons, coloured by level, and what ran last.
+fn level_buttons(
+    ui: &mut egui::Ui,
+    scan: Option<&crate::scan::Scan>,
+    scanning: Option<crate::scan::Level>,
+    request: &mut Option<crate::scan::Level>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Сканировать:");
+        for level in crate::scan::Level::SCANS {
+            let [r, g, b] = level.color();
+            let color = Color32::from_rgb(r, g, b);
+            let running = scanning == Some(level);
+            let button = egui::Button::new(
+                egui::RichText::new(format!("{} {}", level.mark(), level.label())).color(color),
+            )
+            .stroke(egui::Stroke::new(1.5, color))
+            .selected(scan.is_some_and(|s| s.level == level));
+            let response = ui
+                .add_enabled(scanning.is_none(), button)
+                .hint(level.hint());
+            if response.clicked() {
+                *request = Some(level);
+            }
+            if running {
+                ui.spinner();
+            }
+        }
+    });
+    if let Some(scan) = scan {
+        ui.weak(format!(
+            "Последнее сканирование: {} {} · {:.1} с · карточек {}",
+            scan.level.mark(),
+            scan.level.label(),
+            scan.millis as f64 / 1000.,
+            scan.cards.len()
+        ));
+    }
 }
 
 /// ADR-0070 §3a: why a repair is off on a model with a skin, clips or

@@ -56,7 +56,17 @@ pub fn build(
     finding: &Finding,
     cancel: &Cancellation,
 ) -> AssetResult<Focus> {
-    let document = asset.document();
+    build_on(asset.document(), asset.snapshot(), finding, cancel)
+}
+
+/// [`build`] on a document and its shown scene (the scan worker has no
+/// prepared asset).
+pub fn build_on(
+    document: &ad_document::AssetDocument,
+    snapshot: &ad_document::GeometrySnapshot,
+    finding: &Finding,
+    cancel: &Cancellation,
+) -> AssetResult<Focus> {
     let view = document.view();
     let gone = || {
         AssetError::new(
@@ -65,7 +75,6 @@ pub fn build(
         )
     };
     let detail = ad_analysis::detail(&view, finding, FETCH, cancel)?.ok_or_else(gone)?;
-    let snapshot = asset.snapshot();
     if snapshot.document_id != document.id() || snapshot.revision != document.revision() {
         return Err(gone());
     }
@@ -182,17 +191,43 @@ pub fn build(
         }
         Samples::MissingUv { .. } => {}
     }
-    // A rule about the whole primitive (or nothing drawable): its instances.
-    if focus.bounds.is_none() {
+    // A rule about the whole primitive (G009), or nothing drawable: each
+    // instance's box is outlined (owner 13.12: such cards showed nothing).
+    if focus.segments.is_empty() && focus.points.is_empty() {
+        let n = document
+            .primitives()
+            .get(finding.mesh.0)
+            .map_or(0, |m| m.positions.len()) as u32;
         for draw in &draws {
-            let n = document
-                .primitives()
-                .get(finding.mesh.0)
-                .map_or(0, |m| m.positions.len()) as u32;
+            let mut instance = None;
             for v in 0..n {
                 if let Some(p) = at(draw.vertex_start, v) {
-                    grow(&mut focus.bounds, p);
+                    grow(&mut instance, p);
                 }
+            }
+            let Some(b) = instance else { continue };
+            let corner = |i: usize| {
+                [
+                    if i & 1 == 0 { b.min[0] } else { b.max[0] },
+                    if i & 2 == 0 { b.min[1] } else { b.max[1] },
+                    if i & 4 == 0 { b.min[2] } else { b.max[2] },
+                ]
+            };
+            for (a, b) in [
+                (0, 1),
+                (2, 3),
+                (4, 5),
+                (6, 7),
+                (0, 2),
+                (1, 3),
+                (4, 6),
+                (5, 7),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+            ] {
+                add_segment(&mut focus, corner(a), corner(b));
             }
         }
     }
@@ -204,26 +239,6 @@ pub fn build(
     }
     focus.drawn = focus.segments.len() + focus.points.len();
     Ok(focus)
-}
-
-/// Bounds for the camera: at least a twentieth of the model's size around
-/// the elements, so one vertex does not fill the screen.
-pub fn camera_bounds(focus: &Focus, model: Bounds) -> Option<Bounds> {
-    let b = focus.bounds?;
-    let size = (0..3)
-        .map(|i| model.max[i] - model.min[i])
-        .fold(0f32, f32::max);
-    let least = size / 20.;
-    let mut out = b;
-    for i in 0..3 {
-        let extent = b.max[i] - b.min[i];
-        if extent < least {
-            let grow = (least - extent) / 2.;
-            out.min[i] -= grow;
-            out.max[i] += grow;
-        }
-    }
-    Some(out)
 }
 
 trait CheckEvery {
@@ -298,14 +313,9 @@ mod tests {
                 }
                 _ => {}
             }
-            let model = asset.snapshot().bounds;
-            let view = camera_bounds(&focus, model).unwrap();
-            let size = (0..3)
-                .map(|i| model.max[i] - model.min[i])
-                .fold(0f32, f32::max);
-            for i in 0..3 {
-                assert!(view.max[i] - view.min[i] >= size / 20. - 1e-5);
-            }
+            assert!(focus.bounds.is_some(), "{}", focus.title);
+            // Something is always drawn (a box for a whole-primitive rule).
+            assert!(focus.drawn > 0, "{}", focus.title);
         }
         assert!(
             shown[0] > 0 && shown[1] > 0,

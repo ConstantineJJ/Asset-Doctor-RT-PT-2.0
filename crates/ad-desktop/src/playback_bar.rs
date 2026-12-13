@@ -89,6 +89,10 @@ impl ViewerUi {
             .collect();
         let bounds = asset.snapshot().bounds;
         let idle = self.edit.busy.is_none();
+        // Owner 13.12: with the lamp button the bar is wider; in a narrow
+        // viewport the buttons take short names (the hints keep the rest).
+        let compact = scene.width() < 680.;
+        let name = |long: &'static str, short: &'static str| if compact { short } else { long };
         let area = egui::Area::new(egui::Id::new("basic_bar"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
@@ -106,7 +110,7 @@ impl ViewerUi {
                         ui.horizontal(|ui| {
                             let model = self.model_gizmo_on && self.object_gizmo.is_none();
                             let model_button = ui
-                                .add(egui::Button::new("Гизмо модели").selected(model))
+                                .add(egui::Button::new(name("Гизмо модели", "Модель")).selected(model))
                                 .hint("Стрелки, кольца и квадрат двигают, поворачивают и масштабируют всю модель от нижней точки центра · каждое отпускание — одна правка");
                             if model_button.clicked() {
                                 self.object_gizmo = None;
@@ -116,7 +120,7 @@ impl ViewerUi {
                             let object_button = ui
                                 .add_enabled(
                                     object || !selected.is_empty(),
-                                    egui::Button::new("Гизмо объекта").selected(object),
+                                    egui::Button::new(name("Гизмо объекта", "Объект")).selected(object),
                                 )
                                 .hint("Гизмо на выбранных объектах (выберите их щелчком или в Work-Tree); персонаж со скелетом двигается за корень скелета");
                             if object_button.clicked() {
@@ -135,13 +139,13 @@ impl ViewerUi {
                             ui.separator();
                             ui.add_enabled_ui(idle, |ui| {
                                 let floor = ui
-                                    .button("На пол")
+                                    .button(name("На пол", "Пол"))
                                     .hint("Поставить нижнюю точку модели на Y = 0 · одна правка");
                                 if floor.clicked() {
                                     actions.place =
                                         Some(crate::model_gizmo::on_floor(self.placement, bounds));
                                 }
-                                let centre = ui.button("В центр").hint(
+                                let centre = ui.button(name("В центр", "Центр")).hint(
                                     "Нижнюю точку центра модели — над началом координат (X = Z = 0) · одна правка",
                                 );
                                 if centre.clicked() {
@@ -155,7 +159,7 @@ impl ViewerUi {
                                 if ui
                                     .add_enabled(
                                         !self.placement.is_identity(),
-                                        egui::Button::new("Сбросить положение"),
+                                        egui::Button::new(name("Сбросить положение", "Сброс")),
                                     )
                                     .hint("Вернуть модели исходное положение")
                                     .clicked()
@@ -163,6 +167,31 @@ impl ViewerUi {
                                     actions.model_reset = true;
                                 }
                             });
+                            // Owner 13.12: the lamp's icon in the viewport —
+                            // a click shows or hides it; a right click opens
+                            // every lamp setting (the former «Лампа» menu).
+                            ui.separator();
+                            let lamp = match self.icons.image(crate::icons::Icon::StudioLight, 22.) {
+                                Some(image) => egui::Button::image(image),
+                                None => egui::Button::new("Лампа"),
+                            }
+                            .selected(self.lamp_icon);
+                            let lamp = ui.add(lamp).hint(if self.lamp_icon {
+                                "Значок лампы во вьюпорте показан · щелчок — скрыть · правый щелчок — все настройки лампы"
+                            } else {
+                                "Значок лампы во вьюпорте скрыт · щелчок — показать · правый щелчок — все настройки лампы"
+                            });
+                            if lamp.clicked() {
+                                self.lamp_icon = !self.lamp_icon;
+                            }
+                            lamp.context_menu(|ui| {
+                                ui.set_min_width(300.);
+                                self.lamp_menu(ui, actions);
+                            });
+                            #[cfg(test)]
+                            {
+                                self.lamp_button_rect = lamp.rect;
+                            }
                         });
                     });
             });

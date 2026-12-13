@@ -65,9 +65,12 @@ pub enum Icon {
     /// Owner 2026-12-09: «авто-Compare» switch (refresh.png from the
     /// Crimson_Minimal_Style set).
     AutoCompare,
+    /// Owner 13.12: the lamp's switch in the Basic bar (26_studio_light.png
+    /// from the Crimson_Minimal_Style set).
+    StudioLight,
 }
 
-const ALL: [(Icon, &str, &[u8]); 36] = [
+const ALL: [(Icon, &str, &[u8]); 37] = [
     (
         Icon::Basic,
         "basic",
@@ -247,6 +250,11 @@ const ALL: [(Icon, &str, &[u8]); 36] = [
         Icon::AutoCompare,
         "refresh",
         include_bytes!("../../../assets/icons/refresh.png"),
+    ),
+    (
+        Icon::StudioLight,
+        "studio-light",
+        include_bytes!("../../../assets/icons/studio-light.png"),
     ),
 ];
 

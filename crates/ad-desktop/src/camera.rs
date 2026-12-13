@@ -72,6 +72,9 @@ pub struct Camera {
     /// ADR-0068: how far beyond the centre the view must still reach (all
     /// Compare models and their floor); 0 = the fitted model only.
     reach: f32,
+    /// Owner 13.12: the radius of the whole scene (0: unknown), so zooming
+    /// out from a small framed part still reaches the whole model.
+    scene_radius: f32,
 }
 impl Default for Camera {
     fn default() -> Self {
@@ -83,6 +86,7 @@ impl Default for Camera {
             pitch: 0.35,
             ortho: false,
             reach: 0.,
+            scene_radius: 0.,
         }
     }
 }
@@ -146,6 +150,10 @@ impl Camera {
     /// floor (four scene radii around it), so focusing one model of many
     /// does not cut the others or the floor; None: only the fitted model.
     pub fn reach_bounds(&mut self, scene: Option<Bounds>) {
+        self.scene_radius = scene.map_or(0., |b| {
+            let r = (Vec3::from_array(b.max) - Vec3::from_array(b.min)).length() * 0.5;
+            if r.is_finite() { r } else { 0. }
+        });
         self.reach = scene.map_or(0., |b| {
             let min = Vec3::from_array(b.min);
             let max = Vec3::from_array(b.max);
@@ -154,9 +162,26 @@ impl Camera {
             if reach.is_finite() { reach } else { 0. }
         });
     }
+    /// Closer: down to a twentieth of the framed radius. Farther (owner
+    /// 13.12: a model shrunk to a dot is easily lost): up to 60 radii of the
+    /// framed part or of the whole scene, whichever is larger.
     pub fn zoom(&mut self, steps: f32) {
-        self.distance =
-            (self.distance * (-steps * 0.15).exp()).clamp(self.radius * 0.05, self.radius * 1000.0);
+        let far = self.radius.max(self.scene_radius) * 60.0;
+        self.distance = (self.distance * (-steps * 0.15).exp())
+            .clamp(self.radius * 0.05, far.max(self.radius * 0.05));
+    }
+    /// Owner 13.12 («Показать на модели»): turn the camera around its
+    /// centre so it looks at `point` from the side it is on, without
+    /// moving the centre or changing the distance.
+    pub fn face(&mut self, point: [f32; 3]) {
+        let d = Vec3::from_array(point) - self.center;
+        if !d.is_finite() || d.length() < self.radius.max(1e-6) * 1e-3 {
+            return;
+        }
+        let d = d.normalize();
+        self.ortho = false;
+        self.yaw = d.x.atan2(d.z);
+        self.pitch = d.y.asin().clamp(-1.2, 1.2);
     }
     pub fn matrix(&self, width: u32, height: u32) -> [[f32; 4]; 4] {
         let aspect = width.max(1) as f32 / height.max(1) as f32;
@@ -269,6 +294,67 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clip-space depth of a world point (reversed Z: inside the view when
+    /// 0 < z/w <= 1).
+    fn depth(camera: &Camera, p: [f32; 3]) -> f32 {
+        let m = glam::Mat4::from_cols_array_2d(&camera.matrix(1600, 900));
+        let c = m * Vec3::from_array(p).extend(1.);
+        c.z / c.w
+    }
+
+    /// Owner 13.12 («невидимая стена»): framed on a small part and zoomed
+    /// out, the camera still sees the far side of the whole model and its
+    /// floor, which the far plane used to cut.
+    #[test]
+    fn a_small_framed_part_does_not_cut_the_rest_of_the_scene() {
+        let scene = Bounds {
+            min: [-1., 0., -1.],
+            max: [1., 2., 1.],
+        };
+        let mut camera = Camera::default();
+        camera.fit(Bounds {
+            min: [0.4, 1.4, 0.4],
+            max: [0.45, 1.45, 0.45],
+        });
+        camera.reach_bounds(Some(scene));
+        camera.zoom(-30.);
+        // The far corners of the model and the edges of its floor (4 radii;
+        // the floor's own corners have faded out by then).
+        let r = 3f32.sqrt();
+        for p in [
+            [-1., 0., -1.],
+            [1., 2., 1.],
+            [-4. * r, 0., 0.],
+            [0., 0., 4. * r],
+        ] {
+            let z = depth(&camera, p);
+            assert!(z > 0. && z <= 1., "{p:?} cut: depth {z}");
+        }
+        // Zooming out stops at 60 scene radii (the model never vanishes).
+        camera.zoom(-500.);
+        assert!(camera.distance <= r * 60. + 1e-3, "{}", camera.distance);
+    }
+
+    /// Owner 13.12: «Показать на модели» turns the camera to the finding
+    /// but keeps its centre and distance.
+    #[test]
+    fn facing_a_point_turns_without_moving_or_zooming() {
+        let mut camera = Camera::default();
+        camera.fit(Bounds {
+            min: [-1., -1., -1.],
+            max: [1., 1., 1.],
+        });
+        let (center, distance) = (camera.center, camera.distance);
+        camera.face([0., 0., -1.]);
+        assert_eq!((camera.center, camera.distance), (center, distance));
+        let eye = Vec3::from_array(camera.eye(900, 900));
+        assert!(eye.z < -1., "the camera is on the finding's side: {eye}");
+        // The centre itself: no turn.
+        let yaw = camera.yaw;
+        camera.face(center.to_array());
+        assert_eq!(camera.yaw, yaw);
+    }
     /// ADR-0068 (owner 2026-11-29): focused on one small model of many,
     /// the far plane still reaches the farthest model and the floor.
     #[test]
