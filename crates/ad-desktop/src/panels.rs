@@ -1825,6 +1825,10 @@ impl ViewerUi {
                 }
             });
         }
+        // ADR-0077 (F5): what the file holds.
+        egui::CollapsingHeader::new("Состав файла glTF")
+            .default_open(true)
+            .show(ui, |ui| file_facts(ui, asset.document()));
         ui.collapsing("Ограничения просмотра", |ui| {
             for note in asset.document().notes() {
                 ui.weak(note);
@@ -2421,6 +2425,64 @@ fn group_digits(value: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// ADR-0077 (F5): accessors (sparse), extensions, alpha modes, morph
+/// targets by mesh and clips with their lengths. Long lists show their
+/// first 40 entries.
+fn file_facts(ui: &mut egui::Ui, document: &ad_document::AssetDocument) {
+    const SHOWN: usize = 40;
+    let list = |items: &[String]| {
+        if items.is_empty() {
+            "нет".to_owned()
+        } else if items.len() > SHOWN {
+            format!(
+                "{}, … (ещё {})",
+                items[..SHOWN].join(", "),
+                items.len() - SHOWN
+            )
+        } else {
+            items.join(", ")
+        }
+    };
+    if let Some(f) = document.file_facts() {
+        ui.label(format!(
+            "Accessors: {}{}",
+            group_digits(f.accessors),
+            if f.sparse_accessors > 0 {
+                format!(" · из них разреженных (sparse): {}", f.sparse_accessors)
+            } else {
+                String::new()
+            }
+        ));
+        ui.label(format!(
+            "Материалы: {} · OPAQUE {} · MASK {} · BLEND {}",
+            f.materials, f.alpha_opaque, f.alpha_mask, f.alpha_blend
+        ));
+        ui.label(format!("Расширения: {}", list(&f.extensions_used)));
+        if !f.extensions_required.is_empty() {
+            ui.label(format!(
+                "Обязательные расширения: {}",
+                list(&f.extensions_required)
+            ));
+        }
+        if !f.morph_meshes.is_empty() {
+            ui.label(format!("Морф-цели ({} мешей):", f.morph_meshes.len()));
+            for (mesh, names) in f.morph_meshes.iter().take(SHOWN) {
+                ui.weak(format!("{mesh}: {}", list(names)));
+            }
+        }
+    }
+    let clips = document.animation_clips();
+    if !clips.is_empty() {
+        ui.label(format!("Анимации ({}):", clips.len()));
+        for clip in clips.iter().take(SHOWN) {
+            ui.weak(format!("{} · {:.2} с", clip.name, clip.duration));
+        }
+        if clips.len() > SHOWN {
+            ui.weak(format!("… ещё {}", clips.len() - SHOWN));
+        }
+    }
 }
 
 #[cfg(test)]

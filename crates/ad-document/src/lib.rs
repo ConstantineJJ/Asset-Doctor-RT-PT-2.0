@@ -1,5 +1,6 @@
 //! Renderer-independent source-retaining data and revision-tagged snapshots.
 mod color;
+mod file_facts;
 mod indices;
 mod joint_edit;
 mod joint_fit;
@@ -41,6 +42,7 @@ mod vertex_tests;
 #[cfg(test)]
 mod view_tests;
 pub use color::*;
+pub use file_facts::FileFacts;
 use std::{
     fmt,
     sync::{
@@ -204,6 +206,8 @@ pub struct AssetDocument {
     pristine: Option<Arc<joint_edit::Pristine>>,
     /// ADR-0065 morph targets (view-only).
     morphs: Option<Arc<morph::Morphs>>,
+    /// ADR-0077 (F5): the file's accessors, extensions, alpha modes, morphs.
+    file_facts: Option<Arc<file_facts::FileFacts>>,
     /// ADR-0070 3b: per primitive, the source vertex pairs [removed, kept]
     /// merged by G012 so far (RIG-06 checks the file's influences of each).
     merged: Vec<Option<Arc<[[u32; 2]]>>>,
@@ -444,6 +448,7 @@ impl AssetDocument {
             rested: std::collections::BTreeSet::new(),
             pristine: None,
             morphs: None,
+            file_facts: None,
             vertex_maps,
             parts,
             texture_stats: textures.stats,

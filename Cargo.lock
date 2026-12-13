@@ -79,6 +79,7 @@ dependencies = [
  "ad-document",
  "ad-formats",
  "ad-storage",
+ "serde_json",
 ]
 
 [[package]]

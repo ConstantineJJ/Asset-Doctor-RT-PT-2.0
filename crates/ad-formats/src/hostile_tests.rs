@@ -153,10 +153,10 @@ fn broken_references_and_counts_are_refused_with_a_reason() {
             Box::new(|j: &mut Value| j["extensionsRequired"] = json!(["EXT_hostile"])),
         ),
         (
-            "sparse accessor",
+            "broken sparse accessor",
             Box::new(|j: &mut Value| {
                 j["accessors"][0]["sparse"] = json!({
-                    "count": 1,
+                    "count": 0,
                     "indices": {"bufferView": 1, "componentType": 5123},
                     "values": {"bufferView": 0}
                 })

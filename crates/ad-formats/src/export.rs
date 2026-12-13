@@ -85,6 +85,9 @@ struct Binding {
 struct Gather {
     key: String,
     accessor: Value,
+    /// ADR-0077: a sparse accessor's elements, densified (read from here
+    /// instead of the BIN, at offset 0 and stride = element).
+    dense: Option<std::sync::Arc<[u8]>>,
     source_offset: usize,
     source_stride: usize,
     element: usize,
@@ -114,11 +117,19 @@ fn gathers(
     for (key, id) in attributes {
         let id = id.as_u64().ok_or_else(invalid)? as usize;
         let accessor = parsed.document.accessors().nth(id).ok_or_else(invalid)?;
-        let view = accessor.view().ok_or_else(metadata::unsupported)?;
-        if accessor.sparse().is_some() {
-            return Err(metadata::unsupported());
-        }
+        let bin = parsed.glb.bin.as_deref().ok_or_else(invalid)?;
+        let dense = source::densified(&accessor, bin)?;
         let element = accessor.size();
+        let (source_offset, source_stride) = match (&dense, accessor.view()) {
+            (Some(_), _) => (0, element),
+            (None, Some(view)) => (
+                view.offset()
+                    .checked_add(accessor.offset())
+                    .ok_or_else(invalid)?,
+                view.stride().unwrap_or(element),
+            ),
+            (None, None) => return Err(metadata::unsupported()),
+        };
         let mut json = json!({
             "componentType": accessor.data_type().as_gl_enum(),
             "type": meta["accessors"][id]["type"].clone(),
@@ -129,11 +140,9 @@ fn gathers(
         result.push(Gather {
             key: key.clone(),
             accessor: json,
-            source_offset: view
-                .offset()
-                .checked_add(accessor.offset())
-                .ok_or_else(invalid)?,
-            source_stride: view.stride().unwrap_or(element),
+            dense,
+            source_offset,
+            source_stride,
             element,
             stride: padded(element),
         });
@@ -193,20 +202,27 @@ fn bindings(
                     .try_reserve_exact(primitive.attributes().len())
                     .map_err(|_| budget())?;
                 for (_, accessor) in primitive.attributes() {
-                    let view = accessor.view().ok_or_else(metadata::unsupported)?;
-                    elements.push((
-                        view.offset() + accessor.offset(),
-                        view.stride().unwrap_or(accessor.size()),
-                        accessor.size(),
-                    ));
+                    // ADR-0077: a sparse attribute compares its densified bytes.
+                    let dense = source::densified(&accessor, bin)?;
+                    let (start, stride) = match (&dense, accessor.view()) {
+                        (Some(_), _) => (0, accessor.size()),
+                        (None, Some(view)) => (
+                            view.offset() + accessor.offset(),
+                            view.stride().unwrap_or(accessor.size()),
+                        ),
+                        (None, None) => return Err(metadata::unsupported()),
+                    };
+                    elements.push((start, stride, accessor.size(), dense));
                 }
             }
             let same_bytes = |a: u32, b: u32| {
                 a == b
-                    || elements.iter().all(|&(start, stride, size)| {
+                    || elements.iter().all(|(start, stride, size, dense)| {
+                        let (start, stride, size) = (*start, *stride, *size);
+                        let from = dense.as_deref().unwrap_or(bin);
                         let at = |v: u32| {
                             let begin = start + v as usize * stride;
-                            bin.get(begin..begin + size)
+                            from.get(begin..begin + size)
                         };
                         at(a).is_some() && at(a) == at(b)
                     })
@@ -955,7 +971,10 @@ pub fn prepare_glb(
                             .checked_mul(gather.source_stride)
                             .and_then(|n| n.checked_add(gather.source_offset))
                             .ok_or_else(invalid)?;
-                        let element = bin.get(start..start + gather.element).ok_or_else(invalid)?;
+                        let from = gather.dense.as_deref().unwrap_or(bin);
+                        let element = from
+                            .get(start..start + gather.element)
+                            .ok_or_else(invalid)?;
                         result.extend_from_slice(element);
                         result.extend(std::iter::repeat_n(0u8, padding));
                     }
