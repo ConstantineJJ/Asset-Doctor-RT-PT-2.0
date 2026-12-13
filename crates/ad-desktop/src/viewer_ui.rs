@@ -76,6 +76,54 @@ pub enum Tab {
     Params,
 }
 
+/// ADR-0076 P9.3: what the start window offers to restore.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecoveryOffer {
+    pub name: String,
+    pub source: Option<String>,
+    /// Local time of the copy, «ДД.ММ.ГГГГ ЧЧ:ММ» (UTC when unknown).
+    pub saved: String,
+    pub revision: u64,
+}
+impl RecoveryOffer {
+    pub fn of(found: &crate::recovery::Found) -> Self {
+        Self {
+            name: found.manifest.name.clone(),
+            source: found
+                .manifest
+                .source
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            saved: crate::log::stamp_of(found.manifest.saved),
+            revision: found.manifest.revision,
+        }
+    }
+}
+
+/// ADR-0076 P9.1: where the normal (not full-screen) window stood — outer
+/// position and inner size in physical pixels — and whether it was
+/// maximized (then the place is the one it returns to).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+    /// ADR-0076 P9.6: the monitor's scale in percent when it was saved
+    /// (0: unknown, a P9.1 file), so another scale keeps the logical size.
+    pub scale_percent: u16,
+}
+impl WindowPlace {
+    /// Sizes the window accepts (the minimum is 320 × 240).
+    pub fn valid(&self) -> bool {
+        (320..=16_384).contains(&self.width)
+            && (240..=16_384).contains(&self.height)
+            && (-32_000..=32_000).contains(&self.x)
+            && (-32_000..=32_000).contains(&self.y)
+    }
+}
+
 /// ADR-0075: one workspace mode at a time, each with its own left, right
 /// and bottom blocks and viewport tools; the frame, camera, view settings,
 /// status line, document and its history are shared.
@@ -220,6 +268,16 @@ pub struct Actions {
     pub update_check: bool,
     /// «Настройки → Выход»: close the program (unsaved edits are asked about).
     pub exit: bool,
+    /// ADR-0076 P9.1: «Сбросить» in «Сбросить настройки вида?».
+    pub reset_view_settings: bool,
+    /// ADR-0076 P9.1: «Папка настроек».
+    pub open_settings_folder: bool,
+    /// ADR-0076 P9.2: open a file or folder in Windows (a crash report,
+    /// the logs folder).
+    pub open_path: Option<std::path::PathBuf>,
+    /// ADR-0076 P9.3: «Восстановить» / «Удалить» the unsaved edits.
+    pub recover: bool,
+    pub discard_recovery: bool,
     pub update_install: bool,
     pub update_cancel: bool,
     /// ADR-0040 lamp gizmo dragged by (dx, dy) logical points this frame.
@@ -514,6 +572,24 @@ pub struct ViewerUi {
     /// the window without frame and title bar (F1).
     pub window_mode: WindowMode,
     pub frameless: bool,
+    /// ADR-0076 P9.1 (owner 2026-12-10): the window's place and size at
+    /// close, restored at start (None: the first start's default).
+    pub window_place: Option<WindowPlace>,
+    /// ADR-0076 P9.1: the video card to open at the next start and vertical
+    /// sync (saved); the cards found and the one in use (this run).
+    pub card: ad_render_vulkan::presentation::CardChoice,
+    pub vsync: bool,
+    pub cards: Vec<String>,
+    pub card_in_use: String,
+    /// ADR-0076 P9.1: «Сбросить настройки вида?» is open.
+    pub confirm_reset_view: bool,
+    /// ADR-0076 P9.2: the previous run ended without exiting (Some), with
+    /// its crash report when there is one.
+    pub previous_crash: Option<Option<std::path::PathBuf>>,
+    /// ADR-0076 P9.2: «Папка журналов» in the log window.
+    open_logs: bool,
+    /// ADR-0076 P9.3: unsaved edits left by a run that did not exit.
+    pub recovery: Option<RecoveryOffer>,
     /// A widget (a gizmo handle or ring) is being dragged right now.
     pub gizmo_dragging: bool,
     /// The pointer was over a gizmo ring/handle, the lamp or a joint in the
@@ -587,6 +663,14 @@ pub struct ViewerUi {
     basic_gizmo_rects: [egui::Rect; 2],
     #[cfg(test)]
     basic_place_rects: [egui::Rect; 2],
+    #[cfg(test)]
+    reset_view_rect: egui::Rect,
+    #[cfg(test)]
+    crash_close_rect: egui::Rect,
+    #[cfg(test)]
+    recover_rect: egui::Rect,
+    #[cfg(test)]
+    discard_recovery_rect: egui::Rect,
     corner_rect: egui::Rect,
     pub placement: ad_document::Placement,
     /// Numeric fields being edited (None: they follow the model).
@@ -802,6 +886,15 @@ impl Default for ViewerUi {
             gizmo_dragging: false,
             window_mode: WindowMode::Normal,
             frameless: false,
+            window_place: None,
+            card: Default::default(),
+            vsync: true,
+            cards: Vec::new(),
+            card_in_use: String::new(),
+            confirm_reset_view: false,
+            previous_crash: None,
+            open_logs: false,
+            recovery: None,
             helper_overlay: None,
             placement: ad_document::Placement::IDENTITY,
             placement_draft: None,
@@ -846,6 +939,14 @@ impl Default for ViewerUi {
             basic_gizmo_rects: [egui::Rect::NOTHING; 2],
             #[cfg(test)]
             basic_place_rects: [egui::Rect::NOTHING; 2],
+            #[cfg(test)]
+            reset_view_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            crash_close_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            recover_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            discard_recovery_rect: egui::Rect::NOTHING,
             ui_scale: 1.,
             applied_scale: 1.,
             autoplay: true,
@@ -2094,7 +2195,12 @@ impl ViewerUi {
             self.skybox_tile_rects.clear();
             self.skybox_window(&context,&mut actions);
             self.log_window(&context);
+            if std::mem::take(&mut self.open_logs) {
+                actions.open_path = crate::log::default_folder();
+            }
             self.update_window(&context,&mut actions);
+            self.reset_view_question(&context,&mut actions);
+            self.previous_crash_window(&context,&mut actions);
             if mode==Mode::Basic {
                 self.context_menu_ui(&context,asset,&mut actions);
             }
@@ -4448,6 +4554,179 @@ FORMAT=32-bit_rle_rgbe
         let [floor, centre] = ui.basic_place_rects;
         assert!(click(&mut ui, Some(&asset), floor, size).place.is_some());
         assert!(click(&mut ui, Some(&asset), centre, size).place.is_some());
+    }
+    /// ADR-0076 P9.1: «Сбросить настройки вида?» asks first; «Сбросить»
+    /// sends the reset and closes the question.
+    #[test]
+    fn resetting_the_view_settings_asks_first() {
+        let mut ui = ViewerUi {
+            confirm_reset_view: true,
+            ..Default::default()
+        };
+        let size = (1400., 900.);
+        warm(&mut ui, None, size);
+        let rect = ui.reset_view_rect;
+        assert!(rect.is_positive());
+        let actions = click(&mut ui, None, rect, size);
+        assert!(actions.reset_view_settings && !ui.confirm_reset_view);
+    }
+    /// ADR-0076 P9.3: the start window offers the unsaved edits:
+    /// «Восстановить» and «Удалить» ask for them.
+    #[test]
+    fn the_unsaved_edits_are_offered_with_restore_and_remove() {
+        let offer = RecoveryOffer {
+            name: "Робот.glb".into(),
+            source: Some("D:/models/Робот.glb".into()),
+            saved: "2026-12-11 10:00:00 UTC".into(),
+            revision: 3,
+        };
+        let mut ui = ViewerUi {
+            recovery: Some(offer),
+            ..Default::default()
+        };
+        let size = (1400., 900.);
+        warm(&mut ui, None, size);
+        let (out, _, _) = ui.layout(raw(size.0, size.1), None, false);
+        let text = format!("{:?}", out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(text.contains("Несохранённые правки") && text.contains("Робот.glb"));
+        let recover = ui.recover_rect;
+        assert!(click(&mut ui, None, recover, size).recover);
+        let discard = ui.discard_recovery_rect;
+        assert!(click(&mut ui, None, discard, size).discard_recovery);
+    }
+    /// ADR-0076 P9.2: the start notice about a crashed run closes.
+    #[test]
+    fn the_previous_crash_notice_shows_and_closes() {
+        let mut ui = ViewerUi {
+            previous_crash: Some(Some(std::path::PathBuf::from("crash-x-1.txt"))),
+            ..Default::default()
+        };
+        let size = (1400., 900.);
+        warm(&mut ui, None, size);
+        let (out, _, _) = ui.layout(raw(size.0, size.1), None, false);
+        let text = format!("{:?}", out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(text.contains("Открыть отчёт") && text.contains("crash-x-1.txt"));
+        let rect = ui.crash_close_rect;
+        click(&mut ui, None, rect, size);
+        assert!(ui.previous_crash.is_none());
+    }
+    /// ADR-0076 P9.5: a skeleton of 2000 joints in one chain, its deepest
+    /// joint selected (the Rig tree opens the path to it) — drawn on a
+    /// test thread's ordinary stack without running out of it.
+    #[test]
+    fn a_very_deep_skeleton_draws_without_running_out_of_stack() {
+        use serde_json::json;
+        let joints = 2000usize;
+        let mut bin = Vec::new();
+        for v in [0f32, 0., 0., 1., 0., 0., 0., 1., 0.] {
+            bin.extend(v.to_le_bytes());
+        }
+        for i in [0u16, 1, 2] {
+            bin.extend(i.to_le_bytes());
+        }
+        bin.extend([0, 0]);
+        let joints_at = bin.len();
+        for _ in 0..3 {
+            bin.extend([0u8, 0, 0, 0]);
+        }
+        let weights_at = bin.len();
+        for _ in 0..3 {
+            for w in [1f32, 0., 0., 0.] {
+                bin.extend(w.to_le_bytes());
+            }
+        }
+        let binds_at = bin.len();
+        for _ in 0..joints {
+            for v in [
+                1f32, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ] {
+                bin.extend(v.to_le_bytes());
+            }
+        }
+        // Node 0 holds the mesh; nodes 1..=joints are a chain of joints.
+        let mut nodes = vec![json!({"mesh": 0, "skin": 0})];
+        for j in 0..joints {
+            let mut node = json!({"name": format!("J{j}"), "translation": [0, 0.01, 0]});
+            if j + 1 < joints {
+                node["children"] = json!([j + 2]);
+            }
+            nodes.push(node);
+        }
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 6},
+                {"buffer": 0, "byteOffset": joints_at, "byteLength": 12},
+                {"buffer": 0, "byteOffset": weights_at, "byteLength": 48},
+                {"buffer": 0, "byteOffset": binds_at, "byteLength": joints * 64}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]},
+                {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4"},
+                {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": 4, "componentType": 5126, "count": joints, "type": "MAT4"}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3}, "indices": 1}]}],
+            "skins": [{"joints": (1..=joints).collect::<Vec<_>>(), "inverseBindMatrices": 4}],
+            "nodes": nodes,
+            "scenes": [{"nodes": [0, 1]}],
+            "scene": 0
+        });
+        let mut text = serde_json::to_vec(&doc).unwrap();
+        while !text.len().is_multiple_of(4) {
+            text.push(b' ');
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let mut glb = Vec::new();
+        for word in [
+            0x46546c67u32,
+            2,
+            (28 + text.len() + bin.len()) as u32,
+            text.len() as u32,
+            0x4e4f534a,
+        ] {
+            glb.extend(word.to_le_bytes());
+        }
+        glb.extend(text);
+        glb.extend((bin.len() as u32).to_le_bytes());
+        glb.extend(0x004e4942u32.to_le_bytes());
+        glb.extend(bin);
+        let path =
+            std::env::temp_dir().join(format!("ad-deep-skeleton-{}.glb", std::process::id()));
+        std::fs::write(&path, &glb).unwrap();
+        let asset = crate::imports::prepare(&crate::worker::Request {
+            ticket: 1,
+            input: path.clone(),
+            cancel: ad_document::Cancellation::default(),
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let document = asset.document();
+        assert_eq!(document.rig().unwrap().skins[0].joints.len(), joints);
+        let mut ui = ViewerUi {
+            work: Mode::Rig,
+            show_skeleton: true,
+            ..Default::default()
+        };
+        let deepest = ad_document::NodeId(joints);
+        ui.context.data_mut(|d| {
+            d.insert_temp(skeleton_ui::joint_id(document.id().0), deepest);
+        });
+        warm(&mut ui, Some(&asset), (1600., 1000.));
+        let (out, _, _) = ui.layout(raw(1600., 1000.), Some(&asset), false);
+        let text = format!("{:?}", out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(
+            text.contains(&format!("J{}", joints - 1)),
+            "the deepest joint is listed"
+        );
     }
     #[test]
     fn lamp_gizmo_captures_the_pointer_and_reports_drags() {

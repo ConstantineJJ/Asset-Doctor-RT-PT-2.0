@@ -58,6 +58,22 @@ jobs:
           "$hash  AssetDoctorRTPT-win-x64.zip" | Set-Content release/AssetDoctorRTPT-win-x64.sha256 -Encoding ascii
           "version=$version" >> $env:GITHUB_OUTPUT
           "AD RT-PT v$version  sha256=$hash"
+      # ADR-0076 P9.4: the per-user installer next to the zip (the updater
+      # keeps using the zip).
+      - name: Build installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup was not installed.' }
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { throw "Inno Setup compiler not found at $iscc." }
+          $version = '${{ steps.package.outputs.version }}'
+          & $iscc /Qp "/DAppVersion=$version" installer/AssetDoctorRTPT.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
+          $setup = "release/AssetDoctorRTPT-Setup-$version.exe"
+          if (-not (Test-Path $setup)) { throw "Installer $setup is missing." }
+          $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          "AD RT-PT installer v$version  sha256=$hash"
       - uses: actions/upload-artifact@v4
         with:
           name: AssetDoctorRTPT-win-x64
@@ -115,6 +131,6 @@ jobs:
           gh release view $tag --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists." }
           if (-not $notes) { $notes = "AD RT-PT $tag" }
-          gh release create $tag release/AssetDoctorRTPT-win-x64.zip release/AssetDoctorRTPT-win-x64.sha256 `
+          gh release create $tag release/AssetDoctorRTPT-win-x64.zip release/AssetDoctorRTPT-win-x64.sha256 "release/AssetDoctorRTPT-Setup-$env:VERSION.exe" `
             --repo $repo --target $env:GITHUB_SHA --title "AD RT-PT $tag" --notes $notes
           if ($LASTEXITCODE -ne 0) { throw "Publishing $tag failed." }

@@ -14,6 +14,8 @@ macro_rules! eprintln {
 mod accent;
 mod camera;
 mod compare;
+mod crash;
+mod data_dir;
 mod diagnostic_ui;
 mod edits;
 mod gizmo_paint;
@@ -32,6 +34,7 @@ mod model_gizmo;
 mod native;
 mod picking;
 mod queue;
+mod recovery;
 mod rig_playback;
 mod root_motion;
 mod saving;
@@ -40,6 +43,7 @@ mod skybox_library;
 mod ui_model;
 mod updates;
 mod viewer_ui;
+mod window_fit;
 mod worker;
 
 use ad_document::{Cancellation, DocumentId, ErrorCode, MeshId};
@@ -96,6 +100,8 @@ fn icon() -> GpuResult<Icon> {
 enum SmokeStage {
     Initial,
     Resizing(u64),
+    /// ADR-0076 P9.6: the window was sent to another place (`--smoke-move-to`).
+    Moving(u64, Instant),
     Minimizing(Instant),
     Restoring(u64),
     Closing,
@@ -329,7 +335,31 @@ struct App {
     /// ADR-0075 smoke: Animation plays, Rig and Basic show the rest pose
     /// and keep the clip, Animation plays again.
     smoke_modes: bool,
+    /// ADR-0076 P9.6 smoke: move the window here (outer position, physical
+    /// pixels) after the resize step — onto a monitor of another scale.
+    smoke_move: Option<(i32, i32)>,
+    /// ADR-0076 P9.6: scale changes seen (a monitor of another scale).
+    scale_changes: u32,
     modes_smoke: Option<u8>,
+    /// ADR-0076 P9.2 smoke: a main-thread panic after the first frames.
+    smoke_crash: bool,
+    /// ADR-0076 P9.2: this run's marker; ended on a normal exit.
+    session: Option<crash::Session>,
+    /// ADR-0076 P9.3: the automatic copy of unsaved edits — this run's
+    /// folder (None: not kept, e.g. smoke runs), the state last written,
+    /// when the current unsaved state was first seen and the last attempt.
+    autosaves: recovery::Autosaves,
+    autosave_folder: Option<PathBuf>,
+    autosaved: Option<ad_document::DocumentStamp>,
+    autosave_seen: Option<(ad_document::DocumentTag, Instant)>,
+    autosave_last: Option<Instant>,
+    /// Copies left by runs that did not exit (newest first), the one being
+    /// restored, and its folder until this run's own copy replaces it.
+    recovery_found: Vec<recovery::Found>,
+    recovering: Option<recovery::Found>,
+    restored_from: Option<PathBuf>,
+    /// ADR-0076 P9.3 smoke: «Восстановить» at start.
+    smoke_recover: bool,
 }
 
 /// ADR-0068 step 5: a Compare model's clip: controls, the moment playback
@@ -421,6 +451,17 @@ impl App {
             self.measure_status = Some(m.abort("closed before the measurement ended"));
         }
         self.save_view_settings(true);
+        // ADR-0076 P9.2: a normal exit — the marker goes; P9.3: the copy of
+        // unsaved edits too (closing passed the unsaved question), but not
+        // when the program stops on an error.
+        if self.error.is_none()
+            && let Some(folder) = self.autosave_folder.as_ref()
+        {
+            recovery::discard(folder);
+        }
+        if let Some(session) = self.session.take() {
+            session.end();
+        }
         self.closed = true;
         self.imports.cancel();
         if let Some(renderer) = self.renderer.take() {
@@ -579,15 +620,64 @@ impl App {
     }
 
     fn create(&mut self, event_loop: &ActiveEventLoop) -> GpuResult<()> {
-        let window = Arc::new(
-            event_loop.create_window(
-                Window::default_attributes()
-                    .with_title(format!("{APP_TITLE} | GLB viewer prototype"))
-                    .with_inner_size(PhysicalSize::new(1200, 760))
-                    .with_min_inner_size(PhysicalSize::new(320, 240))
-                    .with_window_icon(Some(icon()?)),
-            )?,
+        // ADR-0076 P9.1/P9.6: the window comes back where it was closed, on a
+        // monitor that is still there, at that monitor's scale and inside it;
+        // the first window is 1200 × 760 logical pixels.
+        let monitors: Vec<_> = event_loop.available_monitors().collect();
+        let screens: Vec<window_fit::Screen> = monitors
+            .iter()
+            .map(|monitor| {
+                let (at, size) = (monitor.position(), monitor.size());
+                window_fit::Screen {
+                    x: at.x,
+                    y: at.y,
+                    width: size.width,
+                    height: size.height,
+                    scale: monitor.scale_factor(),
+                }
+            })
+            .collect();
+        let primary = event_loop
+            .primary_monitor()
+            .and_then(|p| monitors.iter().position(|m| *m == p));
+        let place = self.ui.window_place.filter(viewer_ui::WindowPlace::valid);
+        let fitted = window_fit::fit(place, &screens, primary);
+        let mut attributes = Window::default_attributes()
+            .with_title(format!("{APP_TITLE} | GLB viewer prototype"))
+            .with_inner_size(PhysicalSize::new(fitted.width, fitted.height))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(
+                window_fit::MIN_LOGICAL.0,
+                window_fit::MIN_LOGICAL.1,
+            ))
+            .with_maximized(fitted.maximized)
+            .with_window_icon(Some(icon()?));
+        if let Some((x, y)) = fitted.position {
+            attributes = attributes.with_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+        eprintln!(
+            "monitors count={} primary={primary:?} screens={}",
+            screens.len(),
+            screens
+                .iter()
+                .map(|s| format!("{}x{}@{},{}x{}", s.width, s.height, s.x, s.y, s.scale))
+                .collect::<Vec<_>>()
+                .join(";")
         );
+        if let Some(place) = place {
+            eprintln!(
+                "window_place restored={}x{} at={},{} on_monitor={} maximized={} rescaled={} clamped={} placed={:?}",
+                fitted.width,
+                fitted.height,
+                place.x,
+                place.y,
+                fitted.position.is_some(),
+                place.maximized,
+                fitted.rescaled,
+                fitted.clamped,
+                fitted.position
+            );
+        }
+        let window = Arc::new(event_loop.create_window(attributes)?);
         let size = window.inner_size();
         let renderer = Renderer::new(
             window.clone(),
@@ -596,7 +686,18 @@ impl App {
                 height: size.height,
             },
             self.validation,
+            &self.ui.card,
+            self.ui.vsync,
         )?;
+        // ADR-0076 P9.1: the cards for «Графика» and the one opened.
+        self.ui.cards = renderer.cards().to_vec();
+        self.ui.card_in_use = renderer.card().to_owned();
+        eprintln!(
+            "graphics card={} cards={} vsync={}",
+            renderer.card(),
+            renderer.cards().len(),
+            renderer.vsync()
+        );
         eprintln!(
             "native_window_ready size={}x{} icon=owner_asset",
             size.width, size.height
@@ -2411,6 +2512,27 @@ impl App {
                 }
                 self.current = Some(asset);
                 self.working_path = self.pending_path.take();
+                // ADR-0076 P9.3: a restored copy is unsaved work without a
+                // working file: «Сохранить копию…» keeps it; the old copy
+                // goes once this run's own copy is written.
+                if let Some(found) = self.recovering.take() {
+                    self.confirmed = Some(Confirmed::Recovered);
+                    self.working_path = None;
+                    self.restored_from = Some(found.folder.clone());
+                    let from = found
+                        .manifest
+                        .source
+                        .as_ref()
+                        .map_or_else(String::new, |p| format!(" (файл {})", p.display()));
+                    self.ui.set_status(
+                        format!(
+                            "Восстановлены несохранённые правки «{}»{from}. Сохраните их: «Сохранить копию…»",
+                            found.manifest.name
+                        ),
+                        false,
+                    );
+                    eprintln!("recovery_restored name={}", found.manifest.name);
+                }
                 eprintln!("import_published ticket={}", completion.ticket);
                 if self.overwrite_smoke == Some(4) {
                     let asset = self.current.as_ref().expect("Published above");
@@ -2473,6 +2595,10 @@ impl App {
                     "import_failed ticket={} code={:?}",
                     completion.ticket, error.code
                 );
+                // ADR-0076 P9.3: a copy that did not open stays offered.
+                if self.recovering.take().is_some() {
+                    eprintln!("recovery_restore_failed");
+                }
                 if let Some(expected) = self.expected_tag {
                     let actual = self.renderer.as_ref().and_then(Renderer::scene_tag);
                     if actual != Some(expected)
@@ -4396,6 +4522,161 @@ impl App {
         }
         eprintln!("mode from={} to={}", current.key(), mode.key());
     }
+    /// ADR-0076 P9.1: the normal window's place and size (saved with the
+    /// view settings); a maximized window keeps the place it returns to;
+    /// full screen and minimized are not recorded.
+    fn remember_window_place(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if self.ui.window_mode != viewer_ui::WindowMode::Normal
+            || window.is_minimized().unwrap_or(false)
+        {
+            return;
+        }
+        let maximized = window.is_maximized();
+        let mut place = self.ui.window_place.unwrap_or(viewer_ui::WindowPlace {
+            x: 0,
+            y: 0,
+            width: 1200,
+            height: 760,
+            maximized,
+            scale_percent: 0,
+        });
+        place.maximized = maximized;
+        place.scale_percent = (window.scale_factor() * 100.).round().clamp(50., 800.) as u16;
+        if !maximized {
+            let size = window.inner_size();
+            if let Ok(at) = window.outer_position() {
+                place.x = at.x;
+                place.y = at.y;
+            }
+            place.width = size.width;
+            place.height = size.height;
+        }
+        if place.valid() {
+            self.ui.window_place = Some(place);
+        }
+    }
+    /// ADR-0076 P9.3: «Восстановить» opens the newest left copy (not over
+    /// unsaved edits); «Удалить» removes every left copy.
+    fn recovery_actions(&mut self, actions: &viewer_ui::Actions) {
+        if actions.recover {
+            if self.is_dirty() {
+                self.ui.set_status(
+                    "Сначала сохраните или закройте текущую модель с правками",
+                    true,
+                );
+            } else if let Some(found) = self.recovery_found.first().cloned() {
+                self.ui.recovery = None;
+                self.ui.previous_crash = None;
+                eprintln!("recovery_restore name={}", found.manifest.name);
+                self.recovering = Some(found.clone());
+                self.start_import(found.model());
+            }
+        }
+        if actions.discard_recovery {
+            for found in self.recovery_found.drain(..) {
+                recovery::discard(&found.folder);
+            }
+            self.ui.recovery = None;
+            eprintln!("recovery_discarded");
+            self.ui.set_status("Автосохранённые правки удалены", false);
+        }
+    }
+    /// ADR-0076 P9.3: keeps the automatic copy in step with the unsaved
+    /// edits — written in the background 1.5 s after a change settles (not
+    /// more often than every 5 s, not during an edit, save or import), and
+    /// removed when the model is saved, back to its saved state or closed.
+    fn advance_autosave(&mut self) {
+        let Some(folder) = self.autosave_folder.clone() else {
+            return;
+        };
+        if let Some(done) = self.autosaves.poll()
+            && done.ticket == self.autosaves.ticket()
+        {
+            match done.result {
+                Ok(stamp) => {
+                    eprintln!("autosave_written revision={}", stamp.tag().revision);
+                    self.autosaved = Some(stamp);
+                    // The restored copy is now kept by this run.
+                    if let Some(old) = self.restored_from.take() {
+                        recovery::discard(&old);
+                    }
+                }
+                Err(error) => eprintln!("autosave_failed error={}", error.message),
+            }
+        }
+        if self.parked.is_some() {
+            return;
+        }
+        if !self.is_dirty() {
+            if self.autosaved.take().is_some() || folder.exists() {
+                recovery::discard(&folder);
+                eprintln!("autosave_removed");
+            }
+            self.autosave_seen = None;
+            return;
+        }
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        let document = asset.document();
+        if self
+            .autosaved
+            .as_ref()
+            .is_some_and(|s| s.is_current(document))
+        {
+            return;
+        }
+        let tag = document.tag();
+        let since = match self.autosave_seen {
+            Some((seen, at)) if seen == tag => at,
+            _ => {
+                self.autosave_seen = Some((tag, Instant::now()));
+                return;
+            }
+        };
+        if since.elapsed() < Duration::from_millis(1500)
+            || self.editing
+            || self.saving
+            || self.importing
+            || !self.autosaves.is_idle()
+            || self
+                .autosave_last
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.autosave_last = Some(Instant::now());
+        let name = std::path::Path::new(document.name())
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("manifest.json"))
+            .unwrap_or_else(|| "model.glb".to_owned());
+        let name = if name.to_lowercase().ends_with(".glb") {
+            name
+        } else {
+            format!("{name}.glb")
+        };
+        let ticket = self.autosaves.request(recovery::AutosaveInput {
+            session: asset.session.clone(),
+            base: document.stamp(),
+            folder,
+            manifest: recovery::Manifest {
+                source: self.working_path.clone(),
+                name,
+                saved: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+                revision: document.revision(),
+            },
+        });
+        eprintln!(
+            "autosave_started ticket={ticket} revision={}",
+            document.revision()
+        );
+    }
     /// ADR-0075: the pose an edit publishes with — the clip's frame in the
     /// Animation mode, the rest pose elsewhere.
     fn edit_frame(&self) -> Option<(usize, f32)> {
@@ -5764,6 +6045,18 @@ impl App {
         renderer.set_occlusion_maps_enabled(self.ui.ao_maps);
         renderer.set_emission_enabled(self.ui.emission);
         renderer.set_lighting(self.ui.lighting)?;
+        // ADR-0076 P9.1: vertical sync applies at once (a new swapchain).
+        if renderer.vsync() != self.ui.vsync {
+            let size = window.inner_size();
+            renderer.set_vsync(
+                self.ui.vsync,
+                SurfaceSize {
+                    width: size.width,
+                    height: size.height,
+                },
+            )?;
+            eprintln!("graphics vsync={}", self.ui.vsync);
+        }
         let result = renderer.draw_ui(&mut frame)?;
         if result == FrameResult::Recreate {
             let size = window.inner_size();
@@ -5777,6 +6070,43 @@ impl App {
         }
         if actions.exit {
             self.pending_guard = Some(AfterSave::Close);
+        }
+        // ADR-0076 P9.1: the settings folder and the reset of the view.
+        if actions.open_settings_folder
+            && let Some(folder) = self.view_settings_path.as_ref().and_then(|p| p.parent())
+            && let Err(error) = std::fs::create_dir_all(folder).and_then(|()| {
+                std::process::Command::new("explorer")
+                    .arg(folder)
+                    .spawn()
+                    .map(drop)
+            })
+        {
+            self.ui
+                .set_status(format!("Папка настроек не открыта: {error}"), true);
+        }
+        self.recovery_actions(&actions);
+        // ADR-0076 P9.2: a crash report or the logs folder in Windows.
+        if let Some(path) = actions.open_path.as_ref()
+            && let Err(error) = std::process::Command::new("explorer").arg(path).spawn()
+        {
+            self.ui
+                .set_status(format!("Не открыто: {}: {error}", path.display()), true);
+        }
+        if actions.reset_view_settings {
+            let defaults = viewer_ui::ViewerUi::default().view_settings();
+            let mut warnings = Vec::new();
+            // Writing the log to a file is switched where it is shown (the
+            // log window); a reset does not stop it behind the owner's back.
+            let log_to_file = self.ui.log_to_file;
+            let skybox = self.ui.apply_view_settings(&defaults, &mut warnings);
+            self.ui.log_to_file = log_to_file;
+            self.ui.skybox_on = false;
+            eprintln!(
+                "view_settings_reset warnings={} skybox={}",
+                warnings.len(),
+                skybox.is_some()
+            );
+            self.ui.set_status("Настройки вида сброшены", false);
         }
         if actions.update_check {
             self.updates.check(&mut self.ui.update, false);
@@ -6200,6 +6530,22 @@ impl App {
         self.advance_edit_smoke()?;
         self.advance_morph_smoke()?;
         self.advance_modes_smoke()?;
+        self.advance_autosave();
+        if std::mem::take(&mut self.smoke_recover) && !self.recovery_found.is_empty() {
+            let actions = viewer_ui::Actions {
+                recover: true,
+                ..Default::default()
+            };
+            self.recovery_actions(&actions);
+        }
+        // ADR-0076 P9.2 smoke: the main thread panics once the model shows
+        // (P9.3: with an edit smoke, once its automatic copy is written).
+        if self.smoke_crash
+            && self.renderer.as_ref().is_some_and(|r| r.mesh_frames >= 10)
+            && (!self.smoke_edit || self.autosaved.is_some())
+        {
+            panic!("smoke crash: a deliberate main-thread panic (ADR-0076 P9.2)");
+        }
         self.advance_clear_smoke()?;
         if self.smoke_queue
             && self.queue.is_none()
@@ -6307,6 +6653,35 @@ impl App {
                     *stage = SmokeStage::Resizing(frames);
                     eprintln!("smoke_request_resize");
                 }
+                SmokeStage::Resizing(before)
+                    if self.saw_resize && frames >= *before + 5 && self.smoke_move.is_some() =>
+                {
+                    let (x, y) = self.smoke_move.take().expect("checked");
+                    eprintln!(
+                        "smoke_request_move to={x},{y} scale={}",
+                        window.scale_factor()
+                    );
+                    window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                    *stage = SmokeStage::Moving(frames, Instant::now());
+                }
+                SmokeStage::Moving(before, at)
+                    if frames >= *before + 5
+                        && (self.scale_changes > 0 || at.elapsed() > Duration::from_secs(3)) =>
+                {
+                    let size = window.inner_size();
+                    eprintln!(
+                        "move_smoke scale={} changes={} pixels_per_point={} ui_scale={} size={}x{}",
+                        window.scale_factor(),
+                        self.scale_changes,
+                        self.ui.context.pixels_per_point(),
+                        self.ui.ui_scale,
+                        size.width,
+                        size.height
+                    );
+                    window.set_minimized(true);
+                    *stage = SmokeStage::Minimizing(Instant::now());
+                    eprintln!("smoke_request_minimize");
+                }
                 SmokeStage::Resizing(before) if self.saw_resize && frames >= *before + 5 => {
                     window.set_minimized(true);
                     *stage = SmokeStage::Minimizing(Instant::now());
@@ -6332,7 +6707,15 @@ impl App {
                     *stage = SmokeStage::Minimizing(Instant::now());
                     eprintln!("smoke_cycle left={}", self.restore_cycles);
                 }
-                SmokeStage::Restoring(before) if self.saw_restore && frames >= *before + 5 => {
+                // ADR-0076 P9.2/P9.3: a crash smoke ends by its panic, and a
+                // recover smoke closes once the restored model is copied.
+                SmokeStage::Restoring(before)
+                    if self.saw_restore
+                        && frames >= *before + 5
+                        && !self.smoke_crash
+                        && self.restored_from.is_none()
+                        && self.recovering.is_none() =>
+                {
                     native::request_close(window)?;
                     *stage = SmokeStage::Closing;
                     eprintln!("smoke_post_native_close");
@@ -6651,7 +7034,22 @@ impl ApplicationHandler for App {
                 }
                 Ok(())
             }
+            WindowEvent::Moved(_) => {
+                self.remember_window_place();
+                Ok(())
+            }
+            // ADR-0076 P9.6: a monitor of another scale (or a changed
+            // Windows scale). egui takes the new scale from this event; the
+            // size Windows proposes arrives as `Resized` and rebuilds the
+            // swapchain there.
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale_changes += 1;
+                eprintln!("scale_changed to={scale_factor}");
+                self.remember_window_place();
+                Ok(())
+            }
             WindowEvent::CloseRequested => {
+                self.remember_window_place();
                 eprintln!("native_close_requested");
                 if self.smoke.is_some() && self.smoke_guard == 0 {
                     self.close_requested = true;
@@ -6662,6 +7060,7 @@ impl ApplicationHandler for App {
                 Ok(())
             }
             WindowEvent::Resized(size) => {
+                self.remember_window_place();
                 self.resize_events += 1;
                 self.saw_resize |= size == PhysicalSize::new(960, 600);
                 // While minimized the swapchain stays released; the restore
@@ -6782,6 +7181,11 @@ fn run() -> GpuResult<()> {
     let mut smoke_edit = false;
     let mut smoke_morph = false;
     let mut smoke_modes = false;
+    let mut smoke_move = None;
+    let mut smoke_crash = false;
+    let mut smoke_recover = false;
+    let mut vsync_arg = None;
+    let mut card_arg = None;
     let mut start_mode = None;
     let mut smoke_clear = false;
     let mut smoke_clear_fault = false;
@@ -6803,6 +7207,66 @@ fn run() -> GpuResult<()> {
     // View settings first, so command-line options still win. Smoke runs
     // never read or write the owner's file (only --view-settings).
     let smoke_run = argv.iter().any(|a| a.starts_with("--smoke"));
+    // ADR-0076 P9.2: a smoke's own data folder (crash report, session).
+    if let Some(i) = argv.iter().position(|a| a == "--data-folder") {
+        data_dir::choose(PathBuf::from(
+            argv.get(i + 1).ok_or("--data-folder needs a folder")?,
+        ));
+    }
+    // ADR-0076 P9.2: logs kept within 20 files / 50 MB, a crash report on a
+    // main-thread panic, and a session marker that tells the next start this
+    // run did not exit (not in smoke runs unless they chose a data folder).
+    let mut session = None;
+    let mut previous_crash = None;
+    let mut recovery_found = Vec::new();
+    let mut autosave_folder = None;
+    if (!smoke_run || data_dir::chosen())
+        && let Some(data) = data_dir::root()
+    {
+        let logs = data.join("logs");
+        let _ = std::fs::create_dir_all(&logs);
+        match log::prune(&logs, 20, 50 << 20) {
+            Ok(0) => {}
+            Ok(removed) => eprintln!("logs_pruned removed={removed}"),
+            Err(error) => eprintln!("logs_prune_failed error={error}"),
+        }
+        crash::install(logs.clone());
+        let (marker, previous) = crash::begin(&data, &logs);
+        session = marker;
+        previous_crash = previous;
+        // ADR-0076 P9.3: copies of unsaved edits left by runs that did not
+        // exit (their session marker is gone), and this run's own folder.
+        let root = data.join("recovery");
+        let own = recovery::session_folder(&root);
+        recovery_found = recovery::find(&root, &own, |pid| {
+            data.join(format!("session-{pid}.lock")).exists()
+        });
+        if let Some(found) = recovery_found.first() {
+            eprintln!(
+                "recovery_found copies={} newest={} revision={}",
+                recovery_found.len(),
+                found.manifest.name,
+                found.manifest.revision
+            );
+        }
+        autosave_folder = Some(own);
+    }
+    // ADR-0076 P9.1: the program's files move from the system disk to
+    // `data\` next to the program, once (not in smoke runs).
+    let mut data_moved = None;
+    if !smoke_run
+        && let (Some(old), Some(new)) = (data_dir::legacy(), data_dir::root())
+        && old != new
+    {
+        match data_dir::migrate(&old, &new) {
+            Ok(0) => {}
+            Ok(moved) => {
+                eprintln!("data_moved files={moved} to={}", new.display());
+                data_moved = Some(new);
+            }
+            Err(error) => eprintln!("data_move_failed error={error}"),
+        }
+    }
     let view_settings_path = argv
         .iter()
         .position(|a| a == "--view-settings")
@@ -6901,6 +7365,37 @@ fn run() -> GpuResult<()> {
             "--smoke-edit" => smoke_edit = true,
             "--smoke-morph" => smoke_morph = true,
             "--smoke-modes" => smoke_modes = true,
+            "--smoke-move-to" => {
+                let value = args.next().ok_or("--smoke-move-to needs X,Y")?;
+                let (x, y) = value.split_once(',').ok_or("--smoke-move-to needs X,Y")?;
+                smoke_move = Some((
+                    x.trim()
+                        .parse::<i32>()
+                        .map_err(|_| "--smoke-move-to needs X,Y")?,
+                    y.trim()
+                        .parse::<i32>()
+                        .map_err(|_| "--smoke-move-to needs X,Y")?,
+                ));
+            }
+            // ADR-0076 P9.1: graphics choices for one run (not saved).
+            "--vsync" => {
+                let value = args.next().ok_or("--vsync needs on or off")?;
+                vsync_arg = Some(match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--vsync needs on or off".into()),
+                });
+            }
+            "--card" => {
+                let value = args
+                    .next()
+                    .ok_or("--card needs discrete, integrated or a name")?;
+                card_arg = Some(match value.as_str() {
+                    "discrete" => ad_render_vulkan::presentation::CardChoice::Discrete,
+                    "integrated" => ad_render_vulkan::presentation::CardChoice::Integrated,
+                    name => ad_render_vulkan::presentation::CardChoice::Named(name.to_owned()),
+                });
+            }
             // ADR-0075: open in a mode (smoke runs of animated scenes).
             "--mode" => {
                 let name = args.next().ok_or("--mode needs basic, rig or animation")?;
@@ -6949,6 +7444,11 @@ fn run() -> GpuResult<()> {
                 ))
             }
             "--smoke-input" => smoke_input = true,
+            "--data-folder" => {
+                args.next();
+            }
+            "--smoke-crash" => smoke_crash = true,
+            "--smoke-recover" => smoke_recover = true,
             "--view-settings" => {
                 args.next();
             }
@@ -7160,9 +7660,31 @@ fn run() -> GpuResult<()> {
         }
         _ => (None, None),
     };
+    // ADR-0076 P9.1: downloaded updates go to `data\updates` too.
+    if updates.root.is_none() && !smoke_run {
+        updates.root = data_dir::root().map(|root| root.join("updates"));
+    }
+    if let Some(previous) = previous_crash {
+        ui.previous_crash = Some(previous.report);
+    }
+    if let Some(found) = recovery_found.first() {
+        ui.recovery = Some(viewer_ui::RecoveryOffer::of(found));
+    }
+    if let Some(folder) = data_moved {
+        ui.set_status(
+            format!("Настройки и журналы перенесены в {}", folder.display()),
+            false,
+        );
+    }
     // ADR-0075: `--mode` wins over the saved mode.
     if let Some(mode) = start_mode {
         ui.work = mode;
+    }
+    if let Some(vsync) = vsync_arg {
+        ui.vsync = vsync;
+    }
+    if let Some(card) = card_arg {
+        ui.card = card;
     }
     let mut app = App {
         renderer: None,
@@ -7257,7 +7779,20 @@ fn run() -> GpuResult<()> {
         smoke_morph,
         morph_smoke: None,
         smoke_modes,
+        smoke_move,
+        scale_changes: 0,
         modes_smoke: None,
+        smoke_crash,
+        session,
+        autosaves: recovery::new_autosaves(),
+        autosave_folder,
+        autosaved: None,
+        autosave_seen: None,
+        autosave_last: None,
+        recovery_found,
+        recovering: None,
+        restored_from: None,
+        smoke_recover,
         smoke_clear: smoke_clear.then_some(0),
         smoke_clear_fault,
         measure: (!measure_paths.is_empty()).then(|| measure::Measure::new(measure_paths)),

@@ -23,7 +23,7 @@ pub(crate) struct Swapchain {
 }
 
 impl Swapchain {
-    pub fn new(gpu: Arc<Gpu>, size: SurfaceSize) -> GpuResult<Option<Self>> {
+    pub fn new(gpu: Arc<Gpu>, size: SurfaceSize, vsync: bool) -> GpuResult<Option<Self>> {
         let surface = &gpu.surface;
         // SAFETY: Live physical device/surface; all temporary create-info slices
         // outlive calls. Partial initialization is owned by Self and cleaned on ?.
@@ -45,6 +45,11 @@ impl Swapchain {
                 .get_physical_device_surface_formats(gpu.physical, surface.handle)?;
             let mut format =
                 presentation::surface_format(&formats).ok_or("Surface has no formats")?;
+            // ADR-0076 P9.1: vertical sync on or off.
+            let modes = surface
+                .loader
+                .get_physical_device_surface_present_modes(gpu.physical, surface.handle)?;
+            let present_mode = presentation::present_mode(vsync, &modes);
             if format.format == vk::Format::UNDEFINED {
                 format.format = vk::Format::B8G8R8A8_UNORM;
             }
@@ -89,7 +94,7 @@ impl Swapchain {
                 .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .pre_transform(caps.current_transform)
                 .composite_alpha(alpha)
-                .present_mode(vk::PresentModeKHR::FIFO)
+                .present_mode(present_mode)
                 .clipped(true);
             result.handle = result.loader.create_swapchain(&create, None)?;
             result.depth = Some(DepthTarget::new(result.gpu.clone(), extent)?);

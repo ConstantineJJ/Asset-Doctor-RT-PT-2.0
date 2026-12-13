@@ -804,6 +804,8 @@ impl ViewerUi {
             .hint("Убирает рамку и верхнюю полосу с кнопками свернуть/развернуть/закрыть; F1 — вернуть.");
         self.ui_scale_controls(ui);
         ui.separator();
+        self.graphics_settings(ui, actions);
+        ui.separator();
         Self::heading(ui, "Анимация");
         ui.checkbox(
             &mut self.autoplay,
@@ -825,6 +827,166 @@ impl ViewerUi {
             actions.exit = true;
             self.menu = None;
         }
+    }
+
+    /// ADR-0076 P9.1: «Графика» — the video card (next start), vertical
+    /// sync (at once); the settings folder and resetting the view settings.
+    fn graphics_settings(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
+        use ad_render_vulkan::presentation::CardChoice;
+        Self::heading(ui, "Графика");
+        let label = |card: &CardChoice| match card {
+            CardChoice::Discrete => "Дискретная (по умолчанию)".to_owned(),
+            CardChoice::Integrated => "Встроенная".to_owned(),
+            CardChoice::Named(name) => name.clone(),
+        };
+        let before = self.card.clone();
+        ui.horizontal(|ui| {
+            ui.label("Видеокарта");
+            egui::ComboBox::from_id_salt("graphics_card")
+                .selected_text(label(&self.card))
+                .width(240.)
+                .show_ui(ui, |ui| {
+                    for choice in [CardChoice::Discrete, CardChoice::Integrated]
+                        .into_iter()
+                        .chain(self.cards.iter().cloned().map(CardChoice::Named))
+                    {
+                        let text = label(&choice);
+                        ui.selectable_value(&mut self.card, choice, text);
+                    }
+                })
+                .response
+                .hint("Какую видеокарту открыть: применится при следующем запуске программы.");
+        });
+        if !self.card_in_use.is_empty() {
+            ui.weak(format!("Сейчас: {}", self.card_in_use));
+        }
+        if self.card != before {
+            self.set_status("Видеокарта сменится при следующем запуске программы", false);
+        }
+        ui.checkbox(&mut self.vsync, "Вертикальная синхронизация")
+            .hint("Кадры в такт с монитором, без разрывов. Выключено — кадры без ожидания (если видеокарта умеет MAILBOX; иначе синхронизация остаётся).");
+        ui.horizontal(|ui| {
+            if ui
+                .button("Папка настроек")
+                .hint("Открыть папку, где лежат настройки вида и клавиш")
+                .clicked()
+            {
+                actions.open_settings_folder = true;
+                self.menu = None;
+            }
+            if ui
+                .button("Сбросить настройки вида…")
+                .hint("Вернуть настройки вида, окна и графики к значениям по умолчанию; клавиши сбрасываются в «Клавиши и мышь…». Сначала подтверждение.")
+                .clicked()
+            {
+                self.confirm_reset_view = true;
+                self.menu = None;
+            }
+        });
+    }
+
+    /// ADR-0076 P9.2 / P9.3: at start — the previous run did not exit
+    /// (with its crash report or without one) and unsaved edits it left.
+    pub(super) fn previous_crash_window(&mut self, context: &egui::Context, actions: &mut Actions) {
+        if self.previous_crash.is_none() && self.recovery.is_none() {
+            return;
+        }
+        let report = self.previous_crash.clone().flatten();
+        let title = if self.previous_crash.is_some() {
+            "Прошлый запуск завершился сбоем"
+        } else {
+            "Несохранённые правки"
+        };
+        egui::Window::new(title)
+            .id(egui::Id::new("previous_crash"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0., 0.))
+            .show(context, |ui| {
+                if self.previous_crash.is_some() {
+                    match &report {
+                        Some(path) => {
+                            ui.label("Программа завершилась с ошибкой. Отчёт о сбое сохранён: что случилось, где и последние строки журнала.");
+                            ui.weak(path.display().to_string());
+                        }
+                        None => {
+                            ui.label("Программа закрылась не сама: её остановили, отключилось питание или сбой случился в видеодрайвере. Отчёта нет.");
+                        }
+                    }
+                    ui.weak("Исходные файлы моделей не меняются, пока вы их не сохраните.");
+                }
+                if let Some(offer) = self.recovery.clone() {
+                    ui.separator();
+                    ui.strong(format!("Есть несохранённые правки: «{}»", offer.name));
+                    if let Some(source) = &offer.source {
+                        ui.weak(format!("Файл: {source}"));
+                    }
+                    ui.weak(format!("Автосохранено {} · ревизия {}", offer.saved, offer.revision));
+                    ui.label("«Восстановить» откроет модель с этими правками как несохранённую (исходный файл не меняется; сохраните её через «Сохранить копию…»). «Удалить» сотрёт автосохранение.");
+                    ui.horizontal(|ui| {
+                        let recover = ui.button("Восстановить");
+                        let discard = ui.button("Удалить");
+                        #[cfg(test)]
+                        {
+                            self.recover_rect = recover.rect;
+                            self.discard_recovery_rect = discard.rect;
+                        }
+                        actions.recover |= recover.clicked();
+                        actions.discard_recovery |= discard.clicked();
+                    });
+                    ui.separator();
+                }
+                ui.horizontal(|ui| {
+                    if let Some(path) = &report
+                        && ui.button("Открыть отчёт").clicked()
+                    {
+                        actions.open_path = Some(path.clone());
+                    }
+                    if self.previous_crash.is_some() && ui.button("Папка журналов").clicked() {
+                        actions.open_path = crate::log::default_folder();
+                    }
+                    let close = ui
+                        .button("Закрыть")
+                        .hint("Закрыть окно; автосохранение останется и будет предложено при следующем запуске");
+                    #[cfg(test)]
+                    {
+                        self.crash_close_rect = close.rect;
+                    }
+                    if close.clicked() {
+                        self.previous_crash = None;
+                        self.recovery = None;
+                    }
+                });
+            });
+    }
+
+    /// ADR-0076 P9.1: «Сбросить настройки вида?».
+    pub(super) fn reset_view_question(&mut self, context: &egui::Context, actions: &mut Actions) {
+        if !self.confirm_reset_view {
+            return;
+        }
+        egui::Window::new("Сбросить настройки вида?")
+            .id(egui::Id::new("reset_view_settings"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0., 0.))
+            .show(context, |ui| {
+                ui.label("Свет, пол, небо, затенение, панели, окно, графика и строка состояния вернутся к значениям по умолчанию. Модель и правки не меняются; клавиши остаются.");
+                ui.horizontal(|ui| {
+                    let reset = ui.button("Сбросить");
+                    #[cfg(test)]
+                    {
+                        self.reset_view_rect = reset.rect;
+                    }
+                    if reset.clicked() {
+                        actions.reset_view_settings = true;
+                        self.confirm_reset_view = false;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        self.confirm_reset_view = false;
+                    }
+                });
+            });
     }
 
     /// Interface scale 75–200 % (text, buttons, panels; not the 3D view):
@@ -1663,6 +1825,10 @@ impl ViewerUi {
                 }
             });
         }
+        // ADR-0077 (F5): what the file holds.
+        egui::CollapsingHeader::new("Состав файла glTF")
+            .default_open(true)
+            .show(ui, |ui| file_facts(ui, asset.document()));
         ui.collapsing("Ограничения просмотра", |ui| {
             for note in asset.document().notes() {
                 ui.weak(note);
@@ -1913,9 +2079,17 @@ impl ViewerUi {
                     ui.checkbox(&mut self.log_only_warnings, "Только предупреждения");
                 });
                 ui.horizontal(|ui| {
+                    // ADR-0076 P9.2: logs and crash reports (20 files, 50 MB).
+                    if ui
+                        .button("Папка журналов")
+                        .hint("Открыть папку журналов и отчётов о сбоях (хранятся последние 20 файлов, не больше 50 МБ)")
+                        .clicked()
+                    {
+                        self.open_logs = true;
+                    }
                     let before = self.log_to_file;
                     ui.checkbox(&mut self.log_to_file, "Писать в файл")
-                        .hint("Каждый запуск — новый файл в %LOCALAPPDATA%\\AssetDoctorRTPT\\logs. Включение запоминается.");
+                        .hint("Каждый запуск — новый файл в папке data\\logs рядом с программой. Включение запоминается.");
                     if self.log_to_file != before {
                         let target = self.log_to_file.then(crate::log::default_folder).flatten();
                         if let Err(error) = crate::log::write_to(target) {
@@ -2251,6 +2425,64 @@ fn group_digits(value: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// ADR-0077 (F5): accessors (sparse), extensions, alpha modes, morph
+/// targets by mesh and clips with their lengths. Long lists show their
+/// first 40 entries.
+fn file_facts(ui: &mut egui::Ui, document: &ad_document::AssetDocument) {
+    const SHOWN: usize = 40;
+    let list = |items: &[String]| {
+        if items.is_empty() {
+            "нет".to_owned()
+        } else if items.len() > SHOWN {
+            format!(
+                "{}, … (ещё {})",
+                items[..SHOWN].join(", "),
+                items.len() - SHOWN
+            )
+        } else {
+            items.join(", ")
+        }
+    };
+    if let Some(f) = document.file_facts() {
+        ui.label(format!(
+            "Accessors: {}{}",
+            group_digits(f.accessors),
+            if f.sparse_accessors > 0 {
+                format!(" · из них разреженных (sparse): {}", f.sparse_accessors)
+            } else {
+                String::new()
+            }
+        ));
+        ui.label(format!(
+            "Материалы: {} · OPAQUE {} · MASK {} · BLEND {}",
+            f.materials, f.alpha_opaque, f.alpha_mask, f.alpha_blend
+        ));
+        ui.label(format!("Расширения: {}", list(&f.extensions_used)));
+        if !f.extensions_required.is_empty() {
+            ui.label(format!(
+                "Обязательные расширения: {}",
+                list(&f.extensions_required)
+            ));
+        }
+        if !f.morph_meshes.is_empty() {
+            ui.label(format!("Морф-цели ({} мешей):", f.morph_meshes.len()));
+            for (mesh, names) in f.morph_meshes.iter().take(SHOWN) {
+                ui.weak(format!("{mesh}: {}", list(names)));
+            }
+        }
+    }
+    let clips = document.animation_clips();
+    if !clips.is_empty() {
+        ui.label(format!("Анимации ({}):", clips.len()));
+        for clip in clips.iter().take(SHOWN) {
+            ui.weak(format!("{} · {:.2} с", clip.name, clip.duration));
+        }
+        if clips.len() > SHOWN {
+            ui.weak(format!("… ещё {}", clips.len() - SHOWN));
+        }
+    }
 }
 
 #[cfg(test)]

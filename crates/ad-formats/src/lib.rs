@@ -31,6 +31,8 @@ mod export_tests;
 #[cfg(test)]
 mod export_vertex_tests;
 #[cfg(test)]
+mod hostile_tests;
+#[cfg(test)]
 mod index_metadata_tests;
 mod morph;
 #[cfg(test)]
@@ -42,6 +44,8 @@ mod rig_tests;
 mod skin;
 mod skin_animation;
 mod source;
+#[cfg(test)]
+mod sparse_tests;
 use ad_document::{
     AssetDocument, AssetError, AssetResult, Cancellation, DocumentId, DocumentParts, ErrorCode,
     ImportLimits, MeshId, MeshPrimitive, Node, NodeId, TextureEncoding, UvBindings, geometry_bytes,
@@ -65,6 +69,9 @@ pub fn import_glb(
         )
     };
     let parsed = source::parse(&source, limits, cancel)?;
+    let preflight_notes = parsed.notes;
+    let required_extensions = parsed.required;
+    let sparse_accessors = parsed.sparse;
     let doc = parsed.document;
     let bin = parsed
         .glb
@@ -433,6 +440,7 @@ pub fn import_glb(
     if doc.scenes().len() > 1 {
         notes.push("Отображается только основная/первая сцена.".into());
     }
+    notes.extend(preflight_notes);
     if doc
         .meshes()
         .any(|m| m.primitives().any(|p| p.morph_targets().len() > 0))
@@ -477,6 +485,61 @@ pub fn import_glb(
             })
             .collect()
     };
+    // ADR-0077 (F5): the file's make-up for «Инфо» (names from the file
+    // without control characters, at most 120 characters).
+    let clean =
+        |text: &str| -> String { text.chars().filter(|c| !c.is_control()).take(120).collect() };
+    let facts = ad_document::FileFacts {
+        accessors: doc.accessors().len(),
+        sparse_accessors,
+        extensions_used: doc.extensions_used().map(clean).collect(),
+        extensions_required: required_extensions.iter().map(|n| clean(n)).collect(),
+        materials: doc.materials().len(),
+        alpha_opaque: doc
+            .materials()
+            .filter(|m| m.alpha_mode() == gltf::material::AlphaMode::Opaque)
+            .count(),
+        alpha_mask: doc
+            .materials()
+            .filter(|m| m.alpha_mode() == gltf::material::AlphaMode::Mask)
+            .count(),
+        alpha_blend: doc
+            .materials()
+            .filter(|m| m.alpha_mode() == gltf::material::AlphaMode::Blend)
+            .count(),
+        morph_meshes: doc
+            .meshes()
+            .filter_map(|mesh| {
+                let targets = mesh
+                    .primitives()
+                    .map(|p| p.morph_targets().len())
+                    .max()
+                    .unwrap_or(0);
+                (targets > 0).then(|| {
+                    let named: Option<Vec<String>> = mesh
+                        .extras()
+                        .as_ref()
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.get()).ok())
+                        .and_then(|extras| {
+                            let names = extras.get("targetNames")?.as_array()?;
+                            (names.len() == targets).then(|| {
+                                names
+                                    .iter()
+                                    .map(|n| clean(n.as_str().unwrap_or("")))
+                                    .collect()
+                            })
+                        });
+                    (
+                        mesh.name()
+                            .map_or_else(|| format!("Меш {}", mesh.index()), clean),
+                        named.unwrap_or_else(|| {
+                            (1..=targets).map(|n| format!("Цель {n}")).collect()
+                        }),
+                    )
+                })
+            })
+            .collect(),
+    };
     let document = AssetDocument::new(
         DocumentParts {
             id,
@@ -500,7 +563,8 @@ pub fn import_glb(
                 .collect(),
         },
         cancel,
-    )?;
+    )?
+    .with_file_facts(facts);
     if skins.is_empty() {
         Ok(document)
     } else {

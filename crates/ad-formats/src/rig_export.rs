@@ -145,6 +145,9 @@ struct Gather {
     key: String,
     target: Option<usize>,
     accessor: Value,
+    /// ADR-0077: a sparse accessor's elements, densified (offset 0, stride
+    /// = element), read instead of the BIN.
+    dense: Option<std::sync::Arc<[u8]>>,
     source_offset: usize,
     source_stride: usize,
     element: usize,
@@ -168,12 +171,20 @@ fn gather_of(
     key: &str,
     target: Option<usize>,
     accessor: &gltf::Accessor<'_>,
+    bin: &[u8],
 ) -> AssetResult<Gather> {
-    let view = accessor.view().ok_or_else(invalid)?;
-    if accessor.sparse().is_some() {
-        return Err(invalid());
-    }
+    let dense = crate::source::densified(accessor, bin)?;
     let element = accessor.size();
+    let (source_offset, source_stride) = match (&dense, accessor.view()) {
+        (Some(_), _) => (0, element),
+        (None, Some(view)) => (
+            view.offset()
+                .checked_add(accessor.offset())
+                .ok_or_else(invalid)?,
+            view.stride().unwrap_or(element),
+        ),
+        (None, None) => return Err(invalid()),
+    };
     let mut json = json!({
         "componentType": accessor.data_type().as_gl_enum(),
         "type": match accessor.dimensions() {
@@ -193,11 +204,9 @@ fn gather_of(
         key: key.to_owned(),
         target,
         accessor: json,
-        source_offset: view
-            .offset()
-            .checked_add(accessor.offset())
-            .ok_or_else(invalid)?,
-        source_stride: view.stride().unwrap_or(element),
+        dense,
+        source_offset,
+        source_stride,
         element,
     })
 }
@@ -261,7 +270,7 @@ fn changed_indices<'a>(
                     if normals && key == "NORMAL" {
                         continue; // written from the values (3c)
                     }
-                    gathers.push(gather_of(&key, None, &accessor)?);
+                    gathers.push(gather_of(&key, None, &accessor, bytes)?);
                 }
                 for (t, target) in primitive.morph_targets().enumerate() {
                     if target.tangents().is_some() {
@@ -271,21 +280,22 @@ fn changed_indices<'a>(
                         ));
                     }
                     if let Some(a) = target.positions() {
-                        gathers.push(gather_of("POSITION", Some(t), &a)?);
+                        gathers.push(gather_of("POSITION", Some(t), &a, bytes)?);
                     }
                     if let Some(a) = target.normals()
                         && !normals
                     {
-                        gathers.push(gather_of("NORMAL", Some(t), &a)?);
+                        gathers.push(gather_of("NORMAL", Some(t), &a, bytes)?);
                     }
                 }
             }
             let same_bytes = |a: u32, b: u32| {
                 a == b
                     || gathers.iter().all(|g| {
+                        let from = g.dense.as_deref().unwrap_or(bytes);
                         let at = |v: u32| {
                             let begin = g.source_offset + v as usize * g.source_stride;
-                            bytes.get(begin..begin + g.element)
+                            from.get(begin..begin + g.element)
                         };
                         at(a).is_some() && at(a) == at(b)
                     })
@@ -358,7 +368,7 @@ fn changed_indices<'a>(
     Ok(changed)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum TrackData<'a> {
     Times(&'a [f32]),
     Values(&'a [[f32; 4]], usize),
@@ -373,7 +383,7 @@ enum TrackData<'a> {
     Indices(&'a [u32]),
     /// ADR-0070 3b: source elements gathered through a vertex map, each
     /// padded to a 4-byte stride (offset, source stride, element size).
-    Gather(&'a [u32], usize, usize, usize),
+    Gather(&'a [u32], usize, usize, usize, Option<std::sync::Arc<[u8]>>),
     /// ADR-0070 3c: NORMAL or a target's NORMAL deltas (float VEC3).
     Vectors(&'a [[f32; 3]]),
 }
@@ -390,7 +400,7 @@ impl TrackData<'_> {
             Self::Scalars(values) => (values.len(), 1, "SCALAR", 5126, 4),
             Self::Indices(values) => (values.len(), 1, "SCALAR", 5125, 4),
             // Written by `add_gather`, never through `add_accessor`.
-            Self::Gather(map, _, _, element) => {
+            Self::Gather(map, _, _, element, _) => {
                 (map.len(), 1, "SCALAR", 5121, element.div_ceil(4) * 4)
             }
             Self::Vectors(values) => (values.len(), 3, "VEC3", 5126, 4),
@@ -451,6 +461,7 @@ fn add_gather<'a>(
         gather.source_offset,
         gather.source_stride,
         gather.element,
+        gather.dense.clone(),
     ));
     Ok(index)
 }
@@ -862,7 +873,8 @@ fn encode<'a>(
                     }
                 }
             }
-            TrackData::Gather(map, offset, source_stride, element) => {
+            TrackData::Gather(map, offset, source_stride, element, dense) => {
+                let from = dense.as_deref().unwrap_or(bin);
                 let padding = element.div_ceil(4) * 4 - element;
                 for (i, &v) in map.iter().enumerate() {
                     if i % 4096 == 0 {
@@ -872,7 +884,7 @@ fn encode<'a>(
                         .checked_mul(source_stride)
                         .and_then(|n| n.checked_add(offset))
                         .ok_or_else(invalid)?;
-                    let element = bin.get(start..start + element).ok_or_else(invalid)?;
+                    let element = from.get(start..start + element).ok_or_else(invalid)?;
                     bytes.extend_from_slice(element);
                     bytes.extend(std::iter::repeat_n(0u8, padding));
                 }

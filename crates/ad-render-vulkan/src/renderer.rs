@@ -134,6 +134,8 @@ impl ScenePlace {
 }
 /// One in-flight frame for the lifecycle experiment. No asset/document ownership.
 pub struct Renderer {
+    /// ADR-0076 P9.1: vertical sync (FIFO) or MAILBOX when off.
+    vsync: bool,
     swapchain: Option<Swapchain>,
     gpu: Arc<Gpu>,
     pool: vk::CommandPool,
@@ -228,9 +230,12 @@ impl Renderer {
         target: Arc<dyn SurfaceTarget>,
         size: SurfaceSize,
         validation: bool,
+        card: &crate::presentation::CardChoice,
+        vsync: bool,
     ) -> GpuResult<Self> {
-        let gpu = Gpu::new(target, validation)?;
+        let gpu = Gpu::new(target, validation, card)?;
         let mut result = Self {
+            vsync,
             swapchain: None,
             gpu,
             pool: vk::CommandPool::null(),
@@ -772,11 +777,32 @@ impl Renderer {
         Ok(())
     }
 
+    /// ADR-0076 P9.1: the opened card and every card that can show the
+    /// window.
+    pub fn card(&self) -> &str {
+        &self.gpu.name
+    }
+    pub fn cards(&self) -> &[String] {
+        &self.gpu.cards
+    }
+    pub fn vsync(&self) -> bool {
+        self.vsync
+    }
+    /// ADR-0076 P9.1: switch vertical sync; the swapchain is made again at
+    /// `size` (nothing else changes).
+    pub fn set_vsync(&mut self, on: bool, size: SurfaceSize) -> GpuResult<()> {
+        if on == self.vsync {
+            return Ok(());
+        }
+        self.vsync = on;
+        self.recreate(size)
+    }
+
     pub fn recreate(&mut self, size: SurfaceSize) -> GpuResult<()> {
         self.wait_idle()?;
         self.swapchain = None;
         if size.drawable() {
-            self.swapchain = Swapchain::new(self.gpu.clone(), size)?;
+            self.swapchain = Swapchain::new(self.gpu.clone(), size, self.vsync)?;
             let images = self.swapchain.as_ref().map_or(0, |c| c.framebuffers.len());
             while self.finished.len() < images {
                 // SAFETY: live device; the renderer owns the semaphore until Drop.

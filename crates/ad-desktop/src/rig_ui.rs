@@ -1453,6 +1453,9 @@ pub(super) fn key_at(
 /// helper nodes between joints are skipped). The selection is shared with
 /// the skeleton overlay; a joint picked in the viewport opens its branch and
 /// scrolls into view.
+/// ADR-0076 P9.5: deeper joints keep this indent and show their depth.
+const MAX_TREE_INDENT: usize = 12;
+
 fn joint_tree(
     ui: &mut egui::Ui,
     document: &AssetDocument,
@@ -1521,80 +1524,77 @@ fn joint_tree(
             steps += 1;
         }
     }
-    struct Tree<'a> {
-        document: &'a AssetDocument,
-        skin: &'a ad_document::Skin,
-        report: &'a ad_document::SkinReport,
-        children: &'a [Vec<usize>],
-        open: &'a [bool],
-        selected: Option<NodeId>,
-        reveal: bool,
-        controls: Controls,
-    }
-    fn row(ui: &mut egui::Ui, tree: &Tree, slot: usize, depth: usize, actions: &mut Actions) {
-        let node = tree.skin.joints[slot];
-        let unused = tree.report.unused_joints.binary_search(&slot).is_ok();
+    // ADR-0076 P9.5: the tree is drawn as a flat list of rows, each indented
+    // by its depth, never as nested egui scopes: a long chain (a tail, a
+    // rope, a hostile file) neither recurses on the window's stack nor
+    // builds egui's per-scope id paths, which grow with every nesting level.
+    let mut pending: Vec<(usize, usize)> = roots.iter().rev().map(|&slot| (slot, 0)).collect();
+    let mut drawn = vec![false; skin.joints.len()];
+    while let Some((slot, depth)) = pending.pop() {
+        if std::mem::replace(&mut drawn[slot], true) {
+            continue; // a malformed parent loop is drawn once
+        }
+        let node = skin.joints[slot];
+        let unused = report.unused_joints.binary_search(&slot).is_ok();
         let label = format!(
             "{} · {}{}",
             slot,
-            tree.document.nodes()[node.0].name,
+            nodes[node.0].name,
             if unused { " · без веса" } else { "" }
         );
-        let is_selected = tree.selected == Some(node);
-        let draw = |ui: &mut egui::Ui, actions: &mut Actions| {
-            let response = ui
-                .add(egui::Button::selectable(is_selected, label.clone()).truncate())
-                .hint(format!("Узел glTF №{}", node.0));
-            if is_selected && tree.reveal {
-                response.scroll_to_me(Some(egui::Align::Center));
+        let is_selected = selected == Some(node);
+        let branch = !children[slot].is_empty();
+        let mut state = branch.then(|| {
+            let id = ui.make_persistent_id(("joint_branch", document_id, slot));
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                depth < 2,
+            );
+            if reveal && open[slot] && !state.is_open() {
+                state.set_open(true);
+                state.store(ui.ctx());
             }
-            if response.clicked() {
+            state
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(depth.min(MAX_TREE_INDENT) as f32 * 14.);
+            let (_, response) = ui.allocate_exact_size(egui::vec2(18., 18.), egui::Sense::click());
+            if let Some(state) = state.as_mut() {
+                if response.clicked() {
+                    state.toggle(ui);
+                    state.store(ui.ctx());
+                }
+                let openness = if state.is_open() { 1. } else { 0. };
+                egui::collapsing_header::paint_default_icon(ui, openness, &response);
+            }
+            let text = if depth > MAX_TREE_INDENT {
+                format!("↳{depth} · {label}")
+            } else {
+                label.clone()
+            };
+            let row = ui
+                .add(egui::Button::selectable(is_selected, text).truncate())
+                .hint(format!("Узел glTF №{} · глубина {depth}", node.0));
+            if is_selected && reveal {
+                row.scroll_to_me(Some(egui::Align::Center));
+            }
+            if row.clicked() {
                 select_joint(
                     ui.ctx(),
-                    tree.document.id().0,
+                    document_id,
                     node,
-                    tree.document.can_animate_node(node),
+                    document.can_animate_node(node),
                     actions,
                 );
             }
-            response.context_menu(|ui| {
-                joint_menu(ui, tree.document, node, tree.controls, actions);
+            row.context_menu(|ui| {
+                joint_menu(ui, document, node, controls, actions);
             });
-        };
-        if tree.children[slot].is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space(18.);
-                draw(ui, actions);
-            });
-            return;
-        }
-        let id = ui.make_persistent_id(("joint_branch", tree.document.id().0, slot));
-        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            id,
-            depth < 2,
-        );
-        if tree.reveal && tree.open[slot] {
-            state.set_open(true);
-        }
-        state.show_header(ui, |ui| draw(ui, actions)).body(|ui| {
-            for &child in &tree.children[slot] {
-                row(ui, tree, child, depth + 1, actions);
-            }
         });
-    }
-    let tree = Tree {
-        document,
-        skin,
-        report,
-        children: &children,
-        open: &open,
-        selected,
-        reveal,
-        controls,
-    };
-    for &root in &roots {
-        row(ui, &tree, root, 0, actions);
+        if state.is_some_and(|state| state.is_open()) {
+            pending.extend(children[slot].iter().rev().map(|&child| (child, depth + 1)));
+        }
     }
 }
 

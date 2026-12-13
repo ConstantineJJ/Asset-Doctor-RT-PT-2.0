@@ -226,3 +226,127 @@ fn a_plan_for_a_rest_line_face_on_a_deforming_model_fails_the_postcheck() {
     let checked = verify::check_degenerate(positions, before, &[3], &after, true, || c.check());
     assert!(matches!(checked, Err(e) if e.code == ErrorCode::VerificationFailed));
 }
+
+/// ADR-0077 (F1): `Deforming_Heal.glb` with its morph target's POSITION
+/// written as Blender writes it by default — a sparse accessor with no
+/// base view, u16 indices of the moved vertices only.
+fn sparse_target_source() -> Arc<[u8]> {
+    let word = |at: usize| u32::from_le_bytes(SOURCE[at..at + 4].try_into().unwrap()) as usize;
+    let json_len = word(12);
+    let mut json: serde_json::Value = serde_json::from_slice(&SOURCE[20..20 + json_len]).unwrap();
+    let bin_at = 20 + json_len + 8;
+    let mut bin = SOURCE[bin_at..bin_at + word(20 + json_len)].to_vec();
+    let id = json["meshes"][0]["primitives"][0]["targets"][0]["POSITION"]
+        .as_u64()
+        .unwrap() as usize;
+    let accessor = json["accessors"][id].clone();
+    let view = &json["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize];
+    let start = view["byteOffset"].as_u64().unwrap_or(0) as usize
+        + accessor["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let stride = view["byteStride"].as_u64().unwrap_or(12) as usize;
+    let count = accessor["count"].as_u64().unwrap() as usize;
+    let mut indices = Vec::new();
+    let mut values = Vec::new();
+    for v in 0..count {
+        let element = &bin[start + v * stride..start + v * stride + 12];
+        if element.iter().any(|&b| b != 0) {
+            indices.extend((v as u16).to_le_bytes());
+            values.extend_from_slice(element);
+        }
+    }
+    let moved = indices.len() / 2;
+    assert!(
+        moved > 0 && moved < count,
+        "the fixture target moves some vertices"
+    );
+    let mut push_view = |bytes: &[u8], bin: &mut Vec<u8>| {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let at = bin.len();
+        bin.extend_from_slice(bytes);
+        let views = json["bufferViews"].as_array_mut().unwrap();
+        views.push(serde_json::json!({"buffer": 0, "byteOffset": at, "byteLength": bytes.len()}));
+        views.len() - 1
+    };
+    let index_view = push_view(&indices, &mut bin);
+    let value_view = push_view(&values, &mut bin);
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let sparse = &mut json["accessors"][id];
+    let object = sparse.as_object_mut().unwrap();
+    object.remove("bufferView");
+    object.remove("byteOffset");
+    object.insert(
+        "sparse".into(),
+        serde_json::json!({
+            "count": moved,
+            "indices": {"bufferView": index_view, "componentType": 5123},
+            "values": {"bufferView": value_view}
+        }),
+    );
+    json["buffers"][0]["byteLength"] = serde_json::json!(bin.len());
+    let mut text = serde_json::to_vec(&json).unwrap();
+    while !text.len().is_multiple_of(4) {
+        text.push(b' ');
+    }
+    let mut out = Vec::new();
+    for w in [
+        0x46546c67u32,
+        2,
+        (28 + text.len() + bin.len()) as u32,
+        text.len() as u32,
+        0x4e4f534a,
+    ] {
+        out.extend(w.to_le_bytes());
+    }
+    out.extend(text);
+    out.extend((bin.len() as u32).to_le_bytes());
+    out.extend(0x004e4942u32.to_le_bytes());
+    out.extend(bin);
+    Arc::from(out)
+}
+
+/// ADR-0077 (F1): the sparse target reads as the dense one, a triangle
+/// repair saves through the rig export (the changed primitive's target is
+/// written dense) and reads back equal; unchanged, the file saves as is.
+#[test]
+fn a_sparse_morph_target_opens_repairs_and_saves_like_a_dense_one() {
+    let c = Cancellation::default();
+    let dense = open(Arc::from(SOURCE));
+    let source = sparse_target_source();
+    let sparse = open(source.clone());
+    let targets = |d: &AssetDocument| {
+        d.morphs().unwrap().primitive(MeshId(0)).unwrap().targets[0]
+            .positions
+            .clone()
+    };
+    assert_eq!(targets(&sparse), targets(&dense));
+    assert!(
+        sparse.notes().iter().any(|n| n.contains("sparse")),
+        "{:?}",
+        sparse.notes()
+    );
+    let unchanged = ad_formats::prepare_glb(
+        &sparse,
+        sparse.tag(),
+        Default::default(),
+        Default::default(),
+        &c,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(unchanged.bytes(), &source));
+    let mut s = Session::new(sparse, HistoryLimits::default(), ImportLimits::default()).unwrap();
+    let tag = s.document().tag();
+    let plan = plan_duplicates(s.document(), tag, MeshId(0), Default::default(), &c).unwrap();
+    s.commit(plan.prepare(&s, Default::default(), &c).unwrap(), &c)
+        .unwrap();
+    let d = s.document();
+    let saved =
+        ad_formats::prepare_glb(d, d.tag(), Default::default(), Default::default(), &c).unwrap();
+    let back = open(saved.bytes().clone());
+    assert_eq!(back.primitives()[0].indices, [0, 1, 2, 1, 3, 2, 0, 1, 4]);
+    assert_eq!(targets(&back), targets(&dense));
+    ad_formats::compare_reimported(d, &back, &c).unwrap();
+}

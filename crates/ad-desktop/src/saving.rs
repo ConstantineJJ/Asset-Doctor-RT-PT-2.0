@@ -152,6 +152,9 @@ pub fn new_saves() -> Saves {
 pub enum Confirmed {
     Import(DocumentStamp),
     Saved(SavedCopy),
+    /// ADR-0076 P9.3: a restored automatic copy — nothing of it is on disk
+    /// as the owner's file yet, so it stays unsaved until a copy is saved.
+    Recovered,
 }
 impl Confirmed {
     pub fn imported(asset: &PreparedAsset) -> Self {
@@ -161,6 +164,7 @@ impl Confirmed {
         match self {
             Self::Import(stamp) => stamp.is_current(document),
             Self::Saved(receipt) => receipt.is_current(document),
+            Self::Recovered => false,
         }
     }
     /// Revision or origin differs from the confirmed state. Conservative:

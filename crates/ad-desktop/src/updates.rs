@@ -53,7 +53,8 @@ enum Message {
 
 pub struct Updates {
     pub feed: Feed,
-    /// Updates folder override (smokes); None is %LOCALAPPDATA%.
+    /// Updates folder: `data\updates` (ADR-0076) or a smoke's own; None is
+    /// the updater default (%LOCALAPPDATA%).
     pub root: Option<PathBuf>,
     /// Arguments the updater passes on to the restarted program (smokes).
     pub restart_args: Vec<String>,

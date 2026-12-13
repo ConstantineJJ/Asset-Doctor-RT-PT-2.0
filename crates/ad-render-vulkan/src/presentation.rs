@@ -1,6 +1,42 @@
 use crate::SurfaceSize;
 use ash::vk;
 
+/// ADR-0076 P9.1: which video card the program opens (at start).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CardChoice {
+    /// A discrete card when there is one (the default).
+    #[default]
+    Discrete,
+    /// The integrated card when there is one (saves power on laptops).
+    Integrated,
+    /// The card with this name when it is present, else the default order.
+    Named(String),
+}
+
+/// Sort key of a candidate card for `choice` (lower opens first).
+pub fn card_rank(choice: &CardChoice, discrete: bool, integrated: bool, name: &str) -> u8 {
+    let preferred = match choice {
+        CardChoice::Discrete => discrete,
+        CardChoice::Integrated => integrated,
+        CardChoice::Named(wanted) => name == wanted,
+    };
+    match (preferred, discrete) {
+        (true, _) => 0,
+        (false, true) => 1,
+        (false, false) => 2,
+    }
+}
+
+/// ADR-0076 P9.1: vertical sync on — FIFO (always there); off — MAILBOX
+/// (no tearing) when the surface offers it, else FIFO.
+pub fn present_mode(vsync: bool, modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+    if !vsync && modes.contains(&vk::PresentModeKHR::MAILBOX) {
+        vk::PresentModeKHR::MAILBOX
+    } else {
+        vk::PresentModeKHR::FIFO
+    }
+}
+
 /// Refuse zero-size surfaces before clamping to driver minimums.
 pub fn extent(
     size: SurfaceSize,
@@ -119,6 +155,29 @@ mod tests {
                 &caps
             ),
             Some(caps.current_extent)
+        );
+    }
+
+    #[test]
+    fn card_choice_orders_candidates_and_vsync_picks_the_mode() {
+        use super::{CardChoice, card_rank, present_mode};
+        let discrete = card_rank(&CardChoice::Discrete, true, false, "A");
+        let integrated = card_rank(&CardChoice::Discrete, false, true, "B");
+        assert!(discrete < integrated);
+        let integrated = card_rank(&CardChoice::Integrated, false, true, "B");
+        let discrete = card_rank(&CardChoice::Integrated, true, false, "A");
+        assert!(integrated < discrete);
+        let named = CardChoice::Named("B".into());
+        assert!(card_rank(&named, false, true, "B") < card_rank(&named, true, false, "A"));
+        // A named card that is gone: the default order (discrete first).
+        let gone = CardChoice::Named("Z".into());
+        assert!(card_rank(&gone, true, false, "A") < card_rank(&gone, false, true, "B"));
+        let modes = [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX];
+        assert_eq!(present_mode(true, &modes), vk::PresentModeKHR::FIFO);
+        assert_eq!(present_mode(false, &modes), vk::PresentModeKHR::MAILBOX);
+        assert_eq!(
+            present_mode(false, &[vk::PresentModeKHR::FIFO]),
+            vk::PresentModeKHR::FIFO
         );
     }
 
