@@ -393,6 +393,10 @@ pub fn history_line(r: &crate::history::Record) -> String {
         });
     }
     line.push_str(&format!(" · ревизия {}", r.revision));
+    // ADR-0080 (А3): the owner's steps are the default and stay unmarked.
+    if let crate::history::Actor::Agent(name) = &r.actor {
+        line.push_str(&format!(" · агент {name}"));
+    }
     line
 }
 /// Repair-queue state shown by the UI (ADR-0038).
@@ -4858,6 +4862,7 @@ FORMAT=32-bit_rle_rgbe
             left: Some(0),
             complete: true,
             revision: 1,
+            actor: crate::history::Actor::Owner,
         };
         assert_eq!(
             history_line(&record),
@@ -4870,6 +4875,13 @@ FORMAT=32-bit_rle_rgbe
             ..record
         };
         assert!(history_line(&save).contains("Сохранить · ревизия 1"));
+        // ADR-0080 (А3): an agent's step names the agent; the owner's do not.
+        let by_agent = crate::history::Record {
+            actor: crate::history::Actor::agent("surgeon").unwrap(),
+            ..save.clone()
+        };
+        assert!(history_line(&by_agent).ends_with("ревизия 1 · агент surgeon"));
+        assert!(!history_line(&save).contains("агент"));
     }
     #[test]
     fn repair_queue_window_lists_planned_steps_and_starts() {

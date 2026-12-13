@@ -2918,6 +2918,7 @@ impl App {
                     left: rule.and_then(|k| report.map(|r| edits::findings_in_mesh(r, mesh, k))),
                     complete: report.is_some_and(|r| r.is_complete()),
                     revision: tag.revision,
+                    actor: history::Actor::Owner,
                 };
                 if let Some(q) = self.queue.as_mut().filter(|q| q.current.is_some()) {
                     q.completed();
@@ -3606,6 +3607,7 @@ impl App {
                     left: None,
                     complete: true,
                     revision: tag.revision,
+                    actor: history::Actor::Owner,
                 };
                 self.record_history(saved);
                 if outcome.replaced && self.overwrite_smoke == Some(3) {
