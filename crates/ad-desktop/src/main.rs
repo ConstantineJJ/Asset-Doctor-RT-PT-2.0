@@ -5050,10 +5050,10 @@ impl App {
                     if fresh {
                         self.ui.set_status(
                             format!(
-                                "Сканирование «{}» готово: карточек {} · {:.1} с",
+                                "Сканирование «{}» готово: карточек {} · {}",
                                 scan.level.label(),
                                 scan.cards.len(),
-                                scan.millis as f64 / 1000.
+                                scan.took()
                             ),
                             false,
                         );

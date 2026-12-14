@@ -128,6 +128,17 @@ pub struct Scan {
     pub millis: u128,
 }
 
+impl Scan {
+    /// How long the scan took, readable at any size: "35 мс", "1.4 с".
+    pub fn took(&self) -> String {
+        if self.millis < 1000 {
+            format!("{} мс", self.millis)
+        } else {
+            format!("{:.1} с", self.millis as f64 / 1000.)
+        }
+    }
+}
+
 fn finding_card(f: &Finding, level: Level) -> ScanCard {
     let text = diagnostic_ui::card(f);
     ScanCard {
@@ -281,6 +292,11 @@ pub fn run(
     let report = ad_analysis::analyze(document, Default::default(), cancel)?;
     let mut scan = fast(document, &report);
     scan.level = level;
+    // The green summary stays in the bottom ribbon but names the scan
+    // that actually ran.
+    if let Some(card) = scan.cards.iter_mut().find(|c| c.code == "ИТОГ") {
+        card.lines = summary_card(&report, level).lines;
+    }
     if level >= Level::Balanced {
         for card in scan.cards.iter_mut() {
             let Some(key) = card.finding else { continue };
@@ -730,6 +746,21 @@ mod tests {
         }
     }
 
+    /// A quick scan reads in milliseconds, not «0.0 с».
+    #[test]
+    fn scan_time_reads_in_milliseconds_below_a_second() {
+        let mut scan = Scan {
+            document: asset("Edge_Topology.glb").document().id(),
+            revision: 0,
+            level: Level::Full,
+            cards: Vec::new(),
+            millis: 35,
+        };
+        assert_eq!(scan.took(), "35 мс");
+        scan.millis = 1420;
+        assert_eq!(scan.took(), "1.4 с");
+    }
+
     /// Each level adds its own: Balanced localises, Deep cross-checks and
     /// marks what it did not run, Full compares a second analysis.
     #[test]
@@ -742,6 +773,14 @@ mod tests {
         for level in Level::SCANS {
             let scan = run(document, snapshot, level, &c).unwrap();
             assert_eq!(scan.level, level);
+            // The green summary names the scan that ran (owner 14.12: it
+            // said «Быстрый» after a Full scan).
+            let summary = scan.cards.iter().find(|c| c.code == "ИТОГ").unwrap();
+            assert!(
+                summary.lines[0].contains(&format!("«{}»", level.label())),
+                "{:?}",
+                summary.lines
+            );
             let cards: Vec<_> = scan.cards.iter().filter(|c| c.finding.is_some()).collect();
             assert_eq!(cards.len(), findings, "{level:?}");
             match level {

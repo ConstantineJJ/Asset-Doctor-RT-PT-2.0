@@ -665,6 +665,11 @@ pub struct ViewerUi {
     /// ADR-0082 (owner 13.12): the colour of a finding shown on the model,
     /// chosen in «Параметры» (Basic).
     pub focus_color: [u8; 3],
+    /// Owner 14.12: Rig, Animation and Compare show «Параметры» of their
+    /// mode in place of their block while this is on.
+    pub mode_params: bool,
+    #[cfg(test)]
+    mode_params_rect: egui::Rect,
     /// ANIM-05: root motion card state and its projected path (points,
     /// the point at the current time).
     pub root_path: crate::root_motion::PathState,
@@ -1003,6 +1008,9 @@ impl Default for ViewerUi {
             focus_uv: None,
             focus_info: None,
             focus_color: FOCUS_COLOR,
+            mode_params: false,
+            #[cfg(test)]
+            mode_params_rect: egui::Rect::NOTHING,
             morph_preview: None,
             can_clear: false,
             confirm_clear: false,
@@ -3475,6 +3483,29 @@ FORMAT=32-bit_rle_rgbe
         warm(&mut ui, Some(&asset), size);
         assert_eq!((ui.tab, ui.health_page), (Tab::Health, HealthPage::Repair));
         assert!(ui.queue_start_rect.is_positive());
+    }
+    /// Owner 14.12: Rig and Animation have «Параметры» too — a button in
+    /// their right block's header opens and closes them.
+    #[test]
+    fn rig_and_animation_open_their_parameters() {
+        let asset = fixture("Geometry_Findings.glb");
+        for mode in [Mode::Rig, Mode::Animation] {
+            let mut ui = ViewerUi {
+                work: mode,
+                ..Default::default()
+            };
+            let size = (1900., 1000.);
+            warm(&mut ui, Some(&asset), size);
+            let button = ui.mode_params_rect;
+            assert!(button.is_positive(), "{mode:?}");
+            click(&mut ui, Some(&asset), button, size);
+            warm(&mut ui, Some(&asset), size);
+            assert!(ui.mode_params, "{mode:?}");
+            let again = ui.mode_params_rect;
+            click(&mut ui, Some(&asset), again, size);
+            warm(&mut ui, Some(&asset), size);
+            assert!(!ui.mode_params, "{mode:?}");
+        }
     }
     /// Owner 14.12: the right panel stays its own width with the scan
     /// buttons and a Full scan's cards — nothing reaches past the window or

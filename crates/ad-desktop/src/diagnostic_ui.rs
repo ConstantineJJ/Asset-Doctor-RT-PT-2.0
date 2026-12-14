@@ -626,10 +626,10 @@ fn level_buttons(
     });
     if let Some(scan) = scan {
         ui.weak(format!(
-            "Последнее сканирование: {} {} · {:.1} с · карточек {}",
+            "Последнее сканирование: {} {} · {} · карточек {}",
             scan.level.mark(),
             scan.level.label(),
-            scan.millis as f64 / 1000.,
+            scan.took(),
             scan.cards.len()
         ));
     }

@@ -1554,8 +1554,34 @@ impl ViewerUi {
                             }
                         }
                     } else {
-                        // ADR-0075: Rig and Animation have one block each.
-                        ui.label(RichText::new(mode.label()).size(15.).strong());
+                        // ADR-0075: Rig and Animation have one block each;
+                        // owner 14.12: plus their «Параметры».
+                        let open = self.mode_params;
+                        if ui
+                            .selectable_label(!open, RichText::new(mode.label()).size(15.).strong())
+                            .hint(format!("Блок режима {}", mode.label()))
+                            .clicked()
+                        {
+                            self.mode_params = false;
+                        }
+                        let button = match self.icons.image(Icon::CommandTerminal, TAB_ICON) {
+                            Some(image) if open => egui::Button::image_and_text(
+                                image,
+                                RichText::new("Параметры").size(15.),
+                            ),
+                            Some(image) => egui::Button::image(image),
+                            None => egui::Button::new(RichText::new("Параметры").size(15.)),
+                        };
+                        let response = ui
+                            .add(button.selected(open).min_size(egui::vec2(0., 30.)))
+                            .hint(format!("Параметры режима {}", mode.label()));
+                        #[cfg(test)]
+                        {
+                            self.mode_params_rect = response.rect;
+                        }
+                        if response.clicked() {
+                            self.mode_params = !open;
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1568,7 +1594,11 @@ impl ViewerUi {
                     });
                 });
                 ui.separator();
-                if matches!(mode, Mode::Rig | Mode::Animation) {
+                if matches!(mode, Mode::Rig | Mode::Animation) && self.mode_params {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.params_tab(ui, actions));
+                } else if matches!(mode, Mode::Rig | Mode::Animation) {
                     let part = if mode == Mode::Rig {
                         super::rig_ui::Part::Rig
                     } else {
@@ -1595,18 +1625,68 @@ impl ViewerUi {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match self.tab {
                             Tab::Health => self.health_tab(ui, asset, loading, actions),
-                            Tab::Params => self.params_tab(ui),
+                            Tab::Params => self.params_tab(ui, actions),
                             Tab::Info => self.info_tab(ui, asset),
                         });
                 }
             });
     }
 
-    /// «Параметры» (owner 11.12/13.12): the settings of the open mode.
-    /// Basic: the colour of a finding shown on the model (ADR-0082).
-    fn params_tab(&mut self, ui: &mut egui::Ui) {
-        ui.strong(format!("Параметры · {}", self.mode().label()));
+    /// «Параметры» (owner 11.12/13.12/14.12): the settings of the open mode.
+    /// Basic: the colour of a finding shown on the model (ADR-0082) and how
+    /// a second model opens; Rig: the skeleton and the joint gizmo;
+    /// Animation: the first clip at opening and the root path.
+    fn params_tab(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
+        let mode = self.mode();
+        ui.strong(format!("Параметры · {}", mode.label()));
         ui.add_space(6.);
+        match mode {
+            Mode::Rig => {
+                Self::heading(ui, "Скелет");
+                ui.checkbox(&mut self.skeleton_on, "Показывать скелет")
+                    .hint("Кости, суставы и гизмо выбранного сустава · Z");
+                Self::heading(ui, "Гизмо сустава");
+                ui.checkbox(&mut self.joint_local_axes, "Локальные оси")
+                    .hint("Стрелки гизмо по осям сустава; выключено — по осям сцены");
+                ui.add(
+                    egui::Slider::new(&mut self.joint_gizmo_size, 0.5..=2.)
+                        .text("Размер")
+                        .fixed_decimals(1),
+                )
+                .hint("Размер гизмо сустава");
+                ui.weak("Те же переключатели есть в нижней панели Rig; значения сохраняются между запусками.");
+            }
+            Mode::Animation => {
+                Self::heading(ui, "Открытие модели");
+                ui.checkbox(
+                    &mut self.autoplay,
+                    "Запускать первый клип при открытии модели",
+                )
+                .hint("Модель с анимацией сразу проигрывает свой первый клип; Пробел — пауза.");
+                Self::heading(ui, "Движение корня");
+                ui.checkbox(
+                    &mut self.root_path.show,
+                    "Показывать путь корня во вьюпорте",
+                )
+                .hint("Линия, по которой корень скелета (или выбранный сустав) проходит за клип.");
+            }
+            _ => self.basic_params(ui, actions),
+        }
+    }
+
+    /// «Параметры» · Basic.
+    fn basic_params(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
+        Self::heading(ui, "Сравнение");
+        if ui
+            .checkbox(
+                &mut self.auto_compare,
+                "Вторая модель открывается в Multi Compare",
+            )
+            .hint("Включено: модель, открытая при уже открытой, идёт в сравнение рядом. Выключено: заменяет открытую. Тот же переключатель — у кнопки Compare.")
+            .changed()
+        {
+            actions.auto_compare_changed = true;
+        }
         Self::heading(ui, "Находка на модели");
         ui.horizontal(|ui| {
             ui.label("Цвет подсветки");
