@@ -578,7 +578,7 @@ impl ViewerUi {
                 ui.weak("Файлы на диске не меняются. Если у модели Basic есть несохранённые правки, программа спросит, что с ними делать.");
                 ui.add_space(8.);
                 ui.horizontal(|ui| {
-                    let clear = ui.button("Очистить");
+                    let clear = crate::accent::decision(ui, crate::accent::Decision::Confirm, true, "Очистить");
                     #[cfg(test)]
                     {
                         self.clear_confirm_rect = clear.rect;
@@ -587,7 +587,7 @@ impl ViewerUi {
                         actions.clear_scene = true;
                         self.confirm_clear = false;
                     }
-                    if ui.button("Отмена").clicked() {
+                    if crate::accent::decision(ui, crate::accent::Decision::Cancel, true, "Отмена").clicked() {
                         self.confirm_clear = false;
                     }
                 });
@@ -927,8 +927,8 @@ impl ViewerUi {
                     ui.weak(format!("Автосохранено {} · ревизия {}", offer.saved, offer.revision));
                     ui.label("«Восстановить» откроет модель с этими правками как несохранённую (исходный файл не меняется; сохраните её через «Сохранить копию…»). «Удалить» сотрёт автосохранение.");
                     ui.horizontal(|ui| {
-                        let recover = ui.button("Восстановить");
-                        let discard = ui.button("Удалить");
+                        let recover = crate::accent::decision(ui, crate::accent::Decision::Confirm, true, "Восстановить");
+                        let discard = crate::accent::decision(ui, crate::accent::Decision::Cancel, true, "Удалить");
                         #[cfg(test)]
                         {
                             self.recover_rect = recover.rect;
@@ -976,7 +976,7 @@ impl ViewerUi {
             .show(context, |ui| {
                 ui.label("Свет, пол, небо, затенение, панели, окно, графика и строка состояния вернутся к значениям по умолчанию. Модель и правки не меняются; клавиши остаются.");
                 ui.horizontal(|ui| {
-                    let reset = ui.button("Сбросить");
+                    let reset = crate::accent::decision(ui, crate::accent::Decision::Confirm, true, "Сбросить");
                     #[cfg(test)]
                     {
                         self.reset_view_rect = reset.rect;
@@ -985,7 +985,7 @@ impl ViewerUi {
                         actions.reset_view_settings = true;
                         self.confirm_reset_view = false;
                     }
-                    if ui.button("Отмена").clicked() {
+                    if crate::accent::decision(ui, crate::accent::Decision::Cancel, true, "Отмена").clicked() {
                         self.confirm_reset_view = false;
                     }
                 });
@@ -1517,7 +1517,7 @@ impl ViewerUi {
         loading: bool,
         actions: &mut Actions,
     ) {
-        egui::Panel::right("side")
+        let panel = egui::Panel::right("side")
             .default_size(390.)
             .min_size(330.)
             .max_size(570.)
@@ -1630,6 +1630,8 @@ impl ViewerUi {
                         });
                 }
             });
+        // Owner 14.12: repair previews slide out from this edge.
+        self.side_edge = Some(panel.response.rect.left());
     }
 
     /// «Параметры» (owner 11.12/13.12/14.12): the settings of the open mode.
@@ -1819,7 +1821,33 @@ impl ViewerUi {
                     self.scan.as_deref(),
                     self.scanning,
                     &mut actions.scan,
+                    &mut self.preview_anchor,
                 );
+                // ADR-0078: the cards as files for a person or an agent.
+                let ready = asset.is_some_and(|a| {
+                    a.diagnostics()
+                        .as_ref()
+                        .is_ok_and(|r| r.matches(a.document()))
+                });
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    let response = ui
+                        .add_enabled(
+                            ready && !self.exporting && !loading,
+                            egui::Button::new("Экспорт карточек…"),
+                        )
+                        .hint("Все находки этой правки модели — файл .cards.jsonl (карточка ad.card/1 на строку: адрес в glTF, элементы, отпечаток) и рядом .cards.txt с их текстом. Модель не изменяется.");
+                    #[cfg(test)]
+                    {
+                        self.export_rect = response.rect;
+                    }
+                    if response.clicked() {
+                        actions.export_cards = true;
+                    }
+                    if self.exporting {
+                        ui.spinner();
+                    }
+                });
                 // ADR-0082: what is shown on the model, and a way back.
                 if let Some(info) = &self.focus_info {
                     ui.add_space(4.);
@@ -1843,7 +1871,13 @@ impl ViewerUi {
                 preview
             }
             HealthPage::Repair => {
-                let preview = crate::diagnostic_ui::repairs(ui, asset, can_preview, &mut buttons);
+                let preview = crate::diagnostic_ui::repairs(
+                    ui,
+                    asset,
+                    can_preview,
+                    &mut buttons,
+                    &mut self.preview_anchor,
+                );
                 ui.separator();
                 // Owner 14.12: the queue right here, not in a window.
                 Self::heading(ui, "Очередь ремонтов");
@@ -2006,6 +2040,7 @@ impl ViewerUi {
                 "node_matrix",
                 "Исходная локальная матрица",
                 crate::flyout::Side::Left,
+                self.icons.image(Icon::ServiceLog, crate::flyout::MINI_ICON),
                 |ui| {
                     for r in 0..4 {
                         ui.monospace(format!(
@@ -2023,6 +2058,7 @@ impl ViewerUi {
             "file_facts",
             "Состав файла glTF",
             crate::flyout::Side::Left,
+            self.icons.image(Icon::ServiceLog, crate::flyout::MINI_ICON),
             |ui| file_facts(ui, asset.document()),
         );
         crate::flyout::show(
@@ -2030,6 +2066,7 @@ impl ViewerUi {
             "notes",
             "Ограничения просмотра",
             crate::flyout::Side::Left,
+            self.icons.image(Icon::ServiceLog, crate::flyout::MINI_ICON),
             |ui| {
                 for note in asset.document().notes() {
                     ui.weak(note);

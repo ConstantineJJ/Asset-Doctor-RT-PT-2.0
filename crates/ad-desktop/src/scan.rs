@@ -114,10 +114,35 @@ pub struct ScanCard {
     /// «G006», «SYS», «НЕ ВЫПОЛНЕНО», «СВЕРКА»…
     pub code: String,
     pub title: String,
+    /// Owner 14.12: a short remark under the title («могут быть
+    /// намеренными»).
+    pub note: Option<String>,
     /// «Замечание» / «Сведения» for a finding; None otherwise.
     pub severity: Option<&'static str>,
-    pub lines: Vec<String>,
+    /// Owner 14.12: the main fact, drawn large («1916 рёбер»).
+    pub headline: String,
+    /// The face of the card: plain words about the model.
+    pub front: Vec<String>,
+    /// Owner 14.12: the back of the card, opened with «i» — indices,
+    /// addresses, fingerprints, the world area; nothing shortened.
+    pub back: Vec<String>,
     pub finding: Option<FindingKey>,
+}
+impl ScanCard {
+    /// A card that is all face: one plain line, no back.
+    fn plain(level: Level, code: &str, title: &str, line: String) -> Self {
+        Self {
+            level,
+            code: code.into(),
+            title: title.into(),
+            note: None,
+            severity: None,
+            headline: String::new(),
+            front: vec![line],
+            back: Vec::new(),
+            finding: None,
+        }
+    }
 }
 
 pub struct Scan {
@@ -144,9 +169,17 @@ fn finding_card(f: &Finding, level: Level) -> ScanCard {
     ScanCard {
         level,
         code: text.code.to_owned(),
-        title: text.label.to_owned(),
+        title: text.title.to_owned(),
+        note: text.note.map(str::to_owned),
         severity: Some(text.severity),
-        lines: vec![text.metadata, text.samples],
+        headline: text.amount,
+        // Balanced names the part instead.
+        front: vec![format!("Примитив #{}", f.mesh.0)],
+        back: vec![
+            format!("{} · {}", text.code, text.label),
+            text.metadata,
+            text.samples,
+        ],
         finding: Some(FindingKey::of(f)),
     }
 }
@@ -176,30 +209,29 @@ fn system_cards(document: &AssetDocument, report: &Report) -> Vec<ScanCard> {
         .collect();
     if !gaps.is_empty() {
         cards.push(ScanCard {
-            level: Level::System,
-            code: "SYS".into(),
-            title: "Анализ неполный".into(),
-            severity: None,
-            lines: [
-                vec!["Часть проверок не дошла до конца. Это сведения об анализаторе, а не дефект модели: «чисто» о пропущенном не утверждается.".to_owned()],
-                gaps,
-            ]
-            .concat(),
-            finding: None,
+            headline: format!("Не дошли до конца: {}", gaps.len()),
+            back: gaps,
+            ..ScanCard::plain(
+                Level::System,
+                "SYS",
+                "Анализ неполный",
+                "Это сведения об анализаторе, а не дефект модели: «чисто» о пропущенном не утверждается.".into(),
+            )
         });
     }
     if let Some(facts) = document.file_facts() {
         if facts.sparse_accessors > 0 {
             cards.push(ScanCard {
-                level: Level::System,
-                code: "SYS".into(),
-                title: "Загрузчик: разреженные данные".into(),
-                severity: None,
-                lines: vec![format!(
-                    "Accessors с sparse: {} из {}; распакованы при загрузке, анализ видит обычные массивы.",
+                back: vec![format!(
+                    "Accessors с sparse: {} из {}.",
                     facts.sparse_accessors, facts.accessors
                 )],
-                finding: None,
+                ..ScanCard::plain(
+                    Level::System,
+                    "SYS",
+                    "Загрузчик: разреженные данные",
+                    "Распакованы при загрузке; анализ видит обычные массивы.".into(),
+                )
             });
         }
         let shown = [
@@ -215,15 +247,17 @@ fn system_cards(document: &AssetDocument, report: &Report) -> Vec<ScanCard> {
             .collect();
         if !unsupported.is_empty() {
             cards.push(ScanCard {
-                level: Level::System,
-                code: "SYS".into(),
-                title: "Загрузчик: расширения не показываются".into(),
-                severity: None,
-                lines: vec![format!(
-                    "Файл использует: {}. Геометрия прочитана; эти свойства материалов вьюпорт не отображает и анализ не проверяет.",
-                    unsupported.join(", ")
-                )],
-                finding: None,
+                headline: crate::diagnostic_ui::plural(
+                    unsupported.len(),
+                    ["расширение", "расширения", "расширений"],
+                ),
+                back: vec![format!("Файл использует: {}.", unsupported.join(", "))],
+                ..ScanCard::plain(
+                    Level::System,
+                    "SYS",
+                    "Загрузчик: расширения не показываются",
+                    "Геометрия прочитана; эти свойства материалов вьюпорт не отображает и анализ не проверяет.".into(),
+                )
             });
         }
     }
@@ -238,25 +272,27 @@ fn summary_card(report: &Report, level: Level) -> ScanCard {
         .filter(|f| f.severity == ad_analysis::Severity::Warning)
         .count();
     ScanCard {
-        level: Level::Fast,
-        code: "ИТОГ".into(),
-        title: "Системных замечаний нет".into(),
-        severity: None,
-        lines: vec![
+        headline: format!(
+            "Замечаний {} · сведений {}",
+            warnings,
+            report.findings.len() - warnings
+        ),
+        back: vec![
             format!(
-                "Сканирование «{}»: {} примитивов, {} треугольников; все правила дошли до конца.",
-                level.label(),
-                report.primitives,
-                report.triangles
+                "Примитивов {}, треугольников {}.",
+                report.primitives, report.triangles
             ),
-            format!(
-                "Карточек находок: {} · замечаний {} · сведений {}.",
-                report.findings.len(),
-                warnings,
-                report.findings.len() - warnings
-            ),
+            format!("Карточек находок: {}.", report.findings.len()),
         ],
-        finding: None,
+        ..ScanCard::plain(
+            Level::Fast,
+            "ИТОГ",
+            "Системных замечаний нет",
+            format!(
+                "Сканирование «{}»: все правила дошли до конца.",
+                level.label()
+            ),
+        )
     }
 }
 
@@ -295,7 +331,7 @@ pub fn run(
     // The green summary stays in the bottom ribbon but names the scan
     // that actually ran.
     if let Some(card) = scan.cards.iter_mut().find(|c| c.code == "ИТОГ") {
-        card.lines = summary_card(&report, level).lines;
+        *card = summary_card(&report, level);
     }
     if level >= Level::Balanced {
         for card in scan.cards.iter_mut() {
@@ -305,8 +341,9 @@ pub fn run(
             };
             cancel.check()?;
             card.level = Level::Balanced;
-            card.lines
-                .extend(localise(document, snapshot, finding, cancel)?);
+            let (front, back) = localise(document, snapshot, finding, cancel)?;
+            card.front = front;
+            card.back.extend(back);
         }
     }
     if level >= Level::Deep {
@@ -327,22 +364,31 @@ pub fn run(
                 }
             };
             card.level = Level::Deep;
-            card.lines.push(match key.code {
-                Code::BoundaryEdge => format!(
-                    "По совпадающим позициям: швов {} (поверхность там замкнута — разрез по UV или нормалям) · настоящих краёв {} в контурах: {}.",
-                    cross.seams,
-                    cross.real_edges,
-                    cross.loops
+            let (front, back) = match key.code {
+                Code::BoundaryEdge => (
+                    format!(
+                        "Швов {} · настоящих краёв {} · контуров {}",
+                        cross.seams, cross.real_edges, cross.loops
+                    ),
+                    "Глубокий, по совпадающим позициям: шов — граница по индексам, где поверхность замкнута (разрез по UV или нормалям); настоящий край открыт и по позициям, такие края складываются в контуры.",
                 ),
-                Code::HighIncidenceEdge => format!(
-                    "По совпадающим позициям рёбер с тремя и более гранями: {}.",
-                    cross.high_edges
+                Code::HighIncidenceEdge => (
+                    format!(
+                        "По позициям рёбер с тремя и более гранями: {}",
+                        cross.high_edges
+                    ),
+                    "Глубокий: рёбра сравниваются по совпадающим позициям, а не по индексам.",
                 ),
-                _ => format!(
-                    "Деталей по совпадающим позициям: {} (по индексам: {}).",
-                    cross.position_components, cross.index_components
+                _ => (
+                    format!(
+                        "Деталей по позициям: {} (по индексам: {})",
+                        cross.position_components, cross.index_components
+                    ),
+                    "Глубокий: группы, которые касаются друг друга совпадающими позициями, считаются одной деталью.",
                 ),
-            });
+            };
+            card.front.push(front);
+            card.back.push(back.into());
         }
         for (title, why) in [
             (
@@ -358,14 +404,12 @@ pub fn run(
                 "Перекрытия и плотность развёртки AD пока не проверяет.",
             ),
         ] {
-            scan.cards.push(ScanCard {
-                level: Level::Deep,
-                code: "НЕ ВЫПОЛНЕНО".into(),
-                title: title.into(),
-                severity: None,
-                lines: vec![why.into()],
-                finding: None,
-            });
+            scan.cards.push(ScanCard::plain(
+                Level::Deep,
+                "НЕ ВЫПОЛНЕНО",
+                title,
+                why.into(),
+            ));
         }
     }
     if level >= Level::Full {
@@ -384,23 +428,21 @@ pub fn run(
             card.level = Level::Full;
         }
         scan.cards.push(ScanCard {
-            level: Level::Full,
-            code: "СВЕРКА".into(),
-            title: "Повторный анализ".into(),
-            severity: None,
-            lines: vec![format!(
-                "Совпало находок: {same} из {} (правило, деталь, число элементов и хэш их множества); новых во втором проходе: {}.",
-                report.findings.len(),
-                again.findings.len().saturating_sub(same)
-            )],
-            finding: None,
+            headline: format!("Совпало {same} из {}", report.findings.len()),
+            back: vec!["Находки сравниваются поштучно: правило, деталь, число элементов и хэш их множества.".into()],
+            ..ScanCard::plain(
+                Level::Full,
+                "СВЕРКА",
+                "Повторный анализ",
+                format!(
+                    "Новых во втором проходе: {}.",
+                    again.findings.len().saturating_sub(same)
+                ),
+            )
         });
-        let mut lines = vec![format!(
-            "Примитивов {}, треугольников {}. По правилам:",
-            report.primitives, report.triangles
-        )];
+        let mut back = vec!["По правилам:".to_owned()];
         for c in &report.coverage {
-            lines.push(format!(
+            back.push(format!(
                 "G{:03}: проверено {} · неприменимо {} · пропущено {}",
                 c.code as usize + 1,
                 c.completed_primitives,
@@ -408,28 +450,37 @@ pub fn run(
                 c.omitted_primitives
             ));
         }
-        lines.push("Не выполнено: самопересечения, проверка с нескольких ракурсов, перекрытия UV (см. оранжевые карточки).".into());
+        let gaps = report.coverage.iter().filter(|c| !c.is_complete()).count();
         scan.cards.push(ScanCard {
-            level: Level::Full,
-            code: "ОХВАТ".into(),
-            title: "Что покрыто и что нет".into(),
-            severity: None,
-            lines,
-            finding: None,
+            headline: if gaps == 0 {
+                format!("Проверены все правила: {}", report.coverage.len())
+            } else {
+                format!("Не до конца: правил {gaps}")
+            },
+            front: vec![
+                format!(
+                    "Примитивов {}, треугольников {}.",
+                    report.primitives, report.triangles
+                ),
+                "Не выполнено: самопересечения, проверка с нескольких ракурсов, перекрытия UV (см. оранжевые карточки).".into(),
+            ],
+            back,
+            ..ScanCard::plain(Level::Full, "ОХВАТ", "Что покрыто и что нет", String::new())
         });
     }
     scan.millis = started.elapsed().as_millis();
     Ok(scan)
 }
 
-/// Balanced: where a finding is.
+/// Balanced: where a finding is — the part on the card's face; the glTF
+/// address, the world area and the fingerprint on its back.
 fn localise(
     document: &AssetDocument,
     snapshot: &GeometrySnapshot,
     finding: &Finding,
     cancel: &Cancellation,
-) -> AssetResult<Vec<String>> {
-    let mut lines = Vec::new();
+) -> AssetResult<(Vec<String>, Vec<String>)> {
+    let mut back = Vec::new();
     let draws: Vec<_> = snapshot
         .draws
         .iter()
@@ -451,28 +502,35 @@ fn localise(
         })
         .collect();
     names.dedup();
-    let address = document
-        .file_primitive(finding.mesh)
-        .map_or(String::new(), |a| {
-            format!(" · glTF меш {}, примитив {}", a.mesh, a.primitive)
-        });
-    if draws.is_empty() {
-        lines.push(format!(
-            "Деталь не показана в сцене (неактивный примитив){address}."
+    if let Some(a) = document.file_primitive(finding.mesh) {
+        back.push(format!(
+            "glTF: meshes[{}].primitives[{}] (AD #{})",
+            a.mesh, a.primitive, finding.mesh.0
         ));
-        return Ok(lines);
+    }
+    if draws.is_empty() {
+        return Ok((
+            vec![format!(
+                "Деталь не показана в сцене (неактивный примитив #{})",
+                finding.mesh.0
+            )],
+            back,
+        ));
     }
     let shown = names.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-    lines.push(format!(
-        "Деталь: {shown}{} · экземпляров {}{address}",
+    let front = vec![format!(
+        "Деталь: {shown}{} · экземпляров {}",
         if names.len() > 3 { ", …" } else { "" },
         draws.len()
-    ));
+    )];
+    if names.len() > 3 {
+        back.push(format!("Все детали: {}", names.join(", ")));
+    }
     if let Ok(focus) = crate::finding_focus::build_on(document, snapshot, finding, cancel)
         && let Some(b) = focus.bounds
     {
         let c: [f32; 3] = std::array::from_fn(|i| (b.min[i] + b.max[i]) * 0.5);
-        lines.push(format!(
+        back.push(format!(
             "Область в мире: центр ({:.3}, {:.3}, {:.3}) м · размер {:.3} × {:.3} × {:.3} м",
             c[0],
             c[1],
@@ -483,13 +541,10 @@ fn localise(
         ));
     }
     if let Ok(print) = ad_analysis::fingerprint(&document.view(), finding) {
-        lines.push(format!(
-            "Отпечаток {}… · множество {}",
-            &print[..print.len().min(7 + 12)],
-            finding.set.text()
-        ));
+        back.push(format!("Отпечаток: {print}"));
     }
-    Ok(lines)
+    back.push(format!("Множество элементов: {}", finding.set.text()));
+    Ok((front, back))
 }
 
 /// Deep: the primitive's topology with coinciding positions joined.
@@ -777,9 +832,9 @@ mod tests {
             // said «Быстрый» after a Full scan).
             let summary = scan.cards.iter().find(|c| c.code == "ИТОГ").unwrap();
             assert!(
-                summary.lines[0].contains(&format!("«{}»", level.label())),
+                summary.front[0].contains(&format!("«{}»", level.label())),
                 "{:?}",
-                summary.lines
+                summary.front
             );
             let cards: Vec<_> = scan.cards.iter().filter(|c| c.finding.is_some()).collect();
             assert_eq!(cards.len(), findings, "{level:?}");
@@ -790,8 +845,28 @@ mod tests {
                     assert!(
                         cards
                             .iter()
-                            .all(|c| c.lines.iter().any(|l| l.starts_with("Деталь")))
+                            .all(|c| c.front.iter().any(|l| l.starts_with("Деталь")))
                     );
+                    // Owner 14.12: the face is plain words; the address and
+                    // the whole fingerprint are on the back.
+                    for card in &cards {
+                        assert!(!card.headline.is_empty());
+                        assert!(
+                            card.front
+                                .iter()
+                                .all(|l| !l.contains("sha256") && !l.contains("glTF")),
+                            "{:?}",
+                            card.front
+                        );
+                        assert!(
+                            card.back.iter().any(|l| l
+                                .strip_prefix("Отпечаток: sha256:")
+                                .is_some_and(|hex| hex.len() == 64)),
+                            "{:?}",
+                            card.back
+                        );
+                        assert!(card.back.iter().any(|l| l.starts_with("glTF: meshes[")));
+                    }
                 }
                 Level::Deep => {
                     assert!(scan.cards.iter().any(|c| c.code == "НЕ ВЫПОЛНЕНО"));
@@ -800,17 +875,13 @@ mod tests {
                         .find(|c| c.finding.unwrap().code == Code::BoundaryEdge)
                         .expect("Edge_Topology has boundary edges");
                     assert_eq!(boundary.level, Level::Deep);
-                    assert!(boundary.lines.iter().any(|l| l.contains("швов")));
+                    assert!(boundary.front.iter().any(|l| l.starts_with("Швов")));
                 }
                 _ => {
                     assert!(cards.iter().all(|c| c.level == Level::Full));
                     let check = scan.cards.iter().find(|c| c.code == "СВЕРКА").unwrap();
-                    assert!(
-                        check.lines[0]
-                            .starts_with(&format!("Совпало находок: {findings} из {findings}")),
-                        "{:?}",
-                        check.lines
-                    );
+                    assert_eq!(check.headline, format!("Совпало {findings} из {findings}"));
+                    assert_eq!(check.front, ["Новых во втором проходе: 0."]);
                 }
             }
         }

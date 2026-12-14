@@ -13,6 +13,7 @@ macro_rules! eprintln {
 
 mod accent;
 mod camera;
+mod card_export;
 mod compare;
 mod crash;
 mod data_dir;
@@ -363,6 +364,12 @@ struct App {
     scan_running: Option<scan::Level>,
     /// ADR-0083 smoke: 0 off, 1 start a Full scan, 2 waiting, 3 done.
     smoke_scan: u8,
+    /// ADR-0078: the card export worker and whether it is running.
+    exports: card_export::Exports,
+    exporting: bool,
+    /// ADR-0078 smoke: 0 off, 1 export when the report is ready, 2 waiting,
+    /// 3 done.
+    smoke_cards: u8,
     autosave_folder: Option<PathBuf>,
     autosaved: Option<ad_document::DocumentStamp>,
     autosave_seen: Option<(ad_document::DocumentTag, Instant)>,
@@ -555,6 +562,7 @@ impl App {
                     || (self.smoke_edit && !self.edit_smoke_done)
                     || (self.smoke_queue && !self.queue_smoke_done)
                     || matches!(self.smoke_scan, 1 | 2)
+                    || matches!(self.smoke_cards, 1 | 2)
                     || !matches!(self.smoke_guard, 0 | 3)
                     || mesh_frames < 15
                     || (pbr_required && pbr_frames < 15)
@@ -5028,6 +5036,95 @@ impl App {
         self.ui
             .set_status(format!("Сканирование «{}»…", level.label()), false);
     }
+    /// ADR-0078: asks where to write the cards of the open model.
+    fn choose_card_export(&mut self) {
+        let (Some(asset), Some(window)) = (self.current.as_ref(), self.window.as_ref()) else {
+            return;
+        };
+        if self.exporting {
+            return;
+        }
+        match card_export::choose_path(window, &card_export::suggested(asset.document().name())) {
+            Ok(Some(path)) => self.start_card_export(path),
+            Ok(None) => self.ui.set_status("Экспорт карточек отменён", false),
+            Err(error) => native::show_error(&error),
+        }
+    }
+    /// ADR-0078: writes the cards in the background.
+    fn start_card_export(&mut self, path: PathBuf) {
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        self.exporting = true;
+        self.exports.request(card_export::ExportInput {
+            session: asset.session.clone(),
+            path,
+            run: u64::from(std::process::id()),
+        });
+        eprintln!("cards_started");
+        self.ui.set_status("Экспорт карточек…", false);
+    }
+    /// ADR-0078: the export's result (and the smoke's start).
+    fn advance_card_export(&mut self) {
+        if let Some(done) = self.exports.poll()
+            && done.ticket == self.exports.ticket()
+        {
+            self.exporting = false;
+            match done.result {
+                Ok(exported) => {
+                    eprintln!(
+                        "cards_done cards={} ms={} jsonl={} text={}",
+                        exported.cards,
+                        exported.millis,
+                        exported.jsonl.display(),
+                        exported.text.display()
+                    );
+                    self.ui.set_status(
+                        format!(
+                            "Карточек записано: {} · {} и .txt рядом",
+                            exported.cards,
+                            exported.jsonl.display()
+                        ),
+                        false,
+                    );
+                    if self.smoke_cards == 2 {
+                        self.smoke_cards = 3;
+                        let lines = std::fs::read_to_string(&exported.jsonl)
+                            .map(|t| t.lines().count())
+                            .unwrap_or(0);
+                        let text = std::fs::metadata(&exported.text).map_or(0, |m| m.len());
+                        eprintln!(
+                            "cards_smoke cards={} lines={lines} text_bytes={text}",
+                            exported.cards
+                        );
+                        let _ = std::fs::remove_file(&exported.jsonl);
+                        let _ = std::fs::remove_file(&exported.text);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("cards_failed {}", error.message);
+                    self.ui
+                        .set_status(format!("Карточки не записаны: {}", error.message), true);
+                    if self.smoke_cards == 2 {
+                        self.smoke_cards = 3;
+                    }
+                }
+            }
+        }
+        if self.smoke_cards == 1
+            && self.current.as_ref().is_some_and(|a| {
+                a.diagnostics()
+                    .as_ref()
+                    .is_ok_and(|r| r.matches(a.document()))
+            })
+        {
+            self.smoke_cards = 2;
+            let path =
+                std::env::temp_dir().join(format!("ad-smoke-{}.cards.jsonl", std::process::id()));
+            self.start_card_export(path);
+        }
+        self.ui.exporting = self.exporting;
+    }
     /// ADR-0083: the current model's scan — a finished deeper scan of this
     /// revision, else Fast from its report; a stale running scan is dropped.
     fn advance_scan(&mut self) {
@@ -5073,7 +5170,7 @@ impl App {
                                 scan.cards
                                     .iter()
                                     .find(|c| c.code == "СВЕРКА")
-                                    .map_or("-", |c| c.lines[0].as_str())
+                                    .map_or("-", |c| c.headline.as_str())
                             );
                         }
                         self.scan = Some(std::sync::Arc::new(scan));
@@ -6575,6 +6672,9 @@ impl App {
         if let Some(level) = actions.scan {
             self.start_scan(level);
         }
+        if actions.export_cards {
+            self.choose_card_export();
+        }
         if actions.clear_focus && self.focus.take().is_some() {
             eprintln!("finding_focus cleared");
         }
@@ -6677,6 +6777,7 @@ impl App {
         // ADR-0083: before any early return, so a finished scan is taken
         // also while an import or an edit runs.
         self.advance_scan();
+        self.advance_card_export();
         // ADR-0075: clips play only in the Animation mode (Compare keeps
         // its own clip controls, ADR-0068).
         self.playback.rest_only = matches!(
@@ -6974,6 +7075,7 @@ impl App {
                         && !self.smoke_crash
                         && self.restored_from.is_none()
                         && !matches!(self.smoke_scan, 1 | 2)
+                        && !matches!(self.smoke_cards, 1 | 2)
                         && self.recovering.is_none() =>
                 {
                     native::request_close(window)?;
@@ -7444,6 +7546,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_move = None;
     let mut smoke_focus = false;
     let mut smoke_scan = false;
+    let mut smoke_cards = false;
     let mut smoke_crash = false;
     let mut smoke_recover = false;
     let mut vsync_arg = None;
@@ -7629,6 +7732,7 @@ fn run() -> GpuResult<()> {
             "--smoke-modes" => smoke_modes = true,
             "--smoke-focus" => smoke_focus = true,
             "--smoke-scan" => smoke_scan = true,
+            "--smoke-cards" => smoke_cards = true,
             "--smoke-move-to" => {
                 let value = args.next().ok_or("--smoke-move-to needs X,Y")?;
                 let (x, y) = value.split_once(',').ok_or("--smoke-move-to needs X,Y")?;
@@ -8053,6 +8157,9 @@ fn run() -> GpuResult<()> {
         scans: scan::new_scans(),
         scan_running: None,
         smoke_scan: u8::from(smoke_scan),
+        exports: card_export::new_exports(),
+        exporting: false,
+        smoke_cards: u8::from(smoke_cards),
         autosave_folder,
         autosaved: None,
         autosave_seen: None,

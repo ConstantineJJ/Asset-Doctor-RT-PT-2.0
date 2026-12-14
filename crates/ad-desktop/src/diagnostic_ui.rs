@@ -8,10 +8,29 @@ pub type PreviewRequest = (ad_document::MeshId, ad_heal::RepairKind);
 /// Every visible preview button with its repair kind (used by UI tests).
 pub type PreviewButtons = Vec<(ad_heal::RepairKind, egui::Rect)>;
 
+/// Owner 14.12: where a repair preview slides out — at the height of the
+/// card (or row) it was asked from, with that card's colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewAnchor {
+    pub top: f32,
+    pub accent: Option<Color32>,
+}
+
+/// Which card's back is out (one at a time across the ribbons).
+fn back_owner() -> egui::Id {
+    egui::Id::new("card_back_owner")
+}
+
 /// Readable text of one finding.
 pub struct Card {
     pub code: &'static str,
     pub label: &'static str,
+    /// Owner 14.12: the label's first part, the card's title, and the rest,
+    /// a short remark under it («могут быть намеренными»).
+    pub title: &'static str,
+    pub note: Option<&'static str>,
+    /// Owner 14.12: how many elements, in words («1916 рёбер»).
+    pub amount: String,
     pub severity: &'static str,
     pub metadata: String,
     pub samples: String,
@@ -115,9 +134,16 @@ pub fn card(finding: &ad_analysis::Finding) -> Card {
             }
         ),
     };
+    let (title, note) = match label.split_once(" · ") {
+        Some((title, note)) => (title, Some(note)),
+        None => (label, None),
+    };
     Card {
         code,
         label,
+        title,
+        note,
+        amount: amount(finding),
         severity,
         metadata: format!(
             "Примитив #{} · количество {}",
@@ -126,6 +152,37 @@ pub fn card(finding: &ad_analysis::Finding) -> Card {
         samples,
         repair,
     }
+}
+
+/// `n` with the Russian noun form for it: `[one, few, many]`
+/// («1 ребро», «3 ребра», «11 рёбер»).
+pub fn plural(n: usize, forms: [&str; 3]) -> String {
+    let (ones, tens) = (n % 10, n % 100);
+    let form = if ones == 1 && tens != 11 {
+        forms[0]
+    } else if (2..=4).contains(&ones) && !(12..=14).contains(&tens) {
+        forms[1]
+    } else {
+        forms[2]
+    };
+    format!("{n} {form}")
+}
+
+/// Owner 14.12: a finding's size in words, the large line of its card.
+fn amount(finding: &ad_analysis::Finding) -> String {
+    const VERTICES: [&str; 3] = ["вершина", "вершины", "вершин"];
+    const TRIANGLES: [&str; 3] = ["треугольник", "треугольника", "треугольников"];
+    let forms = match &finding.samples {
+        ad_analysis::Samples::Indices { element, .. }
+        | ad_analysis::Samples::Uv { element, .. } => match element {
+            ad_analysis::Element::Vertex => VERTICES,
+            ad_analysis::Element::Triangle => TRIANGLES,
+        },
+        ad_analysis::Samples::Edges(_) => ["ребро", "ребра", "рёбер"],
+        ad_analysis::Samples::Components(_) => ["группа", "группы", "групп"],
+        ad_analysis::Samples::MissingUv { set } => return format!("UV{set} нет"),
+    };
+    plural(finding.count, forms)
 }
 
 /// State of the card carousel.
@@ -153,6 +210,11 @@ pub struct Carousel {
     pub card_rect: egui::Rect,
     #[cfg(test)]
     pub show_rect: egui::Rect,
+    /// Owner 14.12: the «i» of the card and its back's rect when out.
+    #[cfg(test)]
+    pub back_rect: egui::Rect,
+    #[cfg(test)]
+    pub back_section: Option<egui::Rect>,
 }
 impl Default for Carousel {
     fn default() -> Self {
@@ -174,6 +236,10 @@ impl Default for Carousel {
             card_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             show_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            back_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            back_section: None,
         }
     }
 }
@@ -229,6 +295,7 @@ pub fn analysis(
     scan: Option<&crate::scan::Scan>,
     scanning: Option<crate::scan::Level>,
     scan_request: &mut Option<crate::scan::Level>,
+    anchor: &mut Option<PreviewAnchor>,
 ) -> Option<PreviewRequest> {
     let mut preview = None;
     ui.weak("Исходные примитивы, включая неактивные; каждый проверен один раз. Экземпляры и преобразования просмотра не учитываются. Ремонт не выполняется.");
@@ -256,6 +323,7 @@ pub fn analysis(
                 "coverage",
                 "Объём проверок",
                 crate::flyout::Side::Left,
+                icons.image(crate::icons::Icon::ServiceLog, crate::flyout::MINI_ICON),
                 |ui| {
                     for c in &report.coverage {
                         let reason = match c.reason {
@@ -340,6 +408,7 @@ pub fn analysis(
                         can_preview,
                         buttons,
                         show,
+                        anchor,
                     ) {
                         preview = Some(request);
                     }
@@ -378,9 +447,12 @@ fn ribbon(
     can_preview: bool,
     buttons: &mut PreviewButtons,
     show: &mut Option<crate::scan::FindingKey>,
+    anchor: &mut Option<PreviewAnchor>,
 ) -> Option<PreviewRequest> {
     let mut preview = None;
     let count = cards.len();
+    // The panel's edge, where the card's back slides out.
+    let edge = ui.max_rect().left();
     carousel.index = carousel.index.min(count - 1);
     // This ribbon only (last frame's place), so the arrows turn the
     // ribbon under the pointer.
@@ -404,7 +476,6 @@ fn ribbon(
         if prev.clicked() {
             carousel.index -= 1;
         }
-        let _ = icons;
         // Owner 13.12: type a card's number and go straight to it
         // (Enter or «»»).
         ui.label("Карточка");
@@ -491,6 +562,10 @@ fn ribbon(
         .stroke(egui::Stroke::new(1.5, accent))
         .corner_radius(8.)
         .inner_margin(12.);
+    let back_id = ui.id().with("card_back");
+    let owner = ui.ctx().data(|d| d.get_temp::<egui::Id>(back_owner()));
+    let mut back_open = owner == Some(back_id);
+    let card_top = ui.cursor().top();
     let shown = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         // Text selection would take the swipe drag.
@@ -511,44 +586,135 @@ fn ribbon(
                 .hint(shown_card.level.hint());
             });
         });
-        ui.strong(&shown_card.title);
-        ui.add_space(4.);
-        if let Some(first) = shown_card.lines.first() {
-            ui.label(first);
+        // Owner 14.12: the face reads at a glance — the title and the main
+        // number large, the rest on the back.
+        ui.add(
+            egui::Label::new(egui::RichText::new(&shown_card.title).strong().size(16.)).wrap(),
+        );
+        if let Some(note) = &shown_card.note {
+            ui.weak(note);
         }
-        // ADR-0082 (review A): every element on the model.
-        if let Some(key) = shown_card.finding {
-            let shown = ui
-                .button("Показать на модели")
-                .hint("Подсветить все элементы находки во всех экземплярах детали (до 200 000); камера только поворачивается к ней.");
-            #[cfg(test)]
-            {
-                carousel.show_rect = shown.rect;
-            }
-            if shown.clicked() {
-                *show = Some(key);
-            }
-        }
-        for line in shown_card.lines.iter().skip(1) {
-            ui.add(egui::Label::new(egui::RichText::new(line).weak()).wrap());
-        }
-        let repair = finding.and_then(|f| card(f).repair.map(|r| (f, r)));
-        if let Some((finding, (kind, hint))) = repair {
-            ui.add_space(6.);
-            let allowed = kind.allowed_on(document);
-            let button = ui
-                .add_enabled(
-                    can_preview && allowed,
-                    egui::Button::new("Предпросмотр ремонта…"),
+        if !shown_card.headline.is_empty() {
+            ui.add_space(2.);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&shown_card.headline)
+                        .size(21.)
+                        .strong()
+                        .color(crate::accent::VALUE),
                 )
-                .hint(repair_hint(hint, allowed));
-            buttons.push((kind, button.rect));
-            if button.clicked() {
-                preview = Some((finding.mesh, kind));
+                .wrap(),
+            );
+        }
+        for line in &shown_card.front {
+            if !line.is_empty() {
+                ui.add(egui::Label::new(line).wrap());
             }
-        } else if finding.is_some() {
-            ui.add_space(6.);
-            ui.weak("Автоматического ремонта для этого правила нет.");
+        }
+        ui.add_space(6.);
+        ui.horizontal_wrapped(|ui| {
+            // Owner 14.12: «i» at the bottom left turns the card over.
+            if !shown_card.back.is_empty() {
+                let hint = if back_open {
+                    "Свернуть обратную сторону карточки"
+                } else {
+                    "Обратная сторона карточки: индексы, адрес в glTF, область в мире, отпечаток — всё полностью"
+                };
+                let turn = match icons.image(crate::icons::Icon::Details, 24.) {
+                    Some(image) => ui.add(egui::Button::image(image).frame(false).selected(back_open)),
+                    None => ui.add(egui::Button::selectable(back_open, "i")),
+                }
+                .hint(hint);
+                #[cfg(test)]
+                {
+                    carousel.back_rect = turn.rect;
+                }
+                if turn.clicked() {
+                    back_open = !back_open;
+                }
+            }
+            // ADR-0082 (review A): every element on the model.
+            if let Some(key) = shown_card.finding {
+                let shown = ui
+                    .button("Показать на модели")
+                    .hint("Подсветить все элементы находки во всех экземплярах детали (до 200 000); камера только поворачивается к ней.");
+                #[cfg(test)]
+                {
+                    carousel.show_rect = shown.rect;
+                }
+                if shown.clicked() {
+                    *show = Some(key);
+                }
+            }
+            let repair = finding.and_then(|f| card(f).repair.map(|r| (f, r)));
+            if let Some((finding, (kind, hint))) = repair {
+                let allowed = kind.allowed_on(document);
+                let button = ui
+                    .add_enabled(
+                        can_preview && allowed,
+                        egui::Button::new("Предпросмотр ремонта…"),
+                    )
+                    .hint(repair_hint(hint, allowed));
+                buttons.push((kind, button.rect));
+                if button.clicked() {
+                    preview = Some((finding.mesh, kind));
+                    *anchor = Some(PreviewAnchor {
+                        top: card_top,
+                        accent: Some(accent),
+                    });
+                    // The preview comes out where the back was.
+                    back_open = false;
+                }
+            } else if finding.is_some() {
+                ui.weak("без авто-ремонта")
+                    .hint("Автоматического ремонта для этого правила нет.");
+            }
+        });
+    });
+    // Owner 14.12: the back slides out to the left, like «Объём проверок».
+    let mut out = back_open && !shown_card.back.is_empty();
+    let was_out = out;
+    let section = crate::flyout::slide(
+        ui.ctx(),
+        back_id,
+        crate::flyout::Place {
+            edge,
+            top: card_top,
+            side: crate::flyout::Side::Left,
+        },
+        &mut out,
+        &format!("{} · {}", shown_card.code, shown_card.title),
+        Some(accent),
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    accent,
+                    format!("{} {}", shown_card.level.mark(), shown_card.level.label()),
+                );
+                if let Some(severity) = shown_card.severity {
+                    ui.label(format!("· {severity}"));
+                }
+            });
+            ui.weak(shown_card.level.hint());
+            ui.add_space(4.);
+            for line in &shown_card.back {
+                ui.add(egui::Label::new(line).wrap());
+            }
+        },
+    );
+    #[cfg(test)]
+    {
+        carousel.back_section = section;
+    }
+    let _ = section;
+    if was_out && !out {
+        back_open = false;
+    }
+    ui.ctx().data_mut(|d| {
+        if back_open {
+            d.insert_temp(back_owner(), back_id);
+        } else if owner == Some(back_id) {
+            d.remove::<egui::Id>(back_owner());
         }
     });
     #[cfg(test)]
@@ -653,6 +819,7 @@ pub fn repairs(
     asset: Option<&PreparedAsset>,
     can_preview: bool,
     buttons: &mut PreviewButtons,
+    anchor: &mut Option<PreviewAnchor>,
 ) -> Option<PreviewRequest> {
     let mut preview = None;
     match asset.map(|a| (a.document(), a.diagnostics())) {
@@ -688,6 +855,10 @@ pub fn repairs(
                                 buttons.push((kind, button.rect));
                                 if button.clicked() {
                                     preview = Some((finding.mesh, kind));
+                                    *anchor = Some(PreviewAnchor {
+                                        top: button.rect.top() - 30.,
+                                        accent: None,
+                                    });
                                 }
                             });
                         });
@@ -728,6 +899,23 @@ fn empty_result_text(report: &ad_analysis::Report) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// Owner 14.12: the card's large number reads in words.
+    #[test]
+    fn amounts_take_the_russian_noun_form() {
+        let forms = ["ребро", "ребра", "рёбер"];
+        for (n, text) in [
+            (1, "1 ребро"),
+            (3, "3 ребра"),
+            (5, "5 рёбер"),
+            (11, "11 рёбер"),
+            (12, "12 рёбер"),
+            (21, "21 ребро"),
+            (22, "22 ребра"),
+            (1916, "1916 рёбер"),
+        ] {
+            assert_eq!(super::plural(n, forms), text);
+        }
+    }
     #[test]
     fn coverage_labels_distinguish_checked_not_applicable_and_omitted_primitives() {
         let doc = ad_formats::import_glb(

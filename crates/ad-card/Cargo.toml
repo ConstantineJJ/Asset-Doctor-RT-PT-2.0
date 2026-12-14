@@ -1,0 +1,17 @@
+[package]
+name = "ad-card"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# ADR-0078: the diagnostic card v1 (`ad.card/1`) and its text.
+[dependencies]
+ad-document = { path = "../ad-document", version = "=2.20.0" }
+ad-analysis = { path = "../ad-analysis", version = "=2.20.0" }
+serde_json = "=1.0.157"
+
+[dev-dependencies]
+ad-formats = { path = "../ad-formats", version = "=2.20.0" }
+
+[lints]
+workspace = true

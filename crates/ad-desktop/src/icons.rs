@@ -68,9 +68,15 @@ pub enum Icon {
     /// Owner 13.12: the lamp's switch in the Basic bar (26_studio_light.png
     /// from the Crimson_Minimal_Style set).
     StudioLight,
+    /// Owner 14.12: the back of a finding card and the details of a repair
+    /// preview (info_2.png from the Crimson_Minimal_Style set).
+    Details,
+    /// Owner 14.12: the mini icon of «Объём проверок» (service_log.png from
+    /// the Crimson_Minimal_Neon set).
+    ServiceLog,
 }
 
-const ALL: [(Icon, &str, &[u8]); 37] = [
+const ALL: [(Icon, &str, &[u8]); 39] = [
     (
         Icon::Basic,
         "basic",
@@ -255,6 +261,16 @@ const ALL: [(Icon, &str, &[u8]); 37] = [
         Icon::StudioLight,
         "studio-light",
         include_bytes!("../../../assets/icons/studio-light.png"),
+    ),
+    (
+        Icon::Details,
+        "details",
+        include_bytes!("../../../assets/icons/details.png"),
+    ),
+    (
+        Icon::ServiceLog,
+        "service-log",
+        include_bytes!("../../../assets/icons/service-log.png"),
     ),
 ];
 

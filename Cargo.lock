@@ -20,6 +20,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ad-card"
+version = "2.20.0"
+dependencies = [
+ "ad-analysis",
+ "ad-document",
+ "ad-formats",
+ "serde_json",
+]
+
+[[package]]
 name = "ad-commands"
 version = "2.20.0"
 dependencies = [
@@ -33,6 +43,7 @@ name = "ad-desktop"
 version = "2.20.0"
 dependencies = [
  "ad-analysis",
+ "ad-card",
  "ad-commands",
  "ad-document",
  "ad-formats",
