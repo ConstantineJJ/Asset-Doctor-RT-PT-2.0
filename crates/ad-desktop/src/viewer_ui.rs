@@ -483,6 +483,9 @@ pub struct ViewerUi {
     slot_rects: Vec<egui::Rect>,
     #[cfg(test)]
     compare_button_rect: egui::Rect,
+    /// Owner 14.12: «Compare» and the lamp switch at the bottom-left (the
+    /// bottom bars keep clear of them).
+    bottom_left_rect: egui::Rect,
     #[cfg(test)]
     arrangement_rects: Vec<(crate::compare::Arrangement, egui::Rect)>,
     #[cfg(test)]
@@ -761,9 +764,8 @@ pub struct ViewerUi {
     save_rect: egui::Rect,
     #[cfg(test)]
     overwrite_rect: egui::Rect,
-    show_queue: bool,
     #[cfg(test)]
-    queue_rect: egui::Rect,
+    queue_top_rect: egui::Rect,
     #[cfg(test)]
     queue_start_rect: egui::Rect,
     #[cfg(test)]
@@ -837,6 +839,7 @@ impl Default for ViewerUi {
             slot_rects: Vec::new(),
             #[cfg(test)]
             compare_button_rect: egui::Rect::NOTHING,
+            bottom_left_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             arrangement_rects: Vec::new(),
             #[cfg(test)]
@@ -1024,9 +1027,8 @@ impl Default for ViewerUi {
             save_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             overwrite_rect: egui::Rect::NOTHING,
-            show_queue: false,
             #[cfg(test)]
-            queue_rect: egui::Rect::NOTHING,
+            queue_top_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             queue_start_rect: egui::Rect::NOTHING,
             #[cfg(test)]
@@ -2295,44 +2297,6 @@ impl ViewerUi {
                     });
                 });
             }
-            if self.show_queue {
-                let mut open=true;
-                let ready=!loading && self.edit.busy.is_none();
-                egui::Window::new("Очередь ремонтов").id(egui::Id::new("repair_queue")).open(&mut open).collapsible(false).resizable(false).default_width(460.).show(&context,|ui| {
-                    match &self.edit.queue {
-                        Some(q) if q.running => {
-                            ui.label(format!("Выполнено: {} · пропущено: {}",q.done.len(),q.skipped.len()));
-                            if let Some(current)=&q.current {ui.label(format!("Сейчас: {current}"));}
-                            actions.queue_stop|=ui.button("Остановить").hint("Текущий шаг отменяется; уже применённые ремонты остаются и отменяются через «Отменить правку».").clicked();
-                        }
-                        _ => {
-                            if let Some(q)=&self.edit.queue {
-                                ui.strong(format!("Итог: выполнено {}, пропущено {}",q.done.len(),q.skipped.len()));
-                                for step in &q.done {ui.label(format!("выполнено: {step}"));}
-                                for step in &q.skipped {ui.colored_label(Color32::from_rgb(255,190,120),format!("пропущено: {step}"));}
-                                if let Some(reason)=&q.stop {ui.colored_label(Color32::from_rgb(255,190,120),format!("Остановлена: {reason}"));}
-                                ui.separator();
-                            }
-                            let planned=asset.and_then(|a|a.diagnostics().as_ref().ok()).map(crate::queue::candidates).unwrap_or_default();
-                            if planned.is_empty() {
-                                ui.label("Ремонтируемых замечаний нет.");
-                            } else {
-                                ui.label("Первый проход (после каждого шага анализ повторяется и список пересчитывается):");
-                                for (mesh,kind) in planned.iter().take(12) {ui.label(crate::queue::step_name(*mesh,*kind));}
-                                if planned.len()>12 {ui.weak(format!("… и ещё {}",planned.len()-12));}
-                            }
-                            ui.weak("Каждый шаг — обычный проверенный ремонт и отдельная запись истории (Undo по шагам). Отказы пропускаются с причиной; регрессия или сбой останавливают очередь. Файл не сохраняется.");
-                            let start=ui.add_enabled(ready && !planned.is_empty(),egui::Button::new("Запустить очередь"));
-                            #[cfg(test)]
-                            {self.queue_start_rect=start.rect;}
-                            actions.queue_start|=start.clicked();
-                        }
-                    }
-                    ui.separator();
-                    actions.history_open|=ui.button("История ремонта…").hint("Прошлые ремонты и сохранения из всех запусков программы. Это не проверка текущей модели.").clicked();
-                });
-                self.show_queue&=open;
-            }
             if self.history.open {
                 let mut open=true;
                 egui::Window::new("История ремонта").id(egui::Id::new("repair_history")).open(&mut open).resizable(true).default_size([620.,360.]).show(&context,|ui| {
@@ -3461,6 +3425,10 @@ FORMAT=32-bit_rle_rgbe
         warm(&mut ui, Some(&asset), size);
         let button = ui.lamp_button_rect;
         assert!(button.is_positive());
+        // Owner 14.12: beside «Compare», at the bottom-left.
+        let compare = ui.compare_button_rect;
+        assert!(button.left() >= compare.right() && button.left() - compare.right() < 20.);
+        assert!((button.center().y - compare.center().y).abs() < 4.);
         let shown = ui.lamp_icon;
         click(&mut ui, Some(&asset), button, size);
         assert_eq!(ui.lamp_icon, !shown);
@@ -3488,6 +3456,58 @@ FORMAT=32-bit_rle_rgbe
         assert!(
             text.contains("Лампа включена"),
             "the lamp settings are open"
+        );
+    }
+    /// Owner 14.12: the repair button at the top-right opens «Здоровье» →
+    /// «Ремонт», where the queue is.
+    #[test]
+    fn the_top_repair_button_opens_the_repair_page() {
+        let asset = fixture("Geometry_Findings.glb");
+        let mut ui = ViewerUi {
+            tab: Tab::Info,
+            ..Default::default()
+        };
+        let size = (1900., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let button = ui.queue_top_rect;
+        assert!(button.is_positive());
+        click(&mut ui, Some(&asset), button, size);
+        warm(&mut ui, Some(&asset), size);
+        assert_eq!((ui.tab, ui.health_page), (Tab::Health, HealthPage::Repair));
+        assert!(ui.queue_start_rect.is_positive());
+    }
+    /// Owner 14.12: the right panel stays its own width with the scan
+    /// buttons and a Full scan's cards — nothing reaches past the window or
+    /// over the viewport.
+    #[test]
+    fn the_right_panel_keeps_its_width_with_a_full_scan() {
+        let asset = fixture("Edge_Topology.glb");
+        let mut ui = ViewerUi::default();
+        let scan = crate::scan::run(
+            asset.document(),
+            asset.snapshot(),
+            crate::scan::Level::Full,
+            &ad_document::Cancellation::default(),
+        )
+        .unwrap();
+        ui.scan = Some(std::sync::Arc::new(scan));
+        let size = (1600., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let (out, _, _) = ui.layout(raw(size.0, size.1), Some(&asset), false);
+        let mut widest: f32 = 0.;
+        for shape in &out.shapes {
+            let rect = shape.shape.visual_bounding_rect();
+            if rect.is_finite() {
+                widest = widest.max(rect.right().min(shape.clip_rect.right()));
+            }
+        }
+        out.drop_without_applying_deltas();
+        assert!(widest <= size.0 + 0.5, "drawn to x = {widest}");
+        // The panel keeps its default width (390): the viewport ends there.
+        assert!(
+            (ui.scene.right() - (size.0 - 390.)).abs() < 1.,
+            "the panel widened: scene {:?}",
+            ui.scene
         );
     }
     /// Owner 13.12: a typed card number goes straight to that card (Enter
@@ -4709,6 +4729,10 @@ FORMAT=32-bit_rle_rgbe
                 ui.scene
             );
             assert!(!bar.intersects(corner), "{w}: {bar:?} clear of {corner:?}");
+            // Owner 14.12: and clear of «Compare» and the lamp switch.
+            let left = ui.bottom_left_rect;
+            assert!(left.is_positive(), "{w}");
+            assert!(!bar.intersects(left), "{w}: {bar:?} clear of {left:?}");
         }
         // The model gizmo on, then off.
         let [model, object] = ui.basic_gizmo_rects;
@@ -5073,14 +5097,8 @@ FORMAT=32-bit_rle_rgbe
             let (out, _, _) = ui.layout(raw(1300., 900.), Some(&asset), false);
             out.drop_without_applying_deltas();
         }
-        let rect = ui.queue_rect;
-        assert!(rect.is_positive());
-        click(&mut ui, Some(&asset), rect, (1300., 900.));
-        for _ in 0..3 {
-            let (out, _, _) = ui.layout(raw(1300., 900.), Some(&asset), false);
-            out.drop_without_applying_deltas();
-        }
-        assert!(ui.show_queue && ui.queue_start_rect.is_positive());
+        // Owner 14.12: the queue is part of «Ремонт», no window to open.
+        assert!(ui.queue_start_rect.is_positive());
         let rect = ui.queue_start_rect;
         assert!(click(&mut ui, Some(&asset), rect, (1300., 900.)).queue_start);
         // While running, the window offers Stop instead of Start.
@@ -5112,13 +5130,10 @@ FORMAT=32-bit_rle_rgbe
             let (out, _, _) = ui.layout(raw(1300., 900.), Some(&asset), false);
             out.drop_without_applying_deltas();
         }
-        let rect = ui.queue_rect;
-        click(&mut ui, Some(&asset), rect, (1300., 900.));
-        for _ in 0..3 {
-            let (out, _, _) = ui.layout(raw(1300., 900.), Some(&asset), false);
-            out.drop_without_applying_deltas();
-        }
-        assert!(ui.show_queue, "the queue button is enabled");
+        assert!(
+            ui.queue_start_rect.is_positive(),
+            "the queue is in «Ремонт»"
+        );
         let rect = ui.queue_start_rect;
         assert!(click(&mut ui, Some(&asset), rect, (1300., 900.)).queue_start);
     }

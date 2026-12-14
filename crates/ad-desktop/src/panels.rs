@@ -197,21 +197,27 @@ impl ViewerUi {
                             .hint("Есть правки, которых нет ни в исходном файле, ни в последней проверенной копии.");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if width >= 1400.
-                            && basic
-                            && ui
+                        if width >= 1400. && basic {
+                            let repair = ui
                                 .add_enabled(
                                     !loading,
                                     match self.icons.image(Icon::Queue, ICON) {
                                         Some(image) => egui::Button::image(image)
                                             .min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON)),
-                                        None => egui::Button::new("Очередь ремонтов…"),
+                                        None => egui::Button::new("Ремонт"),
                                     },
                                 )
-                                .hint("Очередь ремонтов — выполнить все доступные ремонты по очереди с проверкой после каждого шага.")
-                                .clicked()
-                        {
-                            self.show_queue = true;
+                                .hint("Ремонт: список ремонтов и их очередь во вкладке «Здоровье» → «Ремонт».");
+                            #[cfg(test)]
+                            {
+                                self.queue_top_rect = repair.rect;
+                            }
+                            if repair.clicked() {
+                                // Owner 14.12: opens the «Ремонт» page.
+                                self.tab = Tab::Health;
+                                self.health_page = HealthPage::Repair;
+                                self.show_summary = true;
+                            }
                         }
                         if width >= 560. {
                             // ADR-0067: below 1600 points «Шейдинг» lives at
@@ -1639,6 +1645,49 @@ impl ViewerUi {
         );
     }
 
+    /// Owner 14.12: the repair queue lives in «Ремонт» (it was a window):
+    /// what it will do, start and stop, and the last run's result.
+    #[rustfmt::skip]
+    fn queue_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        asset: Option<&PreparedAsset>,
+        loading: bool,
+        actions: &mut Actions,
+    ) {
+        let ready = !loading && self.edit.busy.is_none();
+
+                    match &self.edit.queue {
+                        Some(q) if q.running => {
+                            ui.label(format!("Выполнено: {} · пропущено: {}",q.done.len(),q.skipped.len()));
+                            if let Some(current)=&q.current {ui.label(format!("Сейчас: {current}"));}
+                            actions.queue_stop|=ui.button("Остановить").hint("Текущий шаг отменяется; уже применённые ремонты остаются и отменяются через «Отменить правку».").clicked();
+                        }
+                        _ => {
+                            if let Some(q)=&self.edit.queue {
+                                ui.strong(format!("Итог: выполнено {}, пропущено {}",q.done.len(),q.skipped.len()));
+                                for step in &q.done {ui.label(format!("выполнено: {step}"));}
+                                for step in &q.skipped {ui.colored_label(Color32::from_rgb(255,190,120),format!("пропущено: {step}"));}
+                                if let Some(reason)=&q.stop {ui.colored_label(Color32::from_rgb(255,190,120),format!("Остановлена: {reason}"));}
+                                ui.separator();
+                            }
+                            let planned=asset.and_then(|a|a.diagnostics().as_ref().ok()).map(crate::queue::candidates).unwrap_or_default();
+                            if planned.is_empty() {
+                                ui.label("Ремонтируемых замечаний нет.");
+                            } else {
+                                ui.label("Первый проход (после каждого шага анализ повторяется и список пересчитывается):");
+                                for (mesh,kind) in planned.iter().take(12) {ui.label(crate::queue::step_name(*mesh,*kind));}
+                                if planned.len()>12 {ui.weak(format!("… и ещё {}",planned.len()-12));}
+                            }
+                            ui.weak("Каждый шаг — обычный проверенный ремонт и отдельная запись истории (Undo по шагам). Отказы пропускаются с причиной; регрессия или сбой останавливают очередь. Файл не сохраняется.");
+                            let start=ui.add_enabled(ready && !planned.is_empty(),egui::Button::new("Запустить очередь"));
+                            #[cfg(test)]
+                            {self.queue_start_rect=start.rect;}
+                            actions.queue_start|=start.clicked();
+                        }
+                    }
+    }
+
     fn health_tab(
         &mut self,
         ui: &mut egui::Ui,
@@ -1716,16 +1765,10 @@ impl ViewerUi {
             HealthPage::Repair => {
                 let preview = crate::diagnostic_ui::repairs(ui, asset, can_preview, &mut buttons);
                 ui.separator();
-                let queue = ui
-                    .add_enabled(!loading, egui::Button::new("Очередь ремонтов…"))
-                    .hint("Выполнить все доступные ремонты по очереди с проверкой после каждого шага.");
-                #[cfg(test)]
-                {
-                    self.queue_rect = queue.rect;
-                }
-                if queue.clicked() {
-                    self.show_queue = true;
-                }
+                // Owner 14.12: the queue right here, not in a window.
+                Self::heading(ui, "Очередь ремонтов");
+                self.queue_section(ui, asset, loading, actions);
+                ui.separator();
                 actions.history_open |= ui
                     .button("История ремонта…")
                     .hint("Прошлые ремонты и сохранения из всех запусков программы. Это не проверка текущей модели.")

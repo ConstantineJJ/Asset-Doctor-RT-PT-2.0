@@ -33,8 +33,9 @@ impl Level {
         match self {
             Level::System => "Системный",
             Level::Fast => "Быстрый",
-            Level::Balanced => "Сбалансированный",
-            Level::Deep => "Углублённый",
+            // Owner 14.12: short names, so the buttons take less room.
+            Level::Balanced => "Баланс",
+            Level::Deep => "Глубокий",
             Level::Full => "Полный",
         }
     }

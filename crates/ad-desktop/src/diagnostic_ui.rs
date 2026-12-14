@@ -292,8 +292,8 @@ pub fn analysis(
             };
             let [top, middle, bottom] = crate::scan::ribbons(scan);
             for (i, (title, cards)) in [
-                ("Углублённые и полные", top),
-                ("Быстрые и сбалансированные", middle),
+                ("Глубокие и полные", top),
+                ("Быстрые и баланс", middle),
                 ("Система", bottom),
             ]
             .into_iter()
@@ -304,8 +304,13 @@ pub fn analysis(
                     ui.add_space(6.);
                     ui.strong(title);
                     if cards.is_empty() {
-                        if i == 1 {
-                            ui.horizontal(|ui| {
+                        if i == 1 && !report.findings.is_empty() {
+                            // Owner 14.12: after a deeper scan the findings
+                            // were checked again and moved up.
+                            ui.weak("Все находки перепроверены глубже — они в верхней ленте.");
+                        } else if i == 1 {
+                            // Wrapped, so a long line never widens the panel.
+                            ui.horizontal_wrapped(|ui| {
                                 let icon = if report.is_complete() {
                                     crate::icons::Icon::Ok
                                 } else {
@@ -318,7 +323,7 @@ pub fn analysis(
                             });
                         } else {
                             ui.weak(if i == 0 {
-                                "Карточек нет: запустите «Углублённый» или «Полный»."
+                                "Карточек нет: запустите «Глубокий» или «Полный»."
                             } else {
                                 "Системных карточек нет."
                             });

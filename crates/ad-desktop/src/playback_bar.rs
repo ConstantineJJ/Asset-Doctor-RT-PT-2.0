@@ -32,19 +32,26 @@ enum Icon {
 /// ADR-0075: where a mode's bottom block sits (centre of its bottom edge):
 /// centred left of the corner buttons when it fits beside them (by last
 /// frame's `width`), otherwise centred above them.
-fn bar_anchor(scene: Rect, corner: Rect, width: f32) -> Pos2 {
+/// Owner 14.12: also right of the «Compare» and lamp buttons (`left`, last
+/// frame's place; NOTHING when not shown).
+fn bar_anchor(scene: Rect, corner: Rect, left: Rect, width: f32) -> Pos2 {
     let half = (width / 2.).max(200.);
+    let start = if left.is_positive() {
+        left.right().max(scene.left())
+    } else {
+        scene.left()
+    };
     let beside = if corner.is_positive() {
         corner.left() - MARGIN
     } else {
         scene.right() - MARGIN
     };
-    if beside - scene.left() - MARGIN >= 2. * half {
+    if beside - start - MARGIN >= 2. * half {
         let x = scene
             .center()
             .x
             .min(beside - half)
-            .max(scene.left() + MARGIN + half);
+            .max(start + MARGIN + half);
         return pos2(x, scene.bottom() - 10.);
     }
     let top = if corner.is_positive() {
@@ -74,7 +81,12 @@ impl ViewerUi {
             self.basic_bar_rect = Rect::NOTHING;
             return;
         }
-        let anchor = bar_anchor(scene, self.corner_rect, self.basic_bar_rect.width());
+        let anchor = bar_anchor(
+            scene,
+            self.corner_rect,
+            self.bottom_left_rect,
+            self.basic_bar_rect.width(),
+        );
         let document = asset.document();
         let motions = document.motions();
         let selected: Vec<_> = self
@@ -167,31 +179,6 @@ impl ViewerUi {
                                     actions.model_reset = true;
                                 }
                             });
-                            // Owner 13.12: the lamp's icon in the viewport —
-                            // a click shows or hides it; a right click opens
-                            // every lamp setting (the former «Лампа» menu).
-                            ui.separator();
-                            let lamp = match self.icons.image(crate::icons::Icon::StudioLight, 22.) {
-                                Some(image) => egui::Button::image(image),
-                                None => egui::Button::new("Лампа"),
-                            }
-                            .selected(self.lamp_icon);
-                            let lamp = ui.add(lamp).hint(if self.lamp_icon {
-                                "Значок лампы во вьюпорте показан · щелчок — скрыть · правый щелчок — все настройки лампы"
-                            } else {
-                                "Значок лампы во вьюпорте скрыт · щелчок — показать · правый щелчок — все настройки лампы"
-                            });
-                            if lamp.clicked() {
-                                self.lamp_icon = !self.lamp_icon;
-                            }
-                            lamp.context_menu(|ui| {
-                                ui.set_min_width(300.);
-                                self.lamp_menu(ui, actions);
-                            });
-                            #[cfg(test)]
-                            {
-                                self.lamp_button_rect = lamp.rect;
-                            }
                         });
                     });
             });
@@ -210,7 +197,12 @@ impl ViewerUi {
             self.rig_bar_rect = Rect::NOTHING;
             return;
         }
-        let anchor = bar_anchor(scene, self.corner_rect, self.rig_bar_rect.width());
+        let anchor = bar_anchor(
+            scene,
+            self.corner_rect,
+            Rect::NOTHING,
+            self.rig_bar_rect.width(),
+        );
         let hold_id = rig_ui::hold_id(document);
         let mut hold = context
             .data(|d| d.get_temp::<bool>(hold_id))
