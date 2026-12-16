@@ -380,6 +380,11 @@ struct App {
     /// Owner 2026-12-01: the last click that hit a Compare model; a second
     /// hit on the same model, soon and near it, opens it in Basic (R11).
     compare_last_click: Option<CompareClick>,
+    /// Owner 2026-12-16: the last click on empty space in Rig or Animation
+    /// (time, pointer); a second one soon after clears the joint selection.
+    pose_empty_click: Option<(Instant, f64, f64)>,
+    /// When a wheel sizing over the gizmo's centre is published.
+    scale_wheel_until: Option<Instant>,
     /// R5: the curtain table's statistics, kept per model state.
     stats_cache: std::cell::RefCell<compare::StatsCache>,
     /// R3: the measurement's result once it ended (None: no measurement).
@@ -405,6 +410,10 @@ struct App {
     /// ADR-0076 P9.6: scale changes seen (a monitor of another scale).
     scale_changes: u32,
     modes_smoke: Option<u8>,
+    /// --smoke-pose (owner 2026-12-16): picking in Animation, also after
+    /// Basic and back; the double click that clears it; the gizmo key.
+    smoke_pose: bool,
+    pose_smoke: Option<(u8, u64)>,
     /// ADR-0076 P9.2 smoke: a main-thread panic after the first frames.
     smoke_crash: bool,
     /// ADR-0076 P9.2: this run's marker; ended on a normal exit.
@@ -476,6 +485,9 @@ fn opens_in_basic(
 /// Owner 2026-12-01: two clicks on the same Compare model within this time
 /// open it in Basic (the usual Windows double-click time).
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// Owner 2026-12-16: the gizmo's wheel sizing is one edit once the wheel
+/// has rested this long.
+const SCALE_WHEEL_REST: Duration = Duration::from_millis(450);
 /// ADR-0071 (R11): the second click of a double click lands this near the
 /// first (logical points; scaled by the window's DPI).
 const DOUBLE_CLICK_DISTANCE: f64 = 8.;
@@ -645,6 +657,9 @@ impl App {
             }
             if self.smoke_modes && self.error.is_none() && self.modes_smoke != Some(4) {
                 self.error = Some("Mode smoke did not complete".into());
+            }
+            if self.smoke_pose && self.error.is_none() && self.pose_smoke.is_none_or(|s| s.0 != 4) {
+                self.error = Some("Pose pick smoke did not complete".into());
             }
             if self.smoke.is_some() && self.error.is_none() {
                 if !self.saw_resize
@@ -1077,6 +1092,19 @@ impl App {
     /// The interface view of Compare with each model's clips.
     fn compare_view(&self) -> compare::View {
         let mut view = self.compare.view();
+        if view.submode == compare::SubMode::Lineup
+            && let Some(shown) = view.shown
+            && let Some((_, _, placed, _, _)) = self
+                .compare_layout_with(false)
+                .into_iter()
+                .find(|m| m.0 == shown)
+        {
+            let (w, h) = self.last_view;
+            view.chosen_ring = compare::floor_ring(placed)
+                .into_iter()
+                .map(|p| self.camera.project(p, w, h))
+                .collect();
+        }
         // ADR-0068 step 7: the table only when its curtain is open.
         if self.ui.curtain_open() {
             let mut cache = self.stats_cache.borrow_mut();
@@ -1681,7 +1709,19 @@ impl App {
             let eye = glam::Vec3::from_array(self.camera.eye(width, height)) - origin;
             model_gizmo::drag_ring(delta, 1, step, glam::Vec3::Y.dot(eye.normalize_or_zero()));
         }
-        if actions.model_drag_end {
+        let wheel_done = actions.scale_wheel.is_none()
+            && self.scale_wheel_until.is_some_and(|t| Instant::now() >= t);
+        if let Some(steps) = actions.scale_wheel {
+            let delta = self
+                .free_preview
+                .get_or_insert_with(|| model_gizmo::Delta::new(model_gizmo::pivot(bounds)));
+            model_gizmo::wheel_scale(delta, ad_document::Placement::IDENTITY, steps);
+            self.scale_wheel_until = Some(Instant::now() + SCALE_WHEEL_REST);
+        }
+        if wheel_done {
+            self.scale_wheel_until = None;
+        }
+        if actions.model_drag_end || wheel_done {
             self.finish_free_drag();
         }
     }
@@ -4195,8 +4235,7 @@ impl App {
         }
         // ADR-0075: object tools belong to Basic, playback to Animation.
         let mode = self.ui.mode();
-        if (matches!(action, A::Grab | A::DeleteObject | A::ToggleModelGizmo)
-            && mode != viewer_ui::Mode::Basic)
+        if (matches!(action, A::Grab | A::DeleteObject) && mode != viewer_ui::Mode::Basic)
             || (matches!(action, A::TogglePlayback | A::FrameBack | A::FrameForward)
                 && mode != viewer_ui::Mode::Animation)
         {
@@ -4207,6 +4246,14 @@ impl App {
             A::ModeRig => self.set_mode(viewer_ui::Mode::Rig),
             A::ModeAnimation => self.set_mode(viewer_ui::Mode::Animation),
             A::ModeCompare => self.set_mode(viewer_ui::Mode::Compare),
+            // Owner 2026-12-16: where the snowflake button is (Basic, Compare).
+            A::ToggleFreeze
+                if matches!(mode, viewer_ui::Mode::Basic | viewer_ui::Mode::Compare) =>
+            {
+                self.ui.toggle_freeze();
+                eprintln!("selection_frozen on={} key=true", self.ui.selection_frozen);
+            }
+            A::ToggleFreeze => {}
             A::ToggleCompare => self.compare_toggle = true,
             A::ToggleHighlight => {
                 if self.parked.is_some() {
@@ -4235,7 +4282,25 @@ impl App {
             A::ToggleAxes => self.ui.show_axes = !self.ui.show_axes,
             A::ToggleBounds => self.ui.show_bounds = !self.ui.show_bounds,
             A::ToggleLampIcon => self.ui.lamp_icon = !self.ui.lamp_icon,
-            A::ToggleModelGizmo => self.ui.model_gizmo_on = !self.ui.model_gizmo_on,
+            // Owner 2026-12-16: the same key hides the joint gizmo in Rig
+            // and Animation.
+            A::ToggleModelGizmo
+                if matches!(mode, viewer_ui::Mode::Rig | viewer_ui::Mode::Animation) =>
+            {
+                self.ui.joint_gizmo_on = !self.ui.joint_gizmo_on;
+                self.ui.set_status(
+                    if self.ui.joint_gizmo_on {
+                        "Гизмо сустава показано"
+                    } else {
+                        "Гизмо сустава скрыто"
+                    },
+                    false,
+                );
+            }
+            A::ToggleModelGizmo if mode == viewer_ui::Mode::Basic => {
+                self.ui.model_gizmo_on = !self.ui.model_gizmo_on
+            }
+            A::ToggleModelGizmo => {}
             A::ToggleOutline => self.ui.outline_on = !self.ui.outline_on,
             A::DeleteObject => self.delete_selected(),
             // ADR-0075: Q hides the left block of the mode on screen.
@@ -4310,13 +4375,22 @@ impl App {
     /// rings 3 and 6 pixels around it, so small or far objects (a few
     /// pixels on screen) can still be clicked.
     fn pick_hit(&mut self, x: f64, y: f64) -> Option<(ad_document::NodeId, glam::Vec3)> {
+        // ADR-0075: objects are picked in Basic only (Rig and Animation pick
+        // joints through `pose_pick`).
+        if self.ui.work != viewer_ui::Mode::Basic {
+            return None;
+        }
+        self.pick_shown(x, y)
+    }
+    /// The node under the pointer as shown (a clip frame in Animation) and
+    /// the world point hit; nothing in Compare (ADR-0068).
+    fn pick_shown(&mut self, x: f64, y: f64) -> Option<(ad_document::NodeId, glam::Vec3)> {
         const RINGS: [f64; 3] = [0., 3., 6.];
-        // ADR-0068: nothing is selected in Compare; ADR-0075: objects are
-        // picked in Basic only.
-        if self.parked.is_some() || self.ui.work != viewer_ui::Mode::Basic {
+        if self.parked.is_some() {
             return None;
         }
         self.current.as_ref()?;
+        let moved = self.shown_moves();
         self.ui.viewport_uv(x, y)?;
         self.ensure_pick_cache();
         let asset = self.current.as_ref()?;
@@ -4326,17 +4400,18 @@ impl App {
         let snapshot = asset.snapshot();
         // Owner 2026-12-16: a frozen selection — only the selected objects
         // (with everything under them) can be hit.
-        let frozen = self.ui.selection_frozen.then(|| {
-            let mut allowed = vec![false; snapshot.draws.len()];
-            for node in self.ui.tree.all_selected() {
-                for draw in self.subtree_draws(node) {
-                    if let Some(a) = allowed.get_mut(draw) {
-                        *a = true;
+        let frozen =
+            (self.ui.selection_frozen && self.ui.work == viewer_ui::Mode::Basic).then(|| {
+                let mut allowed = vec![false; snapshot.draws.len()];
+                for node in self.ui.tree.all_selected() {
+                    for draw in self.subtree_draws(node) {
+                        if let Some(a) = allowed.get_mut(draw) {
+                            *a = true;
+                        }
                     }
                 }
-            }
-            allowed
-        });
+                allowed
+            });
         for radius in RINGS {
             let steps = if radius == 0. { 1 } else { 8 };
             let mut best: Option<(usize, glam::Vec3, f32)> = None;
@@ -4349,15 +4424,23 @@ impl App {
                 let Some((origin, direction)) = picking::ray(&self.camera, uv, w, h) else {
                     continue;
                 };
-                if let Some((draw, t)) =
-                    picking::pick(snapshot, &cache.data, origin, direction, |i| {
+                if let Some((draw, t)) = picking::pick_moved(
+                    snapshot,
+                    &cache.data,
+                    origin,
+                    direction,
+                    |i| {
                         // Skipped: hidden, or outside a frozen selection.
                         marks.get(snapshot.draws[i].node.0).is_some_and(|m| m.0)
                             || frozen
                                 .as_ref()
                                 .is_some_and(|f| f.get(i).copied() != Some(true))
-                    })
-                    && best.is_none_or(|b| t < b.2)
+                    },
+                    |i| {
+                        let node = snapshot.draws[i].node.0;
+                        moved.as_ref()?.get(node).copied().flatten()
+                    },
+                ) && best.is_none_or(|b| t < b.2)
                 {
                     best = Some((draw, origin + direction * t, t));
                 }
@@ -4367,6 +4450,152 @@ impl App {
             }
         }
         None
+    }
+    /// Per node: how a rigid part stands in the Animation frame on screen
+    /// relative to the snapshot (rest), for picking what is seen; skinned
+    /// meshes and unmoved nodes give None. Nothing outside Animation.
+    fn shown_moves(&self) -> Option<Vec<Option<glam::Mat4>>> {
+        if self.ui.mode() != viewer_ui::Mode::Animation {
+            return None;
+        }
+        let pose = self.playback.shown_pose()?;
+        let document = self.current.as_ref()?.document();
+        let cancel = ad_document::Cancellation::default();
+        let shown = document.view().node_worlds(Some(pose), &cancel).ok()?;
+        let rest = document.view().node_worlds(None, &cancel).ok()?;
+        let motion = document.motions();
+        Some(
+            shown
+                .iter()
+                .zip(&rest)
+                .enumerate()
+                .map(|(node, (shown, rest))| {
+                    if matches!(motion.get(node), Some(ad_document::Motion::Skinned)) {
+                        return None;
+                    }
+                    let shown = glam::Mat4::from_cols_array_2d(shown.as_ref()?);
+                    let rest = glam::Mat4::from_cols_array_2d(rest.as_ref()?);
+                    let moved = shown * rest.inverse();
+                    (moved.is_finite() && !moved.abs_diff_eq(glam::Mat4::IDENTITY, 1e-6))
+                        .then_some(moved)
+                })
+                .collect(),
+        )
+    }
+    /// Owner 2026-12-16: what a click on the model selects in Rig and
+    /// Animation — on a skinned mesh the nearest joint of its skin (at
+    /// rest), on a rigid part the part itself or the nearest node above it
+    /// the gizmo works on (Animation: keyed in the clip first; Rig: a skin
+    /// joint).
+    fn pose_pick(&mut self, x: f64, y: f64) -> Option<ad_document::NodeId> {
+        let (node, hit) = self.pick_shown(x, y)?;
+        let animation = self.ui.mode() == viewer_ui::Mode::Animation;
+        let clip = self.playback.controls.clip;
+        let parents = self.pick_cache.as_ref()?.parents.clone();
+        let document = self.current.as_ref()?.document();
+        let rig = document.rig();
+        let skin_joint = |n: ad_document::NodeId| {
+            rig.is_some_and(|rig| rig.skins.iter().any(|s| s.joints.contains(&n)))
+        };
+        let skin = rig.and_then(|rig| rig.node_skin(node));
+        if let Some(skin) = skin {
+            let rest = document
+                .view()
+                .node_worlds(None, &ad_document::Cancellation::default())
+                .ok()?;
+            return skin
+                .joints
+                .iter()
+                .filter(|j| !animation || document.can_animate_node(**j))
+                .filter_map(|j| {
+                    let m = (*rest.get(j.0)?)?;
+                    let at = glam::Vec3::new(m[3][0], m[3][1], m[3][2]);
+                    Some((*j, at.distance_squared(hit)))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(joint, _)| joint);
+        }
+        let keyed: Vec<bool> = match clip.and_then(|c| document.animation_clips().get(c)) {
+            Some(active) if animation => {
+                let mut keyed = vec![false; document.nodes().len()];
+                for track in active.tracks() {
+                    if let Some(k) = keyed.get_mut(track.node().0) {
+                        *k = true;
+                    }
+                }
+                keyed
+            }
+            _ => Vec::new(),
+        };
+        let chain: Vec<ad_document::NodeId> =
+            std::iter::successors(Some(node.0), |n| parents.get(*n).copied().flatten())
+                .take(parents.len() + 1)
+                .map(ad_document::NodeId)
+                .collect();
+        if animation {
+            chain
+                .iter()
+                .copied()
+                .find(|n| keyed.get(n.0).copied().unwrap_or(false) && document.can_animate_node(*n))
+                .or_else(|| {
+                    chain
+                        .iter()
+                        .copied()
+                        .find(|n| document.can_animate_node(*n))
+                })
+        } else {
+            chain.into_iter().find(|n| skin_joint(*n))
+        }
+    }
+    /// A plain click in Rig or Animation: the joint or part under the
+    /// pointer becomes the gizmo's; a double click on empty space clears it
+    /// (owner 2026-12-16) and the gizmo goes away.
+    fn pose_click(&mut self, x: f64, y: f64) {
+        let picked = self.pose_pick(x, y);
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        let document = asset.document();
+        let id = document.id().0;
+        let joint = viewer_ui::skeleton_ui::joint_id(id);
+        let animation_node = viewer_ui::skeleton_ui::animation_node_id(id);
+        if let Some(node) = picked {
+            self.pose_empty_click = None;
+            let animatable = document.can_animate_node(node) && !self.playback.controls.playing;
+            let name = document
+                .nodes()
+                .get(node.0)
+                .map_or_else(String::new, |n| n.name.clone());
+            self.ui.context.data_mut(|d| {
+                d.insert_temp(joint, node);
+                if animatable {
+                    d.insert_temp(animation_node, node);
+                }
+            });
+            if animatable {
+                self.playback.preview_live(None);
+            }
+            eprintln!("pose_pick node={} animatable={animatable}", node.0);
+            self.ui.set_status(format!("Выбран узел: {name}"), false);
+            return;
+        }
+        let now = Instant::now();
+        let near = DOUBLE_CLICK_DISTANCE * f64::from(self.ui.context.pixels_per_point());
+        let double = self
+            .pose_empty_click
+            .is_some_and(|(at, px, py)| now - at <= DOUBLE_CLICK && (px - x).hypot(py - y) <= near);
+        if !double {
+            self.pose_empty_click = Some((now, x, y));
+            return;
+        }
+        self.pose_empty_click = None;
+        self.ui.context.data_mut(|d| {
+            d.remove::<ad_document::NodeId>(joint);
+            d.remove::<ad_document::NodeId>(animation_node);
+        });
+        self.playback.preview_live(None);
+        eprintln!("pose_selection_cleared");
+        self.ui.set_status("Выбор снят", false);
     }
     /// Left-button drag of an object: move it in the plane facing the camera
     /// through the grabbed point.
@@ -4859,7 +5088,7 @@ impl App {
     fn selection_frozen_notice(&mut self) -> bool {
         if self.ui.selection_frozen {
             self.ui.set_status(
-                "Выбор заморожен: другие объекты не выбираются · снимите заморозку кнопкой со снежинкой",
+                "Выбор заморожен: другие объекты не выбираются · снять — кнопка со снежинкой или S",
                 false,
             );
         }
@@ -5081,6 +5310,7 @@ impl App {
     /// edit. Nothing stays previewed and the gizmo follows the selection.
     fn reset_gizmo_state(&mut self) {
         self.model_preview = None;
+        self.scale_wheel_until = None;
         self.model_pending = false;
         self.model_turning = None;
         self.object_drag = None;
@@ -6184,6 +6414,9 @@ impl App {
     /// P7 joint gizmo on the key editor's joint: Rigging tab, skeleton
     /// shown, a clip chosen and paused, a joint with TRS channels.
     fn joint_gizmo(&self, width: u32, height: u32) -> Option<joint_gizmo::JointGizmo> {
+        if !self.ui.joint_gizmo_on {
+            return None;
+        }
         let controls = self.playback.controls;
         if self.ui.mode() == viewer_ui::Mode::Rig {
             return self.rest_gizmo(width, height);
@@ -6598,6 +6831,137 @@ impl App {
         }
         Ok(())
     }
+    /// Window pixels of a node's draws (their middle) as shown now.
+    fn shown_node_px(&mut self, name: &str) -> Option<(f64, f64)> {
+        let node = self
+            .current
+            .as_ref()?
+            .document()
+            .nodes()
+            .iter()
+            .position(|n| n.name == name)
+            .map(ad_document::NodeId)?;
+        self.ensure_pick_cache();
+        let moved = self.shown_moves();
+        let draws = self.subtree_draws(node);
+        let cache = self.pick_cache.as_ref()?;
+        let (lo, hi) = *cache.data.bounds.get(*draws.first()?)?;
+        let mut centre = (lo + hi) * 0.5;
+        if let Some(m) = moved
+            .as_ref()
+            .and_then(|m| m.get(node.0).copied().flatten())
+        {
+            centre = m.transform_point3(centre);
+        }
+        let (w, h) = self.last_view;
+        let uv = self.camera.project(centre.to_array(), w, h)?;
+        let [x, y] = self.ui.uv_px(uv);
+        Some((x, y))
+    }
+    fn pose_node(&self) -> Option<ad_document::NodeId> {
+        let id = self.current.as_ref()?.document().id().0;
+        self.ui.context.data(|d| {
+            d.get_temp::<ad_document::NodeId>(viewer_ui::skeleton_ui::animation_node_id(id))
+        })
+    }
+    fn node_named(&self, node: Option<ad_document::NodeId>) -> String {
+        node.and_then(|n| {
+            Some(
+                self.current
+                    .as_ref()?
+                    .document()
+                    .nodes()
+                    .get(n.0)?
+                    .name
+                    .clone(),
+            )
+        })
+        .unwrap_or_else(|| "-".into())
+    }
+    /// --smoke-pose on Deforming_Objects.glb (a skinned mesh and keyed
+    /// rigid parts «Spinner» and «Blink»).
+    fn advance_pose_smoke(&mut self) -> GpuResult<()> {
+        if !self.smoke_pose
+            || self.parked.is_some()
+            || self.pose_smoke.is_some_and(|s| s.0 == 4)
+            || self.editing
+            || self.renderer.as_ref().is_none_or(|r| r.mesh_frames < 10)
+            || self.current.is_none()
+            || self.last_view.0 == 0
+        {
+            return Ok(());
+        }
+        let frames = self.renderer.as_ref().map_or(0, |r| r.mesh_frames);
+        let posed = self.playback.shown_pose().is_some() && self.playback.is_idle();
+        let (stage, since) = self.pose_smoke.unwrap_or((0, frames));
+        let waited = frames >= since + 5;
+        let (w, h) = self.last_view;
+        match self.pose_smoke {
+            None => {
+                self.set_mode(viewer_ui::Mode::Animation);
+                if self.playback.controls.clip.is_none() {
+                    self.toggle_playback();
+                }
+                self.pose_smoke = Some((0, frames));
+            }
+            Some((0, _)) if waited && self.playback.controls.playing => {
+                self.toggle_playback();
+                self.pose_smoke = Some((0, frames));
+            }
+            Some((0, _)) if waited && posed => {
+                let Some((x, y)) = self.shown_node_px("Spinner") else {
+                    return Err("Pose smoke: Spinner not on screen".into());
+                };
+                self.pose_click(x, y);
+                let spinner = self.pose_node();
+                let gizmo = self.joint_gizmo(w, h).is_some();
+                eprintln!(
+                    "pose_smoke first={} gizmo={gizmo}",
+                    self.node_named(spinner)
+                );
+                self.set_mode(viewer_ui::Mode::Basic);
+                self.set_mode(viewer_ui::Mode::Animation);
+                self.pose_smoke = Some((1, frames));
+            }
+            Some((1, _)) if waited && posed => {
+                let Some((x, y)) = self.shown_node_px("Blink") else {
+                    return Err("Pose smoke: Blink not on screen".into());
+                };
+                self.pose_click(x, y);
+                let after = self.node_named(self.pose_node());
+                // Two clicks on empty space (a viewport corner) clear it.
+                let [cx, cy] = self.ui.uv_px([0.02, 0.97]);
+                self.pose_click(cx, cy);
+                self.pose_click(cx, cy);
+                let cleared = self.pose_node().is_none() && self.joint_gizmo(w, h).is_none();
+                eprintln!("pose_smoke after_modes={after} cleared={cleared}");
+                self.pose_smoke = Some((2, frames));
+            }
+            Some((2, _)) if waited => {
+                // The key editor ran meanwhile and did not choose a node.
+                let stays = self.pose_node().is_none();
+                let skinned = self.shown_node_px("Skinned");
+                if let Some((x, y)) = skinned {
+                    self.pose_click(x, y);
+                }
+                let joint = self.node_named(self.pose_node());
+                let shown = self.joint_gizmo(w, h).is_some();
+                self.run_command(input::Action::ToggleModelGizmo);
+                let hidden = self.joint_gizmo(w, h).is_none() && !self.ui.joint_gizmo_on;
+                self.run_command(input::Action::ToggleModelGizmo);
+                eprintln!(
+                    "pose_smoke stays_cleared={stays} skinned_joint={joint} gizmo_shown={shown} key_hides={hidden}"
+                );
+                self.pose_smoke = Some((3, frames));
+            }
+            Some((3, _)) => {
+                let _ = stage;
+                self.pose_smoke = Some((4, frames));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     fn advance_morph_smoke(&mut self) -> GpuResult<()> {
         if !self.smoke_morph
             || self.parked.is_some()
@@ -6667,6 +7031,31 @@ impl App {
         } else {
             asset.document().placement()
         };
+        // Owner 2026-12-16: the wheel over the centre square and the
+        // «Размер» slider size what the gizmo works on; the wheel's change
+        // is published once it rests.
+        let wheel_done = actions.scale_wheel.is_none()
+            && self.scale_wheel_until.is_some_and(|t| Instant::now() >= t);
+        if !self.model_pending {
+            let delta =
+                (actions.scale_wheel.is_some() || actions.scale_preview.is_some()).then(|| {
+                    self.model_preview
+                        .get_or_insert_with(|| model_gizmo::Delta::new(model_gizmo::pivot(bounds)))
+                });
+            if let Some(delta) = delta {
+                if let Some(steps) = actions.scale_wheel {
+                    model_gizmo::wheel_scale(delta, current, steps);
+                    self.scale_wheel_until = Some(Instant::now() + SCALE_WHEEL_REST);
+                }
+                if let Some(factor) = actions.scale_preview {
+                    model_gizmo::set_scale(delta, current, factor);
+                }
+            }
+        }
+        if wheel_done {
+            self.scale_wheel_until = None;
+        }
+        let drag_end = actions.model_drag_end || wheel_done;
         if let Some((handle, [nx, ny])) = actions.model_drag
             && !self.model_pending
         {
@@ -6739,10 +7128,10 @@ impl App {
             let axis_vector = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z][axis.min(2)];
             model_gizmo::drag_ring(delta, axis, step, axis_vector.dot(eye.normalize_or_zero()));
         }
-        if actions.model_drag_end {
+        if drag_end {
             self.model_turning = None;
         }
-        if actions.model_drag_end && !self.model_pending && self.ui.object_gizmo.is_some() {
+        if drag_end && !self.model_pending && self.ui.object_gizmo.is_some() {
             // ADR-0048: the object gizmo edits the selected nodes (one edit
             // for the whole group), not the placement.
             if let Some(delta) = self.model_preview.filter(|d| !d.is_noop()) {
@@ -6772,7 +7161,7 @@ impl App {
             } else {
                 self.model_preview = None;
             }
-        } else if actions.model_drag_end && !self.model_pending {
+        } else if drag_end && !self.model_pending {
             match self.model_preview {
                 Some(delta) if !delta.is_noop() => {
                     let placement = delta.placement(current);
@@ -6922,6 +7311,8 @@ impl App {
             && !self.model_pending
             && !self.ui.gizmo_dragging
             && !self.ui.editing_placement()
+            && self.scale_wheel_until.is_none()
+            && self.ui.scale_draft.is_none()
         {
             self.model_preview = None;
             self.model_turning = None;
@@ -7791,6 +8182,7 @@ impl App {
         self.advance_edit_smoke()?;
         self.advance_morph_smoke()?;
         self.advance_modes_smoke()?;
+        self.advance_pose_smoke()?;
         self.advance_autosave();
         if std::mem::take(&mut self.smoke_recover) && !self.recovery_found.is_empty() {
             let actions = viewer_ui::Actions {
@@ -7978,6 +8370,7 @@ impl App {
                         && !matches!(self.smoke_scan, 1 | 2)
                         && !matches!(self.smoke_cards, 1..=3)
                         && !self.smoke_agent_wanted
+                        && !(self.smoke_pose && self.pose_smoke.is_none_or(|s| s.0 != 4))
                         && self.recovering.is_none() =>
                 {
                     native::request_close(window)?;
@@ -8135,10 +8528,11 @@ impl ApplicationHandler for App {
                             // Ctrl on an object or anything on empty space: a
                             // click changes the selection, a drag draws a box.
                             _ => {
-                                if let Some(start) = self
-                                    .cursor
-                                    .filter(|_| self.parked.is_none() && !self.ui.selection_frozen)
-                                {
+                                if let Some(start) = self.cursor.filter(|_| {
+                                    self.parked.is_none()
+                                        && !self.ui.selection_frozen
+                                        && self.ui.work == viewer_ui::Mode::Basic
+                                }) {
                                     self.marquee = Some(Marquee {
                                         start,
                                         now: start,
@@ -8187,6 +8581,8 @@ impl ApplicationHandler for App {
                         if self.parked.is_some() {
                             // ADR-0068: a click on a model chooses it.
                             self.compare_click(x, y);
+                        } else if self.ui.work != viewer_ui::Mode::Basic {
+                            self.pose_click(x, y);
                         } else if self.press_mods.ctrl || self.press_mods.shift {
                             self.modified_click(x, y);
                         } else if !self.selection_frozen_notice() {
@@ -8724,6 +9120,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_edit = false;
     let mut smoke_morph = false;
     let mut smoke_modes = false;
+    let mut smoke_pose = false;
     let mut smoke_move = None;
     let mut smoke_focus = false;
     let mut smoke_scan = false;
@@ -8914,6 +9311,7 @@ fn run() -> GpuResult<()> {
             "--smoke-edit" => smoke_edit = true,
             "--smoke-morph" => smoke_morph = true,
             "--smoke-modes" => smoke_modes = true,
+            "--smoke-pose" => smoke_pose = true,
             "--smoke-focus" => smoke_focus = true,
             "--smoke-scan" => smoke_scan = true,
             "--smoke-cards" => smoke_cards = true,
@@ -9363,6 +9761,8 @@ fn run() -> GpuResult<()> {
         smoke_move,
         scale_changes: 0,
         modes_smoke: None,
+        smoke_pose,
+        pose_smoke: None,
         smoke_crash,
         session,
         autosaves: recovery::new_autosaves(),
@@ -9392,6 +9792,8 @@ fn run() -> GpuResult<()> {
         measure_status: None,
         stats_cache: Default::default(),
         compare_last_click: None,
+        pose_empty_click: None,
+        scale_wheel_until: None,
         failed_replacement_preserved: false,
         smoke_gpu_fault,
         smoke_good,

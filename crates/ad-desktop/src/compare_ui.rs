@@ -582,6 +582,34 @@ impl ViewerUi {
 
     /// «Вьюпорты»: the model's name in its slot colour at the top of each
     /// viewport and a thin frame around it (the cells match the renderer's).
+    /// Owner 2026-12-16: «В линейку» marks the chosen model with a white
+    /// ring on the floor under it.
+    pub(super) fn chosen_ring(&self, root: &egui::Ui, view: &View) {
+        if view.chosen_ring.len() < 3 || view.chosen_ring.iter().any(Option::is_none) {
+            return;
+        }
+        let scene = self.scene;
+        let points: Vec<egui::Pos2> = view
+            .chosen_ring
+            .iter()
+            .flatten()
+            .map(|p| {
+                egui::pos2(
+                    scene.min.x + p[0] * scene.width(),
+                    scene.min.y + p[1] * scene.height(),
+                )
+            })
+            .collect();
+        let painter = root.painter().with_clip_rect(scene);
+        painter.add(egui::Shape::closed_line(
+            points.clone(),
+            egui::Stroke::new(5., egui::Color32::from_rgba_unmultiplied(10, 14, 22, 120)),
+        ));
+        painter.add(egui::Shape::closed_line(
+            points,
+            egui::Stroke::new(2.5, egui::Color32::from_rgb(245, 245, 245)),
+        ));
+    }
     pub(super) fn viewport_labels(&mut self, root: &egui::Ui, view: &View) {
         if view.submode != SubMode::Viewports {
             return;
@@ -983,26 +1011,76 @@ impl ViewerUi {
         .min_size(egui::vec2(34., 34.))
         .selected(self.selection_frozen);
         let response = ui.add(button).hint(if self.selection_frozen {
-            "Выбор заморожен: другие части и модели не выбираются, выбранное тянется за гизмо · щелчок — снять заморозку"
+            "Выбор заморожен: другие части и модели не выбираются, выбранное тянется за гизмо · щелчок или S — снять заморозку"
         } else {
-            "Заморозить выбор: выбранная часть или модель остаётся выбранной, остальные не выбираются щелчком — удобно тянуть гизмо над другими частями"
+            "Заморозить выбор (S): выбранная часть или модель остаётся выбранной, остальные не выбираются щелчком — удобно тянуть гизмо над другими частями"
         });
         if response.clicked() {
-            self.selection_frozen = !self.selection_frozen;
-            self.set_status(
-                if self.selection_frozen {
-                    "Выбор заморожен"
-                } else {
-                    "Заморозка выбора снята"
-                },
-                false,
-            );
+            self.toggle_freeze();
         }
         #[cfg(test)]
         {
             self.freeze_button_rect = response.rect;
         }
         response
+    }
+    /// The freeze button and its key (S by default).
+    pub fn toggle_freeze(&mut self) {
+        self.selection_frozen = !self.selection_frozen;
+        self.set_status(
+            if self.selection_frozen {
+                "Выбор заморожен · S — снять"
+            } else {
+                "Заморозка выбора снята"
+            },
+            false,
+        );
+    }
+    /// Owner 2026-12-16: a frozen selection shows as a blue frame around
+    /// the viewport (about 3–4 mm) with a blue glow fading inwards.
+    pub(super) fn freeze_frame(&self, root: &egui::Ui) {
+        const FRAME: f32 = 5.;
+        const GLOW: f32 = 70.;
+        let blue = |alpha: u8| egui::Color32::from_rgba_unmultiplied(70, 150, 255, alpha);
+        let rect = self.scene;
+        if !self.selection_frozen || rect.width() < 2. * GLOW || rect.height() < 2. * GLOW {
+            return;
+        }
+        let painter = root.painter().with_clip_rect(rect);
+        let inner = rect.shrink(FRAME);
+        let glow = inner.shrink(GLOW);
+        // Four trapezoids between the frame and the glow's inner edge:
+        // opaque-ish blue outside, transparent inside.
+        let mut mesh = egui::Mesh::default();
+        let outer = [
+            inner.left_top(),
+            inner.right_top(),
+            inner.right_bottom(),
+            inner.left_bottom(),
+        ];
+        let inside = [
+            glow.left_top(),
+            glow.right_top(),
+            glow.right_bottom(),
+            glow.left_bottom(),
+        ];
+        for side in 0..4 {
+            let next = (side + 1) % 4;
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(outer[side], blue(70));
+            mesh.colored_vertex(outer[next], blue(70));
+            mesh.colored_vertex(inside[next], blue(0));
+            mesh.colored_vertex(inside[side], blue(0));
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+        painter.rect_stroke(
+            rect.shrink(FRAME / 2.),
+            0.,
+            egui::Stroke::new(FRAME, blue(220)),
+            egui::StrokeKind::Middle,
+        );
     }
     /// Compare «Свободный»: the freeze alone at the bottom-left.
     pub(super) fn freeze_area(&mut self, context: &egui::Context) {

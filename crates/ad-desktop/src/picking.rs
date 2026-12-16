@@ -447,14 +447,41 @@ pub fn pick(
     direction: Vec3,
     hidden: impl Fn(usize) -> bool,
 ) -> Option<(usize, f32)> {
-    let inverse = direction.recip();
+    pick_moved(snapshot, data, origin, direction, hidden, |_| None)
+}
+
+/// [`pick`] where `moved(draw)` gives how a draw stands now relative to the
+/// snapshot (a clip frame moves a part): the ray is taken into the
+/// snapshot's space for that draw. `t` stays comparable between draws (the
+/// ray direction is not normalised), so the hit point is `origin + t ·
+/// direction` in the world as shown.
+pub fn pick_moved(
+    snapshot: &GeometrySnapshot,
+    data: &PickData,
+    origin: Vec3,
+    direction: Vec3,
+    hidden: impl Fn(usize) -> bool,
+    moved: impl Fn(usize) -> Option<Mat4>,
+) -> Option<(usize, f32)> {
+    let world = (origin, direction);
     let mut best: Option<(usize, f32)> = None;
     for (index, draw) in snapshot.draws.iter().enumerate() {
         let limit = best.map_or(f32::INFINITY, |b| b.1);
         let Some(&(lo, hi)) = data.bounds.get(index) else {
             continue;
         };
-        if hidden(index) || !hits_box(origin, inverse, lo, hi, limit) {
+        if hidden(index) {
+            continue;
+        }
+        let (origin, direction) = match moved(index).map(|m| m.inverse()) {
+            Some(back) if back.is_finite() => (
+                back.transform_point3(world.0),
+                back.transform_vector3(world.1),
+            ),
+            _ => world,
+        };
+        let inverse = direction.recip();
+        if !hits_box(origin, inverse, lo, hi, limit) {
             continue;
         }
         let indices = draw_indices(snapshot, draw);
@@ -482,6 +509,43 @@ mod tests {
         Bounds, Cancellation, DocumentId, ImportLimits, NodeId, TextureImage, TextureSampler,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn a_moved_part_is_hit_where_it_is_shown_not_where_it_rests() {
+        let doc = ad_formats::import_glb(
+            std::sync::Arc::from(
+                include_bytes!("../../../tests/fixtures/Twin_Cubes.glb").as_slice(),
+            ),
+            "twins".into(),
+            ad_document::DocumentId(1),
+            ImportLimits::default(),
+            &Cancellation::default(),
+        )
+        .unwrap();
+        let snapshot = doc
+            .snapshot(ImportLimits::default(), &Cancellation::default())
+            .unwrap();
+        let data = PickData::built(&snapshot, 1);
+        let (lo, hi) = data.bounds[0];
+        let size = (hi - lo).max_element();
+        let centre = (lo + hi) * 0.5;
+        // A ray straight down through draw 0 where it rests.
+        let origin = centre + Vec3::Y * size * 10.;
+        let down = Vec3::NEG_Y;
+        let at_rest = pick(&snapshot, &data, origin, down, |i| i != 0).unwrap();
+        // Shown moved far aside: the old place is empty, the new one is hit
+        // at the same distance along the ray.
+        let aside = Mat4::from_translation(Vec3::X * size * 100.);
+        let moved = |i: usize| (i == 0).then_some(aside);
+        assert!(pick_moved(&snapshot, &data, origin, down, |i| i != 0, moved).is_none());
+        let shifted = origin + Vec3::X * size * 100.;
+        let hit = pick_moved(&snapshot, &data, shifted, down, |i| i != 0, moved).unwrap();
+        assert_eq!(hit.0, 0);
+        assert!(
+            (hit.1 - at_rest.1).abs() < 1e-3 * size,
+            "{hit:?} {at_rest:?}"
+        );
+    }
 
     #[test]
     fn the_ray_through_the_screen_centre_picks_the_front_object() {

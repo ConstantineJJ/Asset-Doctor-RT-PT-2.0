@@ -86,6 +86,7 @@ fn row(ui: &mut egui::Ui, f: &MotionFinding) {
 /// «Параметры» · Animation: «Проверка движения».
 pub fn section(
     ui: &mut egui::Ui,
+    icons: &crate::icons::Icons,
     asset: Option<&crate::imports::PreparedAsset>,
     report: Option<&MotionReport>,
     running: bool,
@@ -97,7 +98,7 @@ pub fn section(
     }
     ui.horizontal(|ui| {
         let button = ui
-            .add_enabled(!running, egui::Button::new("Проверить движение"))
+            .add_enabled(!running, icons.button(crate::icons::Icon::MotionCheck, 18., "Проверить движение"))
             .on_hover_text("Каждый клип по кадрам (30 в секунду): стопа под полом, висит, скользит, стоит не ровно, ноги перекрещены, кисть в теле, деталь механизма в детали, рывки, незамкнутые циклы. Пол — Y = 0. Модель не меняется.");
         if button.clicked() {
             *check = true;

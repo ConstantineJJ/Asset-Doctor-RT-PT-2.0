@@ -82,9 +82,22 @@ pub enum Icon {
     /// Owner 2026-12-16: freezes the selection (freeze_31_cube_select.png
     /// from the Crimson_Minimal_Neon set).
     FreezeSelection,
+    /// Owner 2026-12-16: show / hide the joint gizmo (transform-gizmo.png
+    /// from the Crimson_Minimal_Style set).
+    TransformGizmo,
+    /// Owner 2026-12-16 («иконки активней»): the motion check
+    /// (animation_validation.png, Crimson_Minimal_Neon), the bone map
+    /// (bone-chain.png), the scale (uniform_scale.png), clearing a
+    /// selection (clear_selection.png, all Crimson_Minimal_Style) and the
+    /// agents (agent_exchange.png, Crimson_Minimal_Neon).
+    MotionCheck,
+    BoneChain,
+    UniformScale,
+    ClearSelection,
+    Agents,
 }
 
-const ALL: [(Icon, &str, &[u8]); 42] = [
+const ALL: [(Icon, &str, &[u8]); 48] = [
     (
         Icon::Basic,
         "basic",
@@ -294,6 +307,36 @@ const ALL: [(Icon, &str, &[u8]); 42] = [
         Icon::FreezeSelection,
         "freeze-selection",
         include_bytes!("../../../assets/icons/freeze-selection.png"),
+    ),
+    (
+        Icon::TransformGizmo,
+        "transform-gizmo",
+        include_bytes!("../../../assets/icons/transform-gizmo.png"),
+    ),
+    (
+        Icon::MotionCheck,
+        "motion-check",
+        include_bytes!("../../../assets/icons/motion-check.png"),
+    ),
+    (
+        Icon::BoneChain,
+        "bone-chain",
+        include_bytes!("../../../assets/icons/bone-chain.png"),
+    ),
+    (
+        Icon::UniformScale,
+        "uniform-scale",
+        include_bytes!("../../../assets/icons/uniform-scale.png"),
+    ),
+    (
+        Icon::ClearSelection,
+        "clear-selection",
+        include_bytes!("../../../assets/icons/clear-selection.png"),
+    ),
+    (
+        Icon::Agents,
+        "agents",
+        include_bytes!("../../../assets/icons/agents.png"),
     ),
 ];
 

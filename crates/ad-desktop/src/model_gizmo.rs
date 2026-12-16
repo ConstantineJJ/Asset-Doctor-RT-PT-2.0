@@ -10,6 +10,8 @@ use glam::{Mat4, Quat, Vec3};
 
 /// Pointer travel (pixels) that doubles or halves the scale.
 const SCALE_PIXELS: f32 = 140.;
+/// One wheel notch over the centre square: 10 %.
+const WHEEL_STEP: f32 = 1.1;
 /// Points of one rotation ring on screen.
 pub const RING_POINTS: usize = 48;
 /// The rings the gizmo offers: X, Y and Z (owner 2026-11-28: all three).
@@ -243,6 +245,25 @@ pub fn drag_scale(delta: &mut Delta, current: Placement, drag_y: f32) {
         delta.factor = factor;
     }
 }
+/// Owner 2026-12-16: one wheel notch over the centre square sizes by 10 %
+/// (up enlarges); the total scale stays inside the limits.
+pub fn wheel_scale(delta: &mut Delta, current: Placement, steps: f32) {
+    set_scale(
+        delta,
+        current,
+        delta.factor * WHEEL_STEP.powf(steps.clamp(-10., 10.)),
+    );
+}
+/// The «Размер» slider: `factor` from the size before this change.
+pub fn set_scale(delta: &mut Delta, current: Placement, factor: f32) {
+    let total = current.scale * factor;
+    if factor.is_finite()
+        && factor > 0.
+        && (Placement::MIN_SCALE..=Placement::MAX_SCALE).contains(&total)
+    {
+        delta.factor = factor;
+    }
+}
 /// Turns about `axis` by `step`, the pointer's screen angle step around
 /// the ring centre (radians, y down, from `gizmo_paint::TurnTrack`) — the
 /// ring can be grabbed anywhere. `facing` is the dot product of the axis
@@ -333,6 +354,26 @@ mod tests {
             min: [-1., 0., -1.],
             max: [1., 2., 1.],
         }
+    }
+    #[test]
+    fn the_wheel_sizes_by_ten_percent_a_notch_and_the_slider_sets_the_factor() {
+        let mut d = Delta::new(pivot(cube()));
+        wheel_scale(&mut d, Placement::IDENTITY, 1.);
+        assert!((d.factor - 1.1).abs() < 1e-6);
+        wheel_scale(&mut d, Placement::IDENTITY, -2.);
+        assert!((d.factor - 1.1 / 1.21).abs() < 1e-6);
+        set_scale(&mut d, Placement::IDENTITY, 2.5);
+        assert_eq!(d.factor, 2.5);
+        // Outside the limits (or not a number) the factor stays.
+        let big = Placement::IDENTITY.then([0.; 3], Placement::MAX_SCALE, [0., 1., 0.]);
+        set_scale(&mut d, big, 2.);
+        assert_eq!(d.factor, 2.5);
+        set_scale(&mut d, Placement::IDENTITY, f32::NAN);
+        set_scale(&mut d, Placement::IDENTITY, 0.);
+        assert_eq!(d.factor, 2.5);
+        // The pivot (bottom centre) stays where it is.
+        let p = Vec3::from_array(d.pivot);
+        assert!(d.matrix().transform_point3(p).abs_diff_eq(p, 1e-5));
     }
     #[test]
     fn delta_matches_the_published_placement_and_keeps_the_pivot_when_scaling() {

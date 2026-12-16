@@ -66,6 +66,7 @@ impl ViewerUi {
             "skeleton": self.skeleton_on,
             "joint_axes_local": self.joint_local_axes,
             "joint_gizmo_size": self.joint_gizmo_size,
+            "joint_gizmo": self.joint_gizmo_on,
             // Owner 2026-12-16: the model and object gizmo size.
             "gizmo_size": self.gizmo_size,
             "outline_width": self.outline_width,
@@ -448,6 +449,7 @@ impl ViewerUi {
             },
         }
         flag(value, "model_gizmo", &mut self.model_gizmo_on, &mut bad);
+        flag(value, "joint_gizmo", &mut self.joint_gizmo_on, &mut bad);
         flag(value, "log_to_file", &mut self.log_to_file, &mut bad);
         flag(
             value,

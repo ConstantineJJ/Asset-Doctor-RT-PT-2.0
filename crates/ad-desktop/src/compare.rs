@@ -63,6 +63,31 @@ pub enum SubMode {
     Free,
 }
 
+/// Points of the ring under the chosen model.
+pub const RING_POINTS: usize = 64;
+/// Owner 2026-12-16: the ring on the floor under a model whose box in the
+/// scene (already placed) is `placed`: round its bottom centre, a little
+/// wider than its footprint.
+pub fn floor_ring(placed: Bounds) -> Vec<[f32; 3]> {
+    let centre = [
+        (placed.min[0] + placed.max[0]) / 2.,
+        placed.min[1],
+        (placed.min[2] + placed.max[2]) / 2.,
+    ];
+    let width = (placed.max[0] - placed.min[0]).max(placed.max[2] - placed.min[2]);
+    let radius = (0.6 * width).max(1e-4);
+    (0..RING_POINTS)
+        .map(|k| {
+            let angle = k as f32 * std::f32::consts::TAU / RING_POINTS as f32;
+            [
+                centre[0] + radius * angle.cos(),
+                centre[1],
+                centre[2] + radius * angle.sin(),
+            ]
+        })
+        .collect()
+}
+
 /// «В линейку» arrangements (owner 2026-11-28).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Arrangement {
@@ -793,6 +818,9 @@ pub struct View {
     pub highlight: bool,
     /// ADR-0068 step 7: the table and charts (models in slot order).
     pub stats: Vec<ModelStats>,
+    /// Owner 2026-12-16: «В линейку» — a white ring on the floor under the
+    /// chosen model (viewport 0..1, y down; None behind the camera).
+    pub chosen_ring: Vec<Option<[f32; 2]>>,
 }
 #[derive(Clone, Default)]
 pub struct SlotView {
@@ -829,6 +857,7 @@ impl Compare {
             same_height: self.same_height,
             highlight: self.highlight,
             stats: Vec::new(),
+            chosen_ring: Vec::new(),
         }
     }
 }
@@ -836,6 +865,29 @@ impl Compare {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chosen_ring_lies_on_the_floor_round_the_model_and_wider_than_it() {
+        let bounds = Bounds {
+            min: [-1., 0.5, -2.],
+            max: [1., 3., 2.],
+        };
+        let place = ScenePlace {
+            offset: [5., -1., 0.],
+            scale: 2.,
+            yaw: 0.,
+        };
+        // The box as the layout gives it: already placed.
+        let ring = floor_ring(placed_bounds(&bounds, &place));
+        assert_eq!(ring.len(), RING_POINTS);
+        let centre = place.apply([0., 0.5, 0.]);
+        for p in &ring {
+            assert!((p[1] - centre[1]).abs() < 1e-5);
+            let r = ((p[0] - centre[0]).powi(2) + (p[2] - centre[2]).powi(2)).sqrt();
+            // Footprint half-width 2 × scale 2 = 4; the ring is 0.6 × 4 × 2.
+            assert!((r - 4.8).abs() < 1e-4, "{r}");
+        }
+    }
 
     fn fixture(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/fixtures/{name}"))

@@ -43,6 +43,10 @@ pub struct RigInspection {
 }
 
 impl RigInspection {
+    /// The skin a mesh node is drawn with, if any.
+    pub fn node_skin(&self, node: NodeId) -> Option<&Skin> {
+        self.skins.get((*self.node_skins.get(node.0)?)?)
+    }
     /// Same skins, bindings and influences. Joint slots must be equal;
     /// weights may differ by 1e-6 (an export writes rewritten weights as
     /// floats and the import normalises them again).

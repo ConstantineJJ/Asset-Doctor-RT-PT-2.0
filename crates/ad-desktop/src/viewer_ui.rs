@@ -310,6 +310,12 @@ pub struct Actions {
     /// step around the gizmo centre (radians, y down).
     pub model_ring_drag: Option<(usize, f32)>,
     pub model_drag_end: bool,
+    /// Owner 2026-12-16: wheel notches over the gizmo's centre square (up
+    /// enlarges); the change is published once the wheel rests.
+    pub scale_wheel: Option<f32>,
+    /// Owner 2026-12-16: «Параметры» · «Размер» slider — the factor from
+    /// the current size while dragging (released: `model_drag_end`).
+    pub scale_preview: Option<f32>,
     pub model_reset: bool,
     /// ADR-0041 numeric fields: preview of the edited placement, and the
     /// placement to publish (one edit) when a field is released or a button
@@ -637,6 +643,11 @@ pub struct ViewerUi {
     pub joint_local_axes: bool,
     /// Joint gizmo size, 0.5–2× of `joint_gizmo::RADIUS_PX`.
     pub joint_gizmo_size: f32,
+    /// Owner 2026-12-16: the joint gizmo of Rig and Animation is shown
+    /// (button under «Размер gizmo», the gizmo key — 0 as in Basic).
+    pub joint_gizmo_on: bool,
+    /// Owner 2026-12-16: the «Размер» slider's factor while it is dragged.
+    pub scale_draft: Option<f32>,
     /// Owner 2026-12-16: the model and object gizmo size, a factor in
     /// `model_gizmo::SIZE_RANGE` (Small / Medium / Large and a slider).
     pub gizmo_size: f32,
@@ -974,6 +985,8 @@ impl Default for ViewerUi {
             joint_gizmo: None,
             joint_local_axes: true,
             joint_gizmo_size: 1.,
+            joint_gizmo_on: true,
+            scale_draft: None,
             gizmo_size: 1.,
             selection_frozen: false,
             agents: Default::default(),
@@ -1723,7 +1736,26 @@ impl ViewerUi {
                             painter.rect_stroke(square, 1., dark, egui::StrokeKind::Outside);
                         }
                     }
-                    if response.dragged_by(egui::PointerButton::Primary) {
+                    // Owner 2026-12-16: the centre square sizes by the wheel,
+                    // not by a drag.
+                    if handle == Handle::Scale && response.hovered() {
+                        let steps: f32 = ui.input(|i| {
+                            i.events
+                                .iter()
+                                .map(|e| match e {
+                                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                                        egui::MouseWheelUnit::Point => delta.y / 50.,
+                                        _ => delta.y,
+                                    },
+                                    _ => 0.,
+                                })
+                                .sum()
+                        });
+                        if steps != 0. {
+                            actions.scale_wheel = Some(steps);
+                        }
+                    }
+                    if response.dragged_by(egui::PointerButton::Primary) && handle != Handle::Scale {
                         let d = response.drag_delta();
                         match handle {
                             Handle::Rotate(axis) => {
@@ -1752,7 +1784,8 @@ impl ViewerUi {
                         Handle::Rotate(0) => "Тяните по кругу вокруг центра — наклонить модель вокруг оси X. Чем дальше мышь, тем точнее. Отпускание — одна правка (Ctrl+Z отменит).",
                         Handle::Rotate(2) => "Тяните по кругу вокруг центра — наклонить модель вокруг оси Z. Чем дальше мышь, тем точнее. Отпускание — одна правка (Ctrl+Z отменит).",
                         Handle::Rotate(_) => "Тяните по кругу вокруг центра — повернуть модель вокруг оси Y. Чем дальше мышь, тем точнее. Отпускание — одна правка (Ctrl+Z отменит).",
-                        Handle::Scale | Handle::Plane(_) => "Тяните вверх — крупнее, вниз — мельче (от нижней точки центра). ПКМ — меню.",
+                        Handle::Plane(_) => "Тяните — сдвинуть модель в плоскости квадрата. Отпускание — одна правка (Ctrl+Z отменит).",
+                        Handle::Scale => "Колёсико над квадратом: вверх — крупнее, вниз — мельче (шаг 10 %, от нижней точки центра); когда колёсико остановится — одна правка (Ctrl+Z отменит). Точно — ползунок «Размер» в «Параметрах». ПКМ — меню.",
                     };
                     let response = response.hint(hint);
                     if handle == Handle::Scale {
@@ -2069,6 +2102,13 @@ impl ViewerUi {
     /// Viewport size in points (zero before the first layout).
     pub fn scene_size(&self) -> [f32; 2] {
         [self.scene.width().max(0.), self.scene.height().max(0.)]
+    }
+    /// A viewport point (0..1, y down) in window pixels.
+    pub fn uv_px(&self, uv: [f32; 2]) -> [f64; 2] {
+        let scale = f64::from(self.context.pixels_per_point());
+        let p =
+            self.scene.min + egui::vec2(uv[0] * self.scene.width(), uv[1] * self.scene.height());
+        [f64::from(p.x) * scale, f64::from(p.y) * scale]
     }
     /// Viewport centre in window pixels.
     pub fn scene_centre_px(&self) -> [f64; 2] {
@@ -2484,6 +2524,9 @@ impl ViewerUi {
                     self.lamp_hot=None;
                 }
                 self.pointer_on_gizmo |= self.lamp_hot.is_some();
+                if mode==Mode::Basic || free {
+                    self.freeze_frame(root);
+                }
                 // Owner 2026-12-09: the status line at the top of the viewport.
                 self.status_line(&context,basic,loading,width,&mut actions);
                 if basic {
@@ -2513,6 +2556,7 @@ impl ViewerUi {
                 } else {
                     if let Some(view)=compare.as_ref() {
                         self.viewport_labels(root,view);
+                        self.chosen_ring(root,view);
                         self.comparison_curtain(&context,view,width);
                     }
                     // Owner 2026-12-16: «Свободный» chooses a model among
@@ -2945,6 +2989,7 @@ mod tests {
             same_height: false,
             highlight: false,
             stats: Vec::new(),
+            chosen_ring: Vec::new(),
         };
         view.slots[0] = Some(crate::compare::SlotView {
             name: "Basic.glb".into(),

@@ -1,5 +1,5 @@
 {
-  "source": "Owner-supplied UI icons (2026-11-28, 2026-11-29, 2026-12-09)",
+  "source": "Owner-supplied UI icons (2026-11-28, 2026-11-29, 2026-12-09, 2026-12-16)",
   "conversion": "cropped to content, padded square, 96x96 RGBA (Lanczos)",
   "icons": {
     "import.png": {
@@ -289,6 +289,62 @@
         256
       ],
       "png_sha256": "6b41fdba4abc2aab61519b36409ccb5abb6c9ffa6489b334b2d9cc1d478c7819"
+    },
+    "transform-gizmo.png": {
+      "source_sha256": "60bfabd0f48c1e81b7f82a73bb768750f382532da1b8d05dc0146d820b756919",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "7161d2d87e46b0660ba57b0dbe6b02cf6df04ef6e7ee462ca90b2195efabd98c"
+    },
+    "motion-check.png": {
+      "source_sha256": "b49e216833dd7f47f637f7cdd72dfc16bdedf1dd36e7b3ac3618892c09c45a51",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "6c22c6a8a7a0f922f0dc5dbeecc2d767ce2cf389ac0d6f29a4276eadde040ca8"
+    },
+    "bone-chain.png": {
+      "source_sha256": "965a6296d431e8151f9f56babcb53395d995325e6e03160a411808ebac0722ce",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "5db94c267fa891cb272ce279cba1089d4dd9e76987a743cfb16f1006899ef920"
+    },
+    "uniform-scale.png": {
+      "source_sha256": "d1fed2399e8dea27af5b9510f349e60ee31aafe80979778942b1054a57aa3517",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "a4feeed11cdc70ca74f583802ca81620a46afa32e574f241f34abadcd7d6002c"
+    },
+    "clear-selection.png": {
+      "source_sha256": "bdb7047aec253704c2050513b100566d1365fd82ff5ca8ae465d2737f551abf3",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "906cef842900ad484a004d08cc609b78de2060cb5e2564522b9c21f5e96dce51"
+    },
+    "agents.png": {
+      "source_sha256": "44616e751077916dbe6a411a60d1b7b34dbac0600f80b0120b324f09a7008bb8",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "02a68e1388511124ac1875e65b5c8baf94ad2a20f7b23a4adba34bf598f584d3"
+    },
+    "freeze-selection.png": {
+      "source_sha256": "1d7ad13ef9ca24c9b5a6397514e8ca2a552c6c786c1568965e81c9a3370cdce8",
+      "source_size": [
+        256,
+        256
+      ],
+      "png_sha256": "dea8b7f331532efbf267fcbd1aa212c2a425af62e01756ae5ccdd7f1fcd3c63b"
     }
   }
 }

@@ -240,6 +240,7 @@ impl ViewerUi {
                                     .fixed_decimals(1),
                             )
                             .hint("Размер гизмо сустава");
+                            super::rig_ui::gizmo_toggle(ui, &self.icons, &mut self.joint_gizmo_on);
                             ui.separator();
                             ui.checkbox(&mut hold, "Дочерние остаются")
                                 .hint("Сдвиг сустава в позе покоя не двигает его дочерние суставы (их положение в мире сохраняется); выключено — они идут следом");
