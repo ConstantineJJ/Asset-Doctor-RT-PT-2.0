@@ -13,6 +13,7 @@ macro_rules! eprintln {
 
 mod accent;
 mod agent;
+mod agent_edits;
 mod agent_pipe;
 mod camera;
 mod card_export;
@@ -201,6 +202,25 @@ struct App {
     /// --smoke-agent: a client in this process talks to the channel.
     smoke_agent: Option<std::thread::JoinHandle<Result<String, String>>>,
     smoke_agent_wanted: bool,
+    /// ADR-0085 edits: who the next published step is written for in the
+    /// history (the owner unless an agent asked for it).
+    edit_actor: history::Actor,
+    /// Why the last requested edit ended without a preview or publication.
+    edit_note: Option<String>,
+    /// The last publication: the new revision, or why it was refused.
+    last_publish: Option<Result<u64, String>>,
+    /// The agent's edit waiting for its result (answered when it ends).
+    agent_edit: Option<agent_edits::Pending>,
+    /// The repair preview an agent prepared (and may apply).
+    agent_preview: Option<agent_edits::Preview>,
+    /// Answers of keyed agent edits: the same key applies once.
+    agent_keys: std::collections::VecDeque<(String, serde_json::Value)>,
+    /// The agent's queue run: connection, task id and the agent (its
+    /// steps are written for it in the history).
+    agent_queue: Option<(u64, String, history::Actor)>,
+    /// The last (document, revision) announced as `document/changed`.
+    agent_seen: Option<(u64, u64)>,
+    agent_preview_seq: u64,
     smoke_select: bool,
     /// --camera-view: applied once a model is shown.
     initial_view: Option<camera::View>,
@@ -2747,6 +2767,7 @@ impl App {
         if matches!(kind, EditKind::Animation(..)) {
             self.playback.pause_for_edit();
         } else if !allowed && let Err(error) = asset.document().require_editable() {
+            self.edit_note = Some(error.to_string());
             self.ui.set_status(error.to_string(), false);
             return false;
         }
@@ -2844,6 +2865,8 @@ impl App {
                     "edit_no_change mesh={} triangles={} vertices={}",
                     preview.mesh.0, preview.before_triangles, preview.before_vertices
                 );
+                self.edit_note =
+                    Some("nothing to repair: the defect is not in the primitive".into());
                 self.ui.set_status(
                     "Исправлять нечего: дефект в примитиве не найден; модель не изменена",
                     false,
@@ -2853,6 +2876,7 @@ impl App {
             Ok(EditOutcome::Candidate(candidate)) => *candidate,
             Err(error) => {
                 eprintln!("edit_failed code={:?}", error.code);
+                self.edit_note = Some(error.to_string());
                 if self.smoke_edit {
                     return Err(error.into());
                 }
@@ -3004,8 +3028,12 @@ impl App {
                     left: rule.and_then(|k| report.map(|r| edits::findings_in_mesh(r, mesh, k))),
                     complete: report.is_some_and(|r| r.is_complete()),
                     revision: tag.revision,
-                    actor: history::Actor::Owner,
+                    actor: match (&self.agent_queue, queued) {
+                        (Some(q), true) => q.2.clone(),
+                        _ => self.edit_actor.clone(),
+                    },
                 };
+                self.last_publish = Some(Ok(tag.revision));
                 if let Some(q) = self.queue.as_mut().filter(|q| q.current.is_some()) {
                     q.completed();
                 }
@@ -3016,6 +3044,7 @@ impl App {
                     && matches!(error, PublishError::Stale | PublishError::Busy) =>
             {
                 eprintln!("edit_refused kind={} reason={error:?}", edit_name(&kind));
+                self.last_publish = Some(Err(error.to_string()));
                 self.ui.set_status(
                     format!("Правка не применена: {error}. Повторите предпросмотр."),
                     true,
@@ -3030,6 +3059,7 @@ impl App {
                     "edit_refused kind={} reason={error:?} revision={revision}",
                     edit_name(&kind)
                 );
+                self.last_publish = Some(Err(error.to_string()));
                 if queued {
                     queue_failure = Some(format!("шаг не применён: {error}"));
                 }
@@ -4454,6 +4484,7 @@ impl App {
             self.ui.agents = agent::Switches {
                 channel: true,
                 scan: true,
+                edit: true,
                 ..Default::default()
             };
         }
@@ -4484,8 +4515,10 @@ impl App {
                     self.agent_conn = Some((conn, client));
                 }
                 agent_pipe::Event::Request { conn, id, request } => {
-                    let reply = self.agent_answer(conn, request);
-                    if let Some(channel) = self.agent.as_ref() {
+                    // Edits that run in the background answer when they end.
+                    if let Some(reply) = self.agent_answer(conn, &id, request)
+                        && let Some(channel) = self.agent.as_ref()
+                    {
                         channel.send(conn, ad_agent::session::answer(&id, reply));
                     }
                 }
@@ -4510,6 +4543,8 @@ impl App {
                 .set_status(format!("Канал агентов закрыт после сбоя: {error}"), true);
         }
         self.agent_finished_scans();
+        self.advance_agent_edits();
+        self.announce_document_change();
         self.advance_agent_smoke();
     }
     fn open_agent_channel(&mut self) {
@@ -4570,27 +4605,31 @@ impl App {
     fn agent_answer(
         &mut self,
         conn: u64,
+        id: &ad_agent::rpc::Id,
         request: ad_agent::session::Request,
-    ) -> Result<serde_json::Value, ad_agent::rpc::Error> {
+    ) -> Option<Result<serde_json::Value, ad_agent::rpc::Error>> {
         use ad_agent::rpc::{Code, Error};
         let switches = self.ui.agents;
         let call = match request {
             ad_agent::session::Request::ListTools => {
-                return Ok(self.agent_registry.list(|k| switches.allows(k)));
+                return Some(Ok(self.agent_registry.list(|k| switches.allows(k))));
             }
             ad_agent::session::Request::Call(call) => call,
         };
         if !switches.allows(call.kind) {
             let switch = agent::Switches::label(call.kind);
             eprintln!("agent_refused tool={} switch={switch:?}", call.tool);
-            return Err(Error::new(
+            return Some(Err(Error::new(
                 Code::NotAllowed,
                 format!("the owner's switch «{switch}» is off"),
             )
-            .with("switch", serde_json::json!(switch)));
+            .with("switch", serde_json::json!(switch))));
         }
         if call.tool == "scan_run" {
-            return self.agent_scan(conn, &call);
+            return Some(self.agent_scan(conn, &call));
+        }
+        if call.kind == ad_agent::tools::Kind::Edit {
+            return self.agent_edit_call(conn, id, call);
         }
         let models = self.agent_models();
         let (path, dirty, read_only) = if self.parked.is_none() {
@@ -4613,7 +4652,7 @@ impl App {
             history: self.history.as_ref(),
             run: u64::from(std::process::id()),
         };
-        agent::answer(&call, &ctx)
+        Some(agent::answer(&call, &ctx))
     }
     /// `scan_run`: the same scan as the owner's buttons, in the background.
     fn agent_scan(
@@ -8200,68 +8239,73 @@ struct Marquee {
     active: bool,
 }
 
+use std::io::{Read as _, Write as _};
+/// --smoke-agent: the test client over the real pipe.
+struct Client {
+    pipe: std::fs::File,
+    reader: ad_agent::framing::FrameReader,
+    buffer: Vec<u8>,
+    id: i64,
+    notifications: Vec<serde_json::Value>,
+}
+impl Client {
+    fn next(&mut self) -> Result<serde_json::Value, String> {
+        loop {
+            if let Some(frame) = self.reader.next_frame() {
+                return frame
+                    .map_err(|e| format!("{e:?}"))?
+                    .map_err(|e| format!("bad JSON from AD: {e}"));
+            }
+            let n = self
+                .pipe
+                .read(&mut self.buffer)
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("AD closed the pipe".into());
+            }
+            self.reader.push(&self.buffer[..n]);
+        }
+    }
+    /// The answer with our id; notifications on the way are kept.
+    fn ask(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.id += 1;
+        let message = serde_json::json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
+        self.pipe
+            .write_all(&ad_agent::framing::encode(&message))
+            .map_err(|e| e.to_string())?;
+        loop {
+            let answer = self.next()?;
+            if answer.get("id") == Some(&serde_json::json!(self.id)) {
+                return Ok(answer);
+            }
+            self.notifications.push(answer);
+        }
+    }
+    fn notification(&mut self, method: &str) -> Result<serde_json::Value, String> {
+        if let Some(i) = self
+            .notifications
+            .iter()
+            .position(|n| n["method"] == method)
+        {
+            return Ok(self.notifications.remove(i));
+        }
+        loop {
+            let message = self.next()?;
+            if message["method"] == method {
+                return Ok(message);
+            }
+        }
+    }
+}
+
 /// --smoke-agent: the test client — initialize, tools/list, the read tools,
 /// a refused call, a scan with its task/finished; one summary line.
 fn agent_smoke_client(name: &str) -> Result<String, String> {
     use serde_json::{Value, json};
-    use std::io::{Read, Write};
-    struct Client {
-        pipe: std::fs::File,
-        reader: ad_agent::framing::FrameReader,
-        buffer: Vec<u8>,
-        id: i64,
-        notifications: Vec<Value>,
-    }
-    impl Client {
-        fn next(&mut self) -> Result<Value, String> {
-            loop {
-                if let Some(frame) = self.reader.next_frame() {
-                    return frame
-                        .map_err(|e| format!("{e:?}"))?
-                        .map_err(|e| format!("bad JSON from AD: {e}"));
-                }
-                let n = self
-                    .pipe
-                    .read(&mut self.buffer)
-                    .map_err(|e| e.to_string())?;
-                if n == 0 {
-                    return Err("AD closed the pipe".into());
-                }
-                self.reader.push(&self.buffer[..n]);
-            }
-        }
-        /// The answer with our id; notifications on the way are kept.
-        fn ask(&mut self, method: &str, params: Value) -> Result<Value, String> {
-            self.id += 1;
-            let message =
-                json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
-            self.pipe
-                .write_all(&ad_agent::framing::encode(&message))
-                .map_err(|e| e.to_string())?;
-            loop {
-                let answer = self.next()?;
-                if answer.get("id") == Some(&json!(self.id)) {
-                    return Ok(answer);
-                }
-                self.notifications.push(answer);
-            }
-        }
-        fn notification(&mut self, method: &str) -> Result<Value, String> {
-            if let Some(i) = self
-                .notifications
-                .iter()
-                .position(|n| n["method"] == method)
-            {
-                return Ok(self.notifications.remove(i));
-            }
-            loop {
-                let message = self.next()?;
-                if message["method"] == method {
-                    return Ok(message);
-                }
-            }
-        }
-    }
     let pipe = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -8314,8 +8358,9 @@ fn agent_smoke_client(name: &str) -> Result<String, String> {
         client.ask("tools/call", call("scan_cards", json!({})))?["result"]["content"]["cards"]
             .as_array()
             .map_or(0, Vec::len);
+    let edits = agent_smoke_edits(&mut client)?;
     let ok = init["result"]["protocol"] == "ad.agent/1"
-        && tools >= 7
+        && tools >= 13
         && triangles > 0
         && revision.is_some()
         && card
@@ -8331,8 +8376,107 @@ fn agent_smoke_client(name: &str) -> Result<String, String> {
         ));
     }
     Ok(format!(
-        "tools={tools} triangles={triangles} findings={total} card={card} models={models} refused={unknown} scan={task} deep_cards={deep}"
+        "tools={tools} triangles={triangles} findings={total} card={card} models={models} refused={unknown} scan={task} deep_cards={deep} edits={edits}"
     ))
+}
+/// The edit tools, the owner's path: preview, apply (keyed, twice),
+/// Undo, Redo, the history line, a finding for the Surgeon, a stale
+/// revision, the queue.
+fn agent_smoke_edits(client: &mut Client) -> Result<String, String> {
+    use serde_json::{Value, json};
+    let call = |name: &str, arguments: Value| json!({"name": name, "arguments": arguments});
+    let mut passed = Vec::new();
+    let list = client.ask(
+        "tools/call",
+        call("findings_list", json!({"repairable": true, "limit": 1})),
+    )?;
+    let index = list["result"]["content"]["items"][0]["index"]
+        .as_u64()
+        .ok_or_else(|| format!("no repairable finding: {list}"))?;
+    let preview = client.ask(
+        "tools/call",
+        call("repair_preview", json!({"index": index})),
+    )?;
+    let id = preview["result"]["content"]["preview"]
+        .as_str()
+        .ok_or_else(|| format!("no preview: {preview}"))?
+        .to_owned();
+    let revision = preview["result"]["revision"].as_u64().unwrap_or(0);
+    passed.push("preview");
+    let apply = json!({"name": "repair_apply", "arguments": {"preview": id}, "expected_revision": revision, "key": "smoke-1"});
+    let applied = client.ask("tools/call", apply.clone())?;
+    let after = applied["result"]["content"]["revision"]
+        .as_u64()
+        .unwrap_or(0);
+    if applied["result"]["content"]["ok"] != true || after <= revision {
+        return Err(format!("apply: {applied}"));
+    }
+    passed.push("apply");
+    let again = client.ask("tools/call", apply)?;
+    if again["result"]["content"]["revision"].as_u64() != Some(after)
+        || !again["result"]["warnings"]
+            .to_string()
+            .contains("key was used before")
+    {
+        return Err(format!("repeat: {again}"));
+    }
+    passed.push("repeat");
+    let undo = client.ask("tools/call", call("edit_undo", json!({})))?;
+    if undo["result"]["content"]["ok"] != true {
+        return Err(format!("undo: {undo}"));
+    }
+    passed.push("undo");
+    let redo = client.ask("tools/call", call("edit_redo", json!({})))?;
+    if redo["result"]["content"]["ok"] != true {
+        return Err(format!("redo: {redo}"));
+    }
+    passed.push("redo");
+    let history = client.ask("tools/call", call("history_list", json!({"limit": 3})))?;
+    let actors = history["result"]["content"]["records"].to_string();
+    if !actors.contains("agent:smoke-diagnostician") {
+        return Err(format!("history: {history}"));
+    }
+    passed.push("history");
+    let other = client.ask(
+        "tools/call",
+        call("findings_list", json!({"repairable": false, "limit": 1})),
+    )?;
+    if let Some(i) = other["result"]["content"]["items"][0]["index"].as_u64() {
+        let surgeon = client.ask("tools/call", call("repair_preview", json!({"index": i})))?;
+        if surgeon["result"]["content"]["surgeon"] != true {
+            return Err(format!("surgeon: {surgeon}"));
+        }
+    }
+    passed.push("surgeon");
+    let stale = client.ask(
+        "tools/call",
+        json!({"name": "repair_preview", "arguments": {"index": 0}, "expected_revision": revision}),
+    )?;
+    if stale["error"]["data"]["reason"] != "stale_revision" {
+        return Err(format!("stale: {stale}"));
+    }
+    passed.push("stale");
+    let queue = client.ask("tools/call", call("queue_apply", json!({})))?;
+    let task = queue["result"]["content"]["task"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let finished = client.notification("task/finished")?;
+    if task.is_empty()
+        || finished["params"]["task"] != task.as_str()
+        || finished["params"]["queue"].is_null()
+    {
+        return Err(format!("queue: {queue} {finished}"));
+    }
+    passed.push("queue");
+    if !client
+        .notifications
+        .iter()
+        .any(|n| n["method"] == "document/changed")
+    {
+        return Err("no document/changed after the edits".into());
+    }
+    Ok(passed.join(","))
 }
 
 /// Window title prefix with the program version (Cargo workspace version).
@@ -8954,6 +9098,15 @@ fn run() -> GpuResult<()> {
         agent_task_seq: 0,
         smoke_agent: None,
         smoke_agent_wanted: smoke_agent,
+        edit_actor: history::Actor::Owner,
+        edit_note: None,
+        last_publish: None,
+        agent_edit: None,
+        agent_preview: None,
+        agent_keys: std::collections::VecDeque::new(),
+        agent_queue: None,
+        agent_seen: None,
+        agent_preview_seq: 0,
         smoke_select,
         initial_view,
         smoke_input,

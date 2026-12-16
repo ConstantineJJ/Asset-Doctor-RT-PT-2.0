@@ -140,7 +140,7 @@ pub fn registry() -> Registry {
             }),
         ),
     ];
-    for t in tools {
+    for t in tools.into_iter().chain(crate::agent_edits::tools()) {
         if let Err(error) = registry.add(t) {
             // A programming error the tests catch; the tool is left out.
             eprintln!("agent_registry_error {error}");
@@ -641,7 +641,7 @@ mod tests {
     #[test]
     fn every_tool_is_registered_with_its_kind() {
         let registry = registry();
-        assert_eq!(registry.len(), 7);
+        assert_eq!(registry.len(), 13);
         assert_eq!(registry.get("scan_run").unwrap().kind, Kind::Analyse);
         let off = Switches {
             channel: true,
