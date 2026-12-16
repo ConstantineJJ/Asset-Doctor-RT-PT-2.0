@@ -12,6 +12,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ad-agent"
+version = "2.21.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ad-analysis"
 version = "2.21.0"
 dependencies = [

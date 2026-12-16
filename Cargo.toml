@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ad-document", "crates/ad-formats", "crates/ad-render-vulkan", "crates/ad-desktop", "crates/ad-analysis", "crates/ad-commands", "crates/ad-storage", "crates/ad-heal", "crates/ad-update", "crates/ad-card"]
+members = ["crates/ad-document", "crates/ad-formats", "crates/ad-render-vulkan", "crates/ad-desktop", "crates/ad-analysis", "crates/ad-commands", "crates/ad-storage", "crates/ad-heal", "crates/ad-update", "crates/ad-card", "crates/ad-agent"]
 resolver = "2"
 
 [workspace.package]
