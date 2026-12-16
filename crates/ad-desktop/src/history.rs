@@ -69,7 +69,7 @@ pub struct Record {
     pub actor: Actor,
 }
 impl Record {
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({
             "time": self.time, "session": self.session, "model": self.model,
             "source_bytes": self.source_bytes, "action": self.action, "rule": self.rule,

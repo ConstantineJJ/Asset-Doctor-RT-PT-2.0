@@ -1,0 +1,22 @@
+{
+  "schema": "ad.motion/1",
+  "note": "ADR-0087 §4. Limits are shares of the model's height in the rest pose; speeds are heights per second. Tuned on the owner's models.",
+  "fps": 30,
+  "max_samples": 240,
+  "cycle_words": ["walk", "run", "jog", "sprint", "idle", "loop", "cycle", "strafe", "breath", "hover", "цикл", "ходьба", "бег", "покой"],
+  "limits": {
+    "rest_floor": 0.01,
+    "under_floor": 0.015,
+    "contact": 0.02,
+    "floating": 0.03,
+    "still_speed": 0.15,
+    "still_samples": 4,
+    "slide": 0.03,
+    "tilt": 0.04,
+    "jerk_factor": 6.0,
+    "jerk_min": 0.03,
+    "loop": 0.02,
+    "inside": 0.02,
+    "cross": 0.03
+  }
+}

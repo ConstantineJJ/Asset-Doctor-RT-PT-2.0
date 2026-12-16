@@ -46,9 +46,11 @@ pub enum Action {
     ModeRig,
     ModeAnimation,
     ModeCompare,
+    /// Owner 2026-12-16: the selection freeze (the snowflake button).
+    ToggleFreeze,
 }
 impl Action {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Open,
         Self::Save,
         Self::SaveCopy,
@@ -82,6 +84,7 @@ impl Action {
         Self::ModeRig,
         Self::ModeAnimation,
         Self::ModeCompare,
+        Self::ToggleFreeze,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -118,6 +121,7 @@ impl Action {
             Self::ModeRig => "Режим Rig",
             Self::ModeAnimation => "Режим Animation",
             Self::ModeCompare => "Режим Multi Compare",
+            Self::ToggleFreeze => "Заморозка выбора: вкл/выкл",
         }
     }
     /// Stable name in the bindings file.
@@ -156,6 +160,7 @@ impl Action {
             Self::ModeRig => "mode_rig",
             Self::ModeAnimation => "mode_animation",
             Self::ModeCompare => "mode_compare",
+            Self::ToggleFreeze => "toggle_freeze",
         }
     }
     /// Held mouse actions; everything else fires once on press.
@@ -471,6 +476,8 @@ pub fn default_slots(action: Action) -> Slots {
         Action::ModeRig => [Some(Chord::plain(K::Digit2)), None],
         Action::ModeAnimation => [Some(Chord::plain(K::Digit3)), None],
         Action::ModeCompare => [Some(Chord::plain(K::Digit4)), None],
+        // Owner 2026-12-16: S freezes the selection.
+        Action::ToggleFreeze => [Some(Chord::plain(K::KeyS)), None],
         // 2026-11-21: the left button selects and the right one opens the
         // context menu; the side buttons turn and move the camera, with
         // Shift + left / right as the fallback for mice without them.
@@ -832,6 +839,11 @@ mod tests {
         let ctrl = |k| Chord::ctrl(k);
         assert_eq!(b.command(ctrl(KeyCode::KeyO)), Some(Action::Open));
         assert_eq!(b.command(ctrl(KeyCode::KeyS)), Some(Action::Save));
+        // Owner 2026-12-16: plain S freezes the selection.
+        assert_eq!(
+            b.command(Chord::plain(KeyCode::KeyS)),
+            Some(Action::ToggleFreeze)
+        );
         assert_eq!(b.command(ctrl(KeyCode::KeyZ)), Some(Action::Undo));
         assert_eq!(b.command(ctrl(KeyCode::KeyY)), Some(Action::Redo));
         let shift_ctrl_z = Chord::key(

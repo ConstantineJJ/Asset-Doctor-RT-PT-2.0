@@ -30,6 +30,7 @@ pub(super) fn show(
     mut controls: Controls,
     local_axes: &mut bool,
     gizmo_size: &mut f32,
+    gizmo_on: &mut bool,
     skeleton_on: &mut bool,
     root_path: &mut PathState,
     fit: &mut crate::joint_fit::FitState,
@@ -67,9 +68,13 @@ pub(super) fn show(
                             animation_section(
                                 ui,
                                 document,
+                                icons,
                                 &mut controls,
-                                local_axes,
-                                gizmo_size,
+                                GizmoChoice {
+                                    local_axes,
+                                    size: gizmo_size,
+                                    on: gizmo_on,
+                                },
                                 actions,
                             );
                             if let Some(clip) = controls.clip {
@@ -122,12 +127,19 @@ fn section_title(
     });
 }
 
+/// The joint gizmo's choices the key editor shows.
+struct GizmoChoice<'a> {
+    local_axes: &'a mut bool,
+    size: &'a mut f32,
+    on: &'a mut bool,
+}
+
 fn animation_section(
     ui: &mut egui::Ui,
     document: &AssetDocument,
+    icons: &crate::icons::Icons,
     controls: &mut Controls,
-    local_axes: &mut bool,
-    gizmo_size: &mut f32,
+    gizmo: GizmoChoice,
     actions: &mut Actions,
 ) {
     let clips = document.animation_clips();
@@ -155,9 +167,7 @@ fn animation_section(
         });
         ui.add_space(8.);
         accent::card(ui, Accent::Edit, "Ключи и поза", |ui| {
-            key_editor(
-                ui, document, clip, controls, local_axes, gizmo_size, actions,
-            );
+            key_editor(ui, document, icons, clip, controls, gizmo, actions);
         });
     });
 }
@@ -1673,22 +1683,29 @@ fn clip_properties(
         });
     form(egui::Id::new(("clip_form", document.id().0))).show(ui, |ui| {
         accent::field_label(ui, "Имя");
-        ui.horizontal(|ui| {
-            accent::values(ui, |ui| {
+        // Owner 2026-12-16: the whole name is always seen — the field wraps
+        // over as many lines as it needs; Enter renames (no line breaks).
+        ui.vertical(|ui| {
+            let field = accent::values(ui, |ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut draft.name)
+                    egui::TextEdit::multiline(&mut draft.name)
                         .char_limit(120)
-                        .desired_width((ui.available_width() - 120.).max(80.))
+                        .desired_rows(1)
+                        .return_key(None)
+                        .desired_width(ui.available_width().max(80.))
                         .hint_text("Название клипа"),
-                );
-            });
-            let name = draft.name.trim();
-            if ui
-                .add_enabled(
-                    !name.is_empty() && name != active.name,
-                    egui::Button::new("Переименовать"),
                 )
+            });
+            if draft.name.contains(['\n', '\r']) {
+                draft.name = draft.name.replace(['\n', '\r'], " ");
+            }
+            let name = draft.name.trim();
+            let changed = !name.is_empty() && name != active.name;
+            let enter = field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui
+                .add_enabled(changed, egui::Button::new("Переименовать"))
                 .clicked()
+                || (enter && changed)
             {
                 actions.clip_edit = Some(ClipEdit::Rename {
                     clip,
@@ -1768,20 +1785,28 @@ const KINDS: [(TrackKind, &str); 3] = [
 fn key_editor(
     ui: &mut egui::Ui,
     document: &AssetDocument,
+    icons: &crate::icons::Icons,
     clip: usize,
     controls: &mut Controls,
-    local_axes: &mut bool,
-    gizmo_size: &mut f32,
+    gizmo: GizmoChoice,
     actions: &mut Actions,
 ) {
+    let GizmoChoice {
+        local_axes,
+        size: gizmo_size,
+        on: gizmo_on,
+    } = gizmo;
     let active = &document.animation_clips()[clip];
     let node_id = egui::Id::new(("animation_node", document.id().0));
     let kind_id = key_kind_id(document);
     let draft_id = node_id.with("draft");
-    let mut node = ui
+    // Owner 2026-12-16: nothing chosen (a cleared selection) stays so —
+    // the form shows the clip's first node but the gizmo waits for a pick.
+    let stored = ui
         .ctx()
         .data(|data| data.get_temp::<NodeId>(node_id))
-        .filter(|n| n.0 < document.nodes().len())
+        .filter(|n| n.0 < document.nodes().len());
+    let mut node = stored
         .or_else(|| active.tracks().first().map(|t| t.node()))
         .or_else(|| {
             (0..document.nodes().len())
@@ -1851,7 +1876,9 @@ fn key_editor(
         ui.end_row();
     });
     ui.ctx().data_mut(|data| {
-        data.insert_temp(node_id, node);
+        if stored.is_some() || node != previous_selection.0 {
+            data.insert_temp(node_id, node);
+        }
         data.insert_temp(kind_id, kind);
     });
     if previous_selection != (node, kind) {
@@ -1943,7 +1970,62 @@ fn key_editor(
             accent::wheel_value(ui, &response, gizmo_size, 0.1, 0.5..=2.);
         });
         ui.end_row();
+        accent::field_label(ui, "Gizmo");
+        ui.horizontal(|ui| {
+            gizmo_toggle(ui, icons, gizmo_on);
+            let chosen = ui
+                .ctx()
+                .data(|d| d.get_temp::<NodeId>(node_id))
+                .is_some();
+            let clear = icons.button(crate::icons::Icon::ClearSelection, 18., "Снять выбор");
+            if ui
+                .add_enabled(chosen, clear)
+                .hint("Сустав или деталь больше не выбраны, gizmo пропадает. То же — двойной щелчок по пустому месту во вьюпорте.")
+                .clicked()
+            {
+                clear_pose_selection(ui.ctx(), document.id().0, actions);
+            }
+        });
+        ui.end_row();
     });
+}
+
+/// Owner 2026-12-16: the joint gizmo's show / hide button (the gizmo key,
+/// 0 by the owner's choice, does the same).
+pub(super) fn gizmo_toggle(ui: &mut egui::Ui, icons: &crate::icons::Icons, on: &mut bool) {
+    use crate::icons::Icon;
+    let image = if *on {
+        icons.image(Icon::TransformGizmo, 18.)
+    } else {
+        icons.image_grey(Icon::TransformGizmo, 18.)
+    };
+    let text = if *on {
+        "Скрыть gizmo"
+    } else {
+        "Показать gizmo"
+    };
+    let button = match image {
+        Some(image) => egui::Button::image_and_text(image, text),
+        None => egui::Button::new(text),
+    };
+    if ui
+        .add(button.selected(*on))
+        .hint("Показать или скрыть gizmo сустава; выбор остаётся. Клавиша gizmo (как в Basic) делает то же.")
+        .clicked()
+    {
+        *on = !*on;
+    }
+}
+
+/// Owner 2026-12-16: no joint or part chosen any more in Rig and
+/// Animation (the gizmo goes away).
+pub(super) fn clear_pose_selection(context: &egui::Context, document: u64, actions: &mut Actions) {
+    use crate::viewer_ui::skeleton_ui::{animation_node_id, joint_id};
+    context.data_mut(|d| {
+        d.remove::<NodeId>(joint_id(document));
+        d.remove::<NodeId>(animation_node_id(document));
+    });
+    actions.animation_preview = Some(None);
 }
 
 /// «Значение» (X, Y, Z: coloured letters, white numbers) and «Ключ»

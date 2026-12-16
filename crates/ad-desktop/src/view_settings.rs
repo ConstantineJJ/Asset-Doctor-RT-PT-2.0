@@ -66,6 +66,9 @@ impl ViewerUi {
             "skeleton": self.skeleton_on,
             "joint_axes_local": self.joint_local_axes,
             "joint_gizmo_size": self.joint_gizmo_size,
+            "joint_gizmo": self.joint_gizmo_on,
+            // Owner 2026-12-16: the model and object gizmo size.
+            "gizmo_size": self.gizmo_size,
             "outline_width": self.outline_width,
             // ADR-0082 (owner 13.12): «Параметры» · Basic.
             "focus_color": self.focus_color,
@@ -94,6 +97,13 @@ impl ViewerUi {
                     CardChoice::Named(name) => json!({"name": name}),
                 },
                 "vsync": self.vsync,
+            },
+            // ADR-0085: the agent channel and what agents may do.
+            "agents": {
+                "channel": self.agents.channel,
+                "scan": self.agents.scan,
+                "edit": self.agents.edit,
+                "handoff": self.agents.handoff,
             },
             "lamp": {
                 "enabled": l.enabled,
@@ -269,6 +279,12 @@ impl ViewerUi {
                 }
             }
         }
+        if let Some(agents) = value.get("agents") {
+            flag(agents, "channel", &mut self.agents.channel, &mut bad);
+            flag(agents, "scan", &mut self.agents.scan, &mut bad);
+            flag(agents, "edit", &mut self.agents.edit, &mut bad);
+            flag(agents, "handoff", &mut self.agents.handoff, &mut bad);
+        }
         if let Some(graphics) = value.get("graphics") {
             flag(graphics, "vsync", &mut self.vsync, &mut bad);
             match graphics.get("card") {
@@ -290,6 +306,13 @@ impl ViewerUi {
             "joint_gizmo_size",
             0.5..=2.0,
             &mut self.joint_gizmo_size,
+            &mut bad,
+        );
+        number(
+            value,
+            "gizmo_size",
+            crate::model_gizmo::SIZE_RANGE,
+            &mut self.gizmo_size,
             &mut bad,
         );
         match value.get("window") {
@@ -426,6 +449,7 @@ impl ViewerUi {
             },
         }
         flag(value, "model_gizmo", &mut self.model_gizmo_on, &mut bad);
+        flag(value, "joint_gizmo", &mut self.joint_gizmo_on, &mut bad);
         flag(value, "log_to_file", &mut self.log_to_file, &mut bad);
         flag(
             value,
@@ -677,6 +701,7 @@ mod tests {
             skybox_yaw: 90.,
             skybox_width: 8192,
             skybox_folder: Some(PathBuf::from("C:/panoramas")),
+            gizmo_size: 1.6,
             ..Default::default()
         };
         ui.health_page = HealthPage::Repair;
@@ -700,6 +725,7 @@ mod tests {
         back.skybox_on = false;
         assert_eq!(back.view_settings(), ui.view_settings());
         assert_eq!(back.lighting, ui.lighting);
+        assert_eq!(back.gizmo_size, 1.6);
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

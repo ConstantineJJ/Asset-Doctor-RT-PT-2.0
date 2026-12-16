@@ -283,6 +283,10 @@ pub struct Actions {
     pub reset_view_settings: bool,
     /// ADR-0076 P9.1: «Папка настроек».
     pub open_settings_folder: bool,
+    /// ADR-0085: the owner's «Отключить» beside «Агент: имя».
+    pub agent_disconnect: bool,
+    /// ADR-0087: «Проверить движение».
+    pub motion_check: bool,
     /// ADR-0076 P9.2: open a file or folder in Windows (a crash report,
     /// the logs folder).
     pub open_path: Option<std::path::PathBuf>,
@@ -306,6 +310,12 @@ pub struct Actions {
     /// step around the gizmo centre (radians, y down).
     pub model_ring_drag: Option<(usize, f32)>,
     pub model_drag_end: bool,
+    /// Owner 2026-12-16: wheel notches over the gizmo's centre square (up
+    /// enlarges); the change is published once the wheel rests.
+    pub scale_wheel: Option<f32>,
+    /// Owner 2026-12-16: «Параметры» · «Размер» slider — the factor from
+    /// the current size while dragging (released: `model_drag_end`).
+    pub scale_preview: Option<f32>,
     pub model_reset: bool,
     /// ADR-0041 numeric fields: preview of the edited placement, and the
     /// placement to publish (one edit) when a field is released or a button
@@ -633,6 +643,23 @@ pub struct ViewerUi {
     pub joint_local_axes: bool,
     /// Joint gizmo size, 0.5–2× of `joint_gizmo::RADIUS_PX`.
     pub joint_gizmo_size: f32,
+    /// Owner 2026-12-16: the joint gizmo of Rig and Animation is shown
+    /// (button under «Размер gizmo», the gizmo key — 0 as in Basic).
+    pub joint_gizmo_on: bool,
+    /// Owner 2026-12-16: the «Размер» slider's factor while it is dragged.
+    pub scale_draft: Option<f32>,
+    /// Owner 2026-12-16: the model and object gizmo size, a factor in
+    /// `model_gizmo::SIZE_RANGE` (Small / Medium / Large and a slider).
+    pub gizmo_size: f32,
+    /// Owner 2026-12-16: the selection is frozen — viewport clicks do not
+    /// change it and only the selected objects can be hit (and dragged).
+    pub selection_frozen: bool,
+    /// ADR-0085: «Настройки» → «Агенты» (all off by default).
+    pub agents: crate::agent::Switches,
+    /// The connected agent's name (status line «Агент: имя»).
+    pub agent_client: Option<String>,
+    /// What the channel is doing, under the switches.
+    pub agent_note: String,
     joint_drag: Option<(skeleton_ui::JointHandle, [f32; 2], [f32; 4])>,
     /// ADR-0063: the ring turn in progress (model gizmo: axis and track;
     /// joint gizmo: the track of the dragged ring).
@@ -706,6 +733,8 @@ pub struct ViewerUi {
     #[cfg(test)]
     lamp_button_rect: egui::Rect,
     #[cfg(test)]
+    freeze_button_rect: egui::Rect,
+    #[cfg(test)]
     basic_place_rects: [egui::Rect; 2],
     #[cfg(test)]
     reset_view_rect: egui::Rect,
@@ -753,6 +782,11 @@ pub struct ViewerUi {
     verdict: String,
     /// ADR-0083: the current scan's cards, and the level running now.
     pub scan: Option<std::sync::Arc<crate::scan::Scan>>,
+    /// ADR-0087: the bone map of the shown model (None: no skin).
+    pub bone_map: Option<std::sync::Arc<crate::bone_map_ui::BoneMapView>>,
+    /// ADR-0087 (7.2): the latest motion check and whether one runs.
+    pub motion: Option<std::sync::Arc<ad_analysis::motion::MotionReport>>,
+    pub motion_running: bool,
     pub scanning: Option<crate::scan::Level>,
     /// ADR-0078: the cards are being written.
     pub exporting: bool,
@@ -951,6 +985,13 @@ impl Default for ViewerUi {
             joint_gizmo: None,
             joint_local_axes: true,
             joint_gizmo_size: 1.,
+            joint_gizmo_on: true,
+            scale_draft: None,
+            gizmo_size: 1.,
+            selection_frozen: false,
+            agents: Default::default(),
+            agent_client: None,
+            agent_note: String::new(),
             joint_drag: None,
             model_turn: None,
             model_free_drag: None,
@@ -995,6 +1036,9 @@ impl Default for ViewerUi {
             #[cfg(test)]
             verdict: String::new(),
             scan: None,
+            bone_map: None,
+            motion: None,
+            motion_running: false,
             scanning: None,
             exporting: false,
             #[cfg(test)]
@@ -1032,6 +1076,8 @@ impl Default for ViewerUi {
             basic_gizmo_rects: [egui::Rect::NOTHING; 2],
             #[cfg(test)]
             lamp_button_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            freeze_button_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             basic_place_rects: [egui::Rect::NOTHING; 2],
             #[cfg(test)]
@@ -1690,7 +1736,26 @@ impl ViewerUi {
                             painter.rect_stroke(square, 1., dark, egui::StrokeKind::Outside);
                         }
                     }
-                    if response.dragged_by(egui::PointerButton::Primary) {
+                    // Owner 2026-12-16: the centre square sizes by the wheel,
+                    // not by a drag.
+                    if handle == Handle::Scale && response.hovered() {
+                        let steps: f32 = ui.input(|i| {
+                            i.events
+                                .iter()
+                                .map(|e| match e {
+                                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                                        egui::MouseWheelUnit::Point => delta.y / 50.,
+                                        _ => delta.y,
+                                    },
+                                    _ => 0.,
+                                })
+                                .sum()
+                        });
+                        if steps != 0. {
+                            actions.scale_wheel = Some(steps);
+                        }
+                    }
+                    if response.dragged_by(egui::PointerButton::Primary) && handle != Handle::Scale {
                         let d = response.drag_delta();
                         match handle {
                             Handle::Rotate(axis) => {
@@ -1719,7 +1784,8 @@ impl ViewerUi {
                         Handle::Rotate(0) => "Тяните по кругу вокруг центра — наклонить модель вокруг оси X. Чем дальше мышь, тем точнее. Отпускание — одна правка (Ctrl+Z отменит).",
                         Handle::Rotate(2) => "Тяните по кругу вокруг центра — наклонить модель вокруг оси Z. Чем дальше мышь, тем точнее. Отпускание — одна правка (Ctrl+Z отменит).",
                         Handle::Rotate(_) => "Тяните по кругу вокруг центра — повернуть модель вокруг оси Y. Чем дальше мышь, тем точнее. Отпускание — одна правка (Ctrl+Z отменит).",
-                        Handle::Scale | Handle::Plane(_) => "Тяните вверх — крупнее, вниз — мельче (от нижней точки центра). ПКМ — меню.",
+                        Handle::Plane(_) => "Тяните — сдвинуть модель в плоскости квадрата. Отпускание — одна правка (Ctrl+Z отменит).",
+                        Handle::Scale => "Колёсико над квадратом: вверх — крупнее, вниз — мельче (шаг 10 %, от нижней точки центра); когда колёсико остановится — одна правка (Ctrl+Z отменит). Точно — ползунок «Размер» в «Параметрах». ПКМ — меню.",
                     };
                     let response = response.hint(hint);
                     if handle == Handle::Scale {
@@ -2032,6 +2098,23 @@ impl ViewerUi {
                 (p.y - self.scene.min.y) / self.scene.height(),
             ]
         })
+    }
+    /// Viewport size in points (zero before the first layout).
+    pub fn scene_size(&self) -> [f32; 2] {
+        [self.scene.width().max(0.), self.scene.height().max(0.)]
+    }
+    /// A viewport point (0..1, y down) in window pixels.
+    pub fn uv_px(&self, uv: [f32; 2]) -> [f64; 2] {
+        let scale = f64::from(self.context.pixels_per_point());
+        let p =
+            self.scene.min + egui::vec2(uv[0] * self.scene.width(), uv[1] * self.scene.height());
+        [f64::from(p.x) * scale, f64::from(p.y) * scale]
+    }
+    /// Viewport centre in window pixels.
+    pub fn scene_centre_px(&self) -> [f64; 2] {
+        let scale = f64::from(self.context.pixels_per_point());
+        let c = self.scene.center();
+        [f64::from(c.x) * scale, f64::from(c.y) * scale]
     }
     /// Like `viewport_uv`, also outside the viewport (selection box ends).
     pub fn viewport_uv_unclamped(&self, x: f64, y: f64) -> Option<[f32; 2]> {
@@ -2441,6 +2524,9 @@ impl ViewerUi {
                     self.lamp_hot=None;
                 }
                 self.pointer_on_gizmo |= self.lamp_hot.is_some();
+                if mode==Mode::Basic || free {
+                    self.freeze_frame(root);
+                }
                 // Owner 2026-12-09: the status line at the top of the viewport.
                 self.status_line(&context,basic,loading,width,&mut actions);
                 if basic {
@@ -2470,7 +2556,15 @@ impl ViewerUi {
                 } else {
                     if let Some(view)=compare.as_ref() {
                         self.viewport_labels(root,view);
+                        self.chosen_ring(root,view);
                         self.comparison_curtain(&context,view,width);
+                    }
+                    // Owner 2026-12-16: «Свободный» chooses a model among
+                    // others and drags it by the gizmo — the freeze too.
+                    if free {
+                        self.freeze_area(&context);
+                    } else {
+                        self.bottom_left_rect=egui::Rect::NOTHING;
                     }
                     self.strip_rect=egui::Rect::NOTHING;
                     self.corner_rect=egui::Rect::NOTHING;
@@ -2895,6 +2989,7 @@ mod tests {
             same_height: false,
             highlight: false,
             stats: Vec::new(),
+            chosen_ring: Vec::new(),
         };
         view.slots[0] = Some(crate::compare::SlotView {
             name: "Basic.glb".into(),
@@ -3615,6 +3710,27 @@ FORMAT=32-bit_rle_rgbe
             size,
         );
         assert_eq!(ui.carousels[1].index, 1);
+    }
+    /// Owner 2026-12-16: the selection freeze sits right of the lamp and
+    /// toggles; the gizmo size presets land in the range.
+    #[test]
+    fn the_freeze_button_sits_beside_the_lamp_and_toggles() {
+        let asset = fixture("Pbr_Factors.glb");
+        let mut ui = ViewerUi::default();
+        let size = (1600., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let lamp = ui.lamp_button_rect;
+        let freeze = ui.freeze_button_rect;
+        assert!(freeze.is_positive());
+        assert!(freeze.left() >= lamp.right() && freeze.left() - lamp.right() < 20.);
+        assert!((freeze.center().y - lamp.center().y).abs() < 4.);
+        assert!(!ui.selection_frozen);
+        click(&mut ui, Some(&asset), freeze, size);
+        assert!(ui.selection_frozen);
+        warm(&mut ui, Some(&asset), size);
+        click(&mut ui, Some(&asset), freeze, size);
+        assert!(!ui.selection_frozen);
+        assert_eq!(ui.gizmo_size, 1.);
     }
     /// Owner 13.12: the lamp button in the Basic bar shows or hides the
     /// lamp's icon; a right click opens every lamp setting.

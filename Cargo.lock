@@ -12,16 +12,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ad-agent"
+version = "2.22.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "ad-analysis"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
  "ad-document",
+ "glam",
  "robust",
+ "serde_json",
 ]
 
 [[package]]
 name = "ad-card"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
  "ad-analysis",
  "ad-document",
@@ -31,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "ad-commands"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
  "ad-analysis",
  "ad-document",
@@ -40,8 +49,9 @@ dependencies = [
 
 [[package]]
 name = "ad-desktop"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
+ "ad-agent",
  "ad-analysis",
  "ad-card",
  "ad-commands",
@@ -64,14 +74,14 @@ dependencies = [
 
 [[package]]
 name = "ad-document"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
  "glam",
 ]
 
 [[package]]
 name = "ad-formats"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
  "ad-document",
  "glam",
@@ -83,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "ad-heal"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
  "ad-analysis",
  "ad-commands",
@@ -95,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "ad-render-vulkan"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
  "ad-document",
  "ash",
@@ -108,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "ad-storage"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
  "ad-document",
  "ad-formats",
@@ -117,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "ad-update"
-version = "2.21.0"
+version = "2.22.0"
 dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",

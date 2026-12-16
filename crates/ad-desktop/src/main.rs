@@ -12,6 +12,10 @@ macro_rules! eprintln {
 }
 
 mod accent;
+mod agent;
+mod agent_edits;
+mod agent_pipe;
+mod bone_map_ui;
 mod camera;
 mod card_export;
 mod compare;
@@ -22,6 +26,7 @@ mod edits;
 mod finding_focus;
 mod flyout;
 mod gizmo_paint;
+mod handoff;
 mod helpers;
 mod hint;
 mod history;
@@ -35,6 +40,7 @@ mod log;
 mod measure;
 mod model_gizmo;
 mod model_info;
+mod motion_ui;
 mod native;
 mod picking;
 mod queue;
@@ -181,6 +187,54 @@ struct App {
     /// removes) and the selection box started on empty space.
     press_mods: input::Mods,
     marquee: Option<Marquee>,
+    /// Owner 2026-12-16: the model the selection was frozen on; another
+    /// model shown (a new file, another Compare model) lifts the freeze.
+    frozen_on: Option<ad_document::DocumentId>,
+    /// --smoke-freeze: checks the selection freeze once a model is shown.
+    smoke_freeze: bool,
+    /// ADR-0085: the agent channel (only while «Канал агентов» is on).
+    agent: Option<agent_pipe::Channel>,
+    agent_registry: std::sync::Arc<ad_agent::tools::Registry>,
+    /// The endpoint file this run wrote (removed when the channel closes).
+    agent_endpoint: Option<PathBuf>,
+    /// The connected agent: connection number and name.
+    agent_conn: Option<(u64, String)>,
+    /// Scans an agent started: connection, task id, level.
+    agent_tasks: Vec<(u64, String, scan::Level)>,
+    agent_task_seq: u64,
+    /// --smoke-agent: a client in this process talks to the channel.
+    smoke_agent: Option<std::thread::JoinHandle<Result<String, String>>>,
+    smoke_agent_wanted: bool,
+    /// ADR-0085 edits: who the next published step is written for in the
+    /// history (the owner unless an agent asked for it).
+    edit_actor: history::Actor,
+    /// Why the last requested edit ended without a preview or publication.
+    edit_note: Option<String>,
+    /// The last publication: the new revision, or why it was refused.
+    last_publish: Option<Result<u64, String>>,
+    /// The agent's edit waiting for its result (answered when it ends).
+    agent_edit: Option<agent_edits::Pending>,
+    /// The repair preview an agent prepared (and may apply).
+    agent_preview: Option<agent_edits::Preview>,
+    /// Answers of keyed agent edits: the same key applies once.
+    agent_keys: std::collections::VecDeque<(String, serde_json::Value)>,
+    /// The agent's queue run: connection, task id and the agent (its
+    /// steps are written for it in the history).
+    agent_queue: Option<(u64, String, history::Actor)>,
+    /// The last (document, revision) announced as `document/changed`.
+    agent_seen: Option<(u64, u64)>,
+    agent_preview_seq: u64,
+    /// The Surgeon handoff being written for an agent.
+    agent_handoff: Option<agent_edits::HandoffJob>,
+    /// ADR-0087: the (document, revision) the bone map was computed for.
+    bone_map_key: Option<(ad_document::DocumentId, u64)>,
+    /// ADR-0087 (7.2): the motion check in the background, its latest
+    /// result, an agent waiting for it, and the smoke step.
+    motions: motion_ui::Motions,
+    motion: Option<std::sync::Arc<ad_analysis::motion::MotionReport>>,
+    motion_running: bool,
+    agent_motion: Option<(u64, String)>,
+    smoke_motion: u8,
     smoke_select: bool,
     /// --camera-view: applied once a model is shown.
     initial_view: Option<camera::View>,
@@ -326,6 +380,11 @@ struct App {
     /// Owner 2026-12-01: the last click that hit a Compare model; a second
     /// hit on the same model, soon and near it, opens it in Basic (R11).
     compare_last_click: Option<CompareClick>,
+    /// Owner 2026-12-16: the last click on empty space in Rig or Animation
+    /// (time, pointer); a second one soon after clears the joint selection.
+    pose_empty_click: Option<(Instant, f64, f64)>,
+    /// When a wheel sizing over the gizmo's centre is published.
+    scale_wheel_until: Option<Instant>,
     /// R5: the curtain table's statistics, kept per model state.
     stats_cache: std::cell::RefCell<compare::StatsCache>,
     /// R3: the measurement's result once it ended (None: no measurement).
@@ -351,6 +410,10 @@ struct App {
     /// ADR-0076 P9.6: scale changes seen (a monitor of another scale).
     scale_changes: u32,
     modes_smoke: Option<u8>,
+    /// --smoke-pose (owner 2026-12-16): picking in Animation, also after
+    /// Basic and back; the double click that clears it; the gizmo key.
+    smoke_pose: bool,
+    pose_smoke: Option<(u8, u64)>,
     /// ADR-0076 P9.2 smoke: a main-thread panic after the first frames.
     smoke_crash: bool,
     /// ADR-0076 P9.2: this run's marker; ended on a normal exit.
@@ -422,6 +485,9 @@ fn opens_in_basic(
 /// Owner 2026-12-01: two clicks on the same Compare model within this time
 /// open it in Basic (the usual Windows double-click time).
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// Owner 2026-12-16: the gizmo's wheel sizing is one edit once the wheel
+/// has rested this long.
+const SCALE_WHEEL_REST: Duration = Duration::from_millis(450);
 /// ADR-0071 (R11): the second click of a double click lands this near the
 /// first (logical points; scaled by the window's DPI).
 const DOUBLE_CLICK_DISTANCE: f64 = 8.;
@@ -484,6 +550,7 @@ impl App {
             self.measure_status = Some(m.abort("closed before the measurement ended"));
         }
         self.save_view_settings(true);
+        self.close_agent_channel("AD закрывается");
         // ADR-0076 P9.2: a normal exit — the marker goes; P9.3: the copy of
         // unsaved edits too (closing passed the unsaved question), but not
         // when the program stops on an error.
@@ -590,6 +657,9 @@ impl App {
             }
             if self.smoke_modes && self.error.is_none() && self.modes_smoke != Some(4) {
                 self.error = Some("Mode smoke did not complete".into());
+            }
+            if self.smoke_pose && self.error.is_none() && self.pose_smoke.is_none_or(|s| s.0 != 4) {
+                self.error = Some("Pose pick smoke did not complete".into());
             }
             if self.smoke.is_some() && self.error.is_none() {
                 if !self.saw_resize
@@ -1022,6 +1092,19 @@ impl App {
     /// The interface view of Compare with each model's clips.
     fn compare_view(&self) -> compare::View {
         let mut view = self.compare.view();
+        if view.submode == compare::SubMode::Lineup
+            && let Some(shown) = view.shown
+            && let Some((_, _, placed, _, _)) = self
+                .compare_layout_with(false)
+                .into_iter()
+                .find(|m| m.0 == shown)
+        {
+            let (w, h) = self.last_view;
+            view.chosen_ring = compare::floor_ring(placed)
+                .into_iter()
+                .map(|p| self.camera.project(p, w, h))
+                .collect();
+        }
         // ADR-0068 step 7: the table only when its curtain is open.
         if self.ui.curtain_open() {
             let mut cache = self.stats_cache.borrow_mut();
@@ -1402,6 +1485,16 @@ impl App {
             let hit = self.compare_pick(x, y);
             (hit, hit)
         };
+        // Owner 2026-12-16: a frozen selection keeps the chosen model; a
+        // click (or double click) on another one does nothing.
+        if let Some(slot) = slot
+            && self.compare.shown != Some(slot)
+            && self.selection_frozen_notice()
+        {
+            eprintln!("compare_click_frozen slot={slot}");
+            self.compare_last_click = None;
+            return;
+        }
         // Owner 2026-12-01: a double click on a model opens it in Basic:
         // the same model hit twice, soon, and near the first click.
         let now = Instant::now();
@@ -1576,9 +1669,15 @@ impl App {
             let drag = [nx * width as f32, ny * height as f32];
             match handle {
                 model_gizmo::Handle::Plane(2) => {
-                    if let Some(g) =
-                        model_gizmo::screen(&self.camera, bounds, None, None, width, height)
-                    {
+                    if let Some(g) = model_gizmo::screen(
+                        &self.camera,
+                        bounds,
+                        None,
+                        None,
+                        width,
+                        height,
+                        self.ui.gizmo_size,
+                    ) {
                         let axis_px = |axis: usize| {
                             g.ends[axis].map(|end| {
                                 [
@@ -1588,7 +1687,7 @@ impl App {
                             })
                         };
                         if let (Some(u_px), Some(v_px)) = (axis_px(0), axis_px(2)) {
-                            let len = model_gizmo::handle_length(bounds);
+                            let len = model_gizmo::handle_length(bounds, self.ui.gizmo_size);
                             model_gizmo::drag_plane(delta, 2, len, drag, u_px, v_px);
                         }
                     }
@@ -1610,7 +1709,19 @@ impl App {
             let eye = glam::Vec3::from_array(self.camera.eye(width, height)) - origin;
             model_gizmo::drag_ring(delta, 1, step, glam::Vec3::Y.dot(eye.normalize_or_zero()));
         }
-        if actions.model_drag_end {
+        let wheel_done = actions.scale_wheel.is_none()
+            && self.scale_wheel_until.is_some_and(|t| Instant::now() >= t);
+        if let Some(steps) = actions.scale_wheel {
+            let delta = self
+                .free_preview
+                .get_or_insert_with(|| model_gizmo::Delta::new(model_gizmo::pivot(bounds)));
+            model_gizmo::wheel_scale(delta, ad_document::Placement::IDENTITY, steps);
+            self.scale_wheel_until = Some(Instant::now() + SCALE_WHEEL_REST);
+        }
+        if wheel_done {
+            self.scale_wheel_until = None;
+        }
+        if actions.model_drag_end || wheel_done {
             self.finish_free_drag();
         }
     }
@@ -1650,11 +1761,15 @@ impl App {
             }
         }
     }
-    /// «Вьюпорты»: a viewport per model for this frame (window pixels).
+    /// «Вьюпорты»: a viewport per model for this frame (window pixels), with
+    /// the model's placed bounds (its shadow is fitted later in the frame).
     fn compare_viewports(
         &mut self,
         scene: Option<ad_render_vulkan::ui::ViewportRect>,
-    ) -> Vec<ad_render_vulkan::renderer::CompareViewport> {
+    ) -> Vec<(
+        ad_render_vulkan::renderer::CompareViewport,
+        ad_document::Bounds,
+    )> {
         self.compare_cells.clear();
         let Some(scene) = scene.filter(|_| self.in_viewports()) else {
             return Vec::new();
@@ -1681,19 +1796,23 @@ impl App {
             };
             let camera = &self.compare_cameras[slot];
             let view_projection = camera.matrix(rect.width, rect.height);
-            viewports.push(ad_render_vulkan::renderer::CompareViewport {
-                rect,
-                document,
-                view_projection,
-                inverse_view_projection: glam::Mat4::from_cols_array_2d(&view_projection)
-                    .inverse()
-                    .to_cols_array_2d(),
-                eye: camera.eye(rect.width, rect.height),
-                grid: self.ui.floor.and_then(|theme| {
-                    ad_render_vulkan::grid::grid_for_bounds(bounds.min, bounds.max)
-                        .map(|grid| ad_render_vulkan::grid::GridSettings { theme, ..grid })
-                }),
-            });
+            viewports.push((
+                ad_render_vulkan::renderer::CompareViewport {
+                    rect,
+                    document,
+                    view_projection,
+                    inverse_view_projection: glam::Mat4::from_cols_array_2d(&view_projection)
+                        .inverse()
+                        .to_cols_array_2d(),
+                    eye: camera.eye(rect.width, rect.height),
+                    grid: self.ui.floor.and_then(|theme| {
+                        ad_render_vulkan::grid::grid_for_bounds(bounds.min, bounds.max)
+                            .map(|grid| ad_render_vulkan::grid::GridSettings { theme, ..grid })
+                    }),
+                    shadow: None,
+                },
+                bounds,
+            ));
         }
         viewports
     }
@@ -2082,13 +2201,19 @@ impl App {
                     .renderer
                     .as_ref()
                     .map_or(0, Renderer::compare_viewports);
+                // ADR-0084: with a lit lamp every viewport casts its own shadow.
+                let tiles = self.renderer.as_ref().map_or(0, Renderer::shadow_tiles);
+                let lit = self.ui.shadows && self.ui.lighting.enabled;
                 eprintln!(
-                    "compare_smoke viewports={viewports} cells={} sync={}",
+                    "compare_smoke viewports={viewports} cells={} sync={} shadows={lit} shadow_tiles={tiles}",
                     self.compare_cells.len(),
                     self.compare.sync_cameras
                 );
                 if viewports != self.compare.count() {
                     return Err("Compare smoke: not one viewport per model".into());
+                }
+                if lit && tiles != viewports {
+                    return Err("Compare smoke: a viewport has no shadow of its own".into());
                 }
                 self.compare_submode = Some(compare::SubMode::Free);
                 self.compare_smoke = Some(10);
@@ -2696,6 +2821,7 @@ impl App {
         if matches!(kind, EditKind::Animation(..)) {
             self.playback.pause_for_edit();
         } else if !allowed && let Err(error) = asset.document().require_editable() {
+            self.edit_note = Some(error.to_string());
             self.ui.set_status(error.to_string(), false);
             return false;
         }
@@ -2793,6 +2919,8 @@ impl App {
                     "edit_no_change mesh={} triangles={} vertices={}",
                     preview.mesh.0, preview.before_triangles, preview.before_vertices
                 );
+                self.edit_note =
+                    Some("nothing to repair: the defect is not in the primitive".into());
                 self.ui.set_status(
                     "Исправлять нечего: дефект в примитиве не найден; модель не изменена",
                     false,
@@ -2802,6 +2930,7 @@ impl App {
             Ok(EditOutcome::Candidate(candidate)) => *candidate,
             Err(error) => {
                 eprintln!("edit_failed code={:?}", error.code);
+                self.edit_note = Some(error.to_string());
                 if self.smoke_edit {
                     return Err(error.into());
                 }
@@ -2953,8 +3082,12 @@ impl App {
                     left: rule.and_then(|k| report.map(|r| edits::findings_in_mesh(r, mesh, k))),
                     complete: report.is_some_and(|r| r.is_complete()),
                     revision: tag.revision,
-                    actor: history::Actor::Owner,
+                    actor: match (&self.agent_queue, queued) {
+                        (Some(q), true) => q.2.clone(),
+                        _ => self.edit_actor.clone(),
+                    },
                 };
+                self.last_publish = Some(Ok(tag.revision));
                 if let Some(q) = self.queue.as_mut().filter(|q| q.current.is_some()) {
                     q.completed();
                 }
@@ -2965,6 +3098,7 @@ impl App {
                     && matches!(error, PublishError::Stale | PublishError::Busy) =>
             {
                 eprintln!("edit_refused kind={} reason={error:?}", edit_name(&kind));
+                self.last_publish = Some(Err(error.to_string()));
                 self.ui.set_status(
                     format!("Правка не применена: {error}. Повторите предпросмотр."),
                     true,
@@ -2979,6 +3113,7 @@ impl App {
                     "edit_refused kind={} reason={error:?} revision={revision}",
                     edit_name(&kind)
                 );
+                self.last_publish = Some(Err(error.to_string()));
                 if queued {
                     queue_failure = Some(format!("шаг не применён: {error}"));
                 }
@@ -3067,7 +3202,11 @@ impl App {
             };
             let mut delta = model_gizmo::Delta::new(model_gizmo::pivot(bounds));
             delta.factor = 1.5;
-            delta.offset = [model_gizmo::handle_length(bounds), 0., 0.];
+            delta.offset = [
+                model_gizmo::handle_length(bounds, self.ui.gizmo_size),
+                0.,
+                0.,
+            ];
             // A quarter turn about Y keeps the placed bounds exact below.
             delta.turned = std::f32::consts::FRAC_PI_2;
             delta.rotation = glam::Quat::from_rotation_y(delta.turned).to_array();
@@ -4096,8 +4235,7 @@ impl App {
         }
         // ADR-0075: object tools belong to Basic, playback to Animation.
         let mode = self.ui.mode();
-        if (matches!(action, A::Grab | A::DeleteObject | A::ToggleModelGizmo)
-            && mode != viewer_ui::Mode::Basic)
+        if (matches!(action, A::Grab | A::DeleteObject) && mode != viewer_ui::Mode::Basic)
             || (matches!(action, A::TogglePlayback | A::FrameBack | A::FrameForward)
                 && mode != viewer_ui::Mode::Animation)
         {
@@ -4108,6 +4246,14 @@ impl App {
             A::ModeRig => self.set_mode(viewer_ui::Mode::Rig),
             A::ModeAnimation => self.set_mode(viewer_ui::Mode::Animation),
             A::ModeCompare => self.set_mode(viewer_ui::Mode::Compare),
+            // Owner 2026-12-16: where the snowflake button is (Basic, Compare).
+            A::ToggleFreeze
+                if matches!(mode, viewer_ui::Mode::Basic | viewer_ui::Mode::Compare) =>
+            {
+                self.ui.toggle_freeze();
+                eprintln!("selection_frozen on={} key=true", self.ui.selection_frozen);
+            }
+            A::ToggleFreeze => {}
             A::ToggleCompare => self.compare_toggle = true,
             A::ToggleHighlight => {
                 if self.parked.is_some() {
@@ -4136,7 +4282,25 @@ impl App {
             A::ToggleAxes => self.ui.show_axes = !self.ui.show_axes,
             A::ToggleBounds => self.ui.show_bounds = !self.ui.show_bounds,
             A::ToggleLampIcon => self.ui.lamp_icon = !self.ui.lamp_icon,
-            A::ToggleModelGizmo => self.ui.model_gizmo_on = !self.ui.model_gizmo_on,
+            // Owner 2026-12-16: the same key hides the joint gizmo in Rig
+            // and Animation.
+            A::ToggleModelGizmo
+                if matches!(mode, viewer_ui::Mode::Rig | viewer_ui::Mode::Animation) =>
+            {
+                self.ui.joint_gizmo_on = !self.ui.joint_gizmo_on;
+                self.ui.set_status(
+                    if self.ui.joint_gizmo_on {
+                        "Гизмо сустава показано"
+                    } else {
+                        "Гизмо сустава скрыто"
+                    },
+                    false,
+                );
+            }
+            A::ToggleModelGizmo if mode == viewer_ui::Mode::Basic => {
+                self.ui.model_gizmo_on = !self.ui.model_gizmo_on
+            }
+            A::ToggleModelGizmo => {}
             A::ToggleOutline => self.ui.outline_on = !self.ui.outline_on,
             A::DeleteObject => self.delete_selected(),
             // ADR-0075: Q hides the left block of the mode on screen.
@@ -4211,13 +4375,22 @@ impl App {
     /// rings 3 and 6 pixels around it, so small or far objects (a few
     /// pixels on screen) can still be clicked.
     fn pick_hit(&mut self, x: f64, y: f64) -> Option<(ad_document::NodeId, glam::Vec3)> {
+        // ADR-0075: objects are picked in Basic only (Rig and Animation pick
+        // joints through `pose_pick`).
+        if self.ui.work != viewer_ui::Mode::Basic {
+            return None;
+        }
+        self.pick_shown(x, y)
+    }
+    /// The node under the pointer as shown (a clip frame in Animation) and
+    /// the world point hit; nothing in Compare (ADR-0068).
+    fn pick_shown(&mut self, x: f64, y: f64) -> Option<(ad_document::NodeId, glam::Vec3)> {
         const RINGS: [f64; 3] = [0., 3., 6.];
-        // ADR-0068: nothing is selected in Compare; ADR-0075: objects are
-        // picked in Basic only.
-        if self.parked.is_some() || self.ui.work != viewer_ui::Mode::Basic {
+        if self.parked.is_some() {
             return None;
         }
         self.current.as_ref()?;
+        let moved = self.shown_moves();
         self.ui.viewport_uv(x, y)?;
         self.ensure_pick_cache();
         let asset = self.current.as_ref()?;
@@ -4225,6 +4398,20 @@ impl App {
         let (w, h) = self.last_view;
         let marks = ui_model::node_marks(asset.document(), &self.ui.tree);
         let snapshot = asset.snapshot();
+        // Owner 2026-12-16: a frozen selection — only the selected objects
+        // (with everything under them) can be hit.
+        let frozen =
+            (self.ui.selection_frozen && self.ui.work == viewer_ui::Mode::Basic).then(|| {
+                let mut allowed = vec![false; snapshot.draws.len()];
+                for node in self.ui.tree.all_selected() {
+                    for draw in self.subtree_draws(node) {
+                        if let Some(a) = allowed.get_mut(draw) {
+                            *a = true;
+                        }
+                    }
+                }
+                allowed
+            });
         for radius in RINGS {
             let steps = if radius == 0. { 1 } else { 8 };
             let mut best: Option<(usize, glam::Vec3, f32)> = None;
@@ -4237,11 +4424,23 @@ impl App {
                 let Some((origin, direction)) = picking::ray(&self.camera, uv, w, h) else {
                     continue;
                 };
-                if let Some((draw, t)) =
-                    picking::pick(snapshot, &cache.data, origin, direction, |i| {
+                if let Some((draw, t)) = picking::pick_moved(
+                    snapshot,
+                    &cache.data,
+                    origin,
+                    direction,
+                    |i| {
+                        // Skipped: hidden, or outside a frozen selection.
                         marks.get(snapshot.draws[i].node.0).is_some_and(|m| m.0)
-                    })
-                    && best.is_none_or(|b| t < b.2)
+                            || frozen
+                                .as_ref()
+                                .is_some_and(|f| f.get(i).copied() != Some(true))
+                    },
+                    |i| {
+                        let node = snapshot.draws[i].node.0;
+                        moved.as_ref()?.get(node).copied().flatten()
+                    },
+                ) && best.is_none_or(|b| t < b.2)
                 {
                     best = Some((draw, origin + direction * t, t));
                 }
@@ -4251,6 +4450,152 @@ impl App {
             }
         }
         None
+    }
+    /// Per node: how a rigid part stands in the Animation frame on screen
+    /// relative to the snapshot (rest), for picking what is seen; skinned
+    /// meshes and unmoved nodes give None. Nothing outside Animation.
+    fn shown_moves(&self) -> Option<Vec<Option<glam::Mat4>>> {
+        if self.ui.mode() != viewer_ui::Mode::Animation {
+            return None;
+        }
+        let pose = self.playback.shown_pose()?;
+        let document = self.current.as_ref()?.document();
+        let cancel = ad_document::Cancellation::default();
+        let shown = document.view().node_worlds(Some(pose), &cancel).ok()?;
+        let rest = document.view().node_worlds(None, &cancel).ok()?;
+        let motion = document.motions();
+        Some(
+            shown
+                .iter()
+                .zip(&rest)
+                .enumerate()
+                .map(|(node, (shown, rest))| {
+                    if matches!(motion.get(node), Some(ad_document::Motion::Skinned)) {
+                        return None;
+                    }
+                    let shown = glam::Mat4::from_cols_array_2d(shown.as_ref()?);
+                    let rest = glam::Mat4::from_cols_array_2d(rest.as_ref()?);
+                    let moved = shown * rest.inverse();
+                    (moved.is_finite() && !moved.abs_diff_eq(glam::Mat4::IDENTITY, 1e-6))
+                        .then_some(moved)
+                })
+                .collect(),
+        )
+    }
+    /// Owner 2026-12-16: what a click on the model selects in Rig and
+    /// Animation — on a skinned mesh the nearest joint of its skin (at
+    /// rest), on a rigid part the part itself or the nearest node above it
+    /// the gizmo works on (Animation: keyed in the clip first; Rig: a skin
+    /// joint).
+    fn pose_pick(&mut self, x: f64, y: f64) -> Option<ad_document::NodeId> {
+        let (node, hit) = self.pick_shown(x, y)?;
+        let animation = self.ui.mode() == viewer_ui::Mode::Animation;
+        let clip = self.playback.controls.clip;
+        let parents = self.pick_cache.as_ref()?.parents.clone();
+        let document = self.current.as_ref()?.document();
+        let rig = document.rig();
+        let skin_joint = |n: ad_document::NodeId| {
+            rig.is_some_and(|rig| rig.skins.iter().any(|s| s.joints.contains(&n)))
+        };
+        let skin = rig.and_then(|rig| rig.node_skin(node));
+        if let Some(skin) = skin {
+            let rest = document
+                .view()
+                .node_worlds(None, &ad_document::Cancellation::default())
+                .ok()?;
+            return skin
+                .joints
+                .iter()
+                .filter(|j| !animation || document.can_animate_node(**j))
+                .filter_map(|j| {
+                    let m = (*rest.get(j.0)?)?;
+                    let at = glam::Vec3::new(m[3][0], m[3][1], m[3][2]);
+                    Some((*j, at.distance_squared(hit)))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(joint, _)| joint);
+        }
+        let keyed: Vec<bool> = match clip.and_then(|c| document.animation_clips().get(c)) {
+            Some(active) if animation => {
+                let mut keyed = vec![false; document.nodes().len()];
+                for track in active.tracks() {
+                    if let Some(k) = keyed.get_mut(track.node().0) {
+                        *k = true;
+                    }
+                }
+                keyed
+            }
+            _ => Vec::new(),
+        };
+        let chain: Vec<ad_document::NodeId> =
+            std::iter::successors(Some(node.0), |n| parents.get(*n).copied().flatten())
+                .take(parents.len() + 1)
+                .map(ad_document::NodeId)
+                .collect();
+        if animation {
+            chain
+                .iter()
+                .copied()
+                .find(|n| keyed.get(n.0).copied().unwrap_or(false) && document.can_animate_node(*n))
+                .or_else(|| {
+                    chain
+                        .iter()
+                        .copied()
+                        .find(|n| document.can_animate_node(*n))
+                })
+        } else {
+            chain.into_iter().find(|n| skin_joint(*n))
+        }
+    }
+    /// A plain click in Rig or Animation: the joint or part under the
+    /// pointer becomes the gizmo's; a double click on empty space clears it
+    /// (owner 2026-12-16) and the gizmo goes away.
+    fn pose_click(&mut self, x: f64, y: f64) {
+        let picked = self.pose_pick(x, y);
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        let document = asset.document();
+        let id = document.id().0;
+        let joint = viewer_ui::skeleton_ui::joint_id(id);
+        let animation_node = viewer_ui::skeleton_ui::animation_node_id(id);
+        if let Some(node) = picked {
+            self.pose_empty_click = None;
+            let animatable = document.can_animate_node(node) && !self.playback.controls.playing;
+            let name = document
+                .nodes()
+                .get(node.0)
+                .map_or_else(String::new, |n| n.name.clone());
+            self.ui.context.data_mut(|d| {
+                d.insert_temp(joint, node);
+                if animatable {
+                    d.insert_temp(animation_node, node);
+                }
+            });
+            if animatable {
+                self.playback.preview_live(None);
+            }
+            eprintln!("pose_pick node={} animatable={animatable}", node.0);
+            self.ui.set_status(format!("Выбран узел: {name}"), false);
+            return;
+        }
+        let now = Instant::now();
+        let near = DOUBLE_CLICK_DISTANCE * f64::from(self.ui.context.pixels_per_point());
+        let double = self
+            .pose_empty_click
+            .is_some_and(|(at, px, py)| now - at <= DOUBLE_CLICK && (px - x).hypot(py - y) <= near);
+        if !double {
+            self.pose_empty_click = Some((now, x, y));
+            return;
+        }
+        self.pose_empty_click = None;
+        self.ui.context.data_mut(|d| {
+            d.remove::<ad_document::NodeId>(joint);
+            d.remove::<ad_document::NodeId>(animation_node);
+        });
+        self.playback.preview_live(None);
+        eprintln!("pose_selection_cleared");
+        self.ui.set_status("Выбор снят", false);
     }
     /// Left-button drag of an object: move it in the plane facing the camera
     /// through the grabbed point.
@@ -4373,6 +4718,443 @@ impl App {
         match name {
             Some(name) => self.ui.set_status(format!("Выбран объект: {name}"), false),
             None => eprintln!("selection_cleared"),
+        }
+    }
+    /// ADR-0085: opens or closes the channel by the owner's switch, takes
+    /// what the pipe thread reported and answers the agent's requests.
+    fn agent_tick(&mut self) {
+        if self.smoke_agent_wanted && self.current.is_some() && self.agent.is_none() {
+            self.ui.agents = agent::Switches {
+                channel: true,
+                scan: true,
+                edit: true,
+                handoff: true,
+            };
+        }
+        match (self.ui.agents.channel, self.agent.is_some()) {
+            (true, false) => self.open_agent_channel(),
+            (false, true) => self.close_agent_channel("канал выключен владельцем"),
+            _ => {}
+        }
+        let Some(channel) = self.agent.as_ref() else {
+            return;
+        };
+        let events = channel.poll();
+        let mut failed = None;
+        for event in events {
+            match event {
+                agent_pipe::Event::Connected {
+                    conn,
+                    client,
+                    version,
+                    pid,
+                } => {
+                    eprintln!(
+                        "agent_connected conn={conn} client={client:?} version={version:?} pid={pid}"
+                    );
+                    self.ui
+                        .set_status(format!("Агент подключился: {client}"), false);
+                    self.ui.agent_client = Some(client.clone());
+                    self.agent_conn = Some((conn, client));
+                }
+                agent_pipe::Event::Request { conn, id, request } => {
+                    // Edits that run in the background answer when they end.
+                    if let Some(reply) = self.agent_answer(conn, &id, request)
+                        && let Some(channel) = self.agent.as_ref()
+                    {
+                        channel.send(conn, ad_agent::session::answer(&id, reply));
+                    }
+                }
+                agent_pipe::Event::Closed { conn, reason } => {
+                    eprintln!("agent_disconnected conn={conn} reason={reason:?}");
+                    if self.agent_conn.as_ref().is_some_and(|c| c.0 == conn) {
+                        let name = self.agent_conn.take().map(|c| c.1).unwrap_or_default();
+                        self.ui.agent_client = None;
+                        self.ui
+                            .set_status(format!("Агент отключился: {name}"), false);
+                    }
+                    self.agent_tasks.retain(|t| t.0 != conn);
+                }
+                agent_pipe::Event::Failed(error) => failed = Some(error),
+            }
+        }
+        if let Some(error) = failed {
+            eprintln!("agent_channel_failed error={error:?}");
+            self.ui.agents.channel = false;
+            self.close_agent_channel(&format!("сбой канала: {error}"));
+            self.ui
+                .set_status(format!("Канал агентов закрыт после сбоя: {error}"), true);
+        }
+        self.agent_finished_scans();
+        self.advance_agent_edits();
+        self.advance_agent_handoff();
+        self.announce_document_change();
+        self.advance_agent_smoke();
+    }
+    fn open_agent_channel(&mut self) {
+        let name = agent_pipe::pipe_name();
+        let session = std::process::id().to_string();
+        match agent_pipe::Channel::start(
+            name.clone(),
+            self.agent_registry.clone(),
+            env!("CARGO_PKG_VERSION").to_owned(),
+            session,
+        ) {
+            Ok(channel) => {
+                let started = history::now();
+                self.agent_endpoint = data_dir::root().map(|root| agent::endpoint_path(&root));
+                if let Some(path) = self.agent_endpoint.as_ref()
+                    && let Err(error) = agent::write_endpoint(
+                        path,
+                        &agent::endpoint(&name, env!("CARGO_PKG_VERSION"), started),
+                    )
+                {
+                    eprintln!(
+                        "agent_endpoint_failed path={} error={error}",
+                        path.display()
+                    );
+                }
+                eprintln!(
+                    "agent_channel_open pipe={name} tools={}",
+                    self.agent_registry.len()
+                );
+                self.ui.agent_note = format!("Канал открыт: {name}");
+                self.agent = Some(channel);
+            }
+            Err(error) => {
+                eprintln!("agent_channel_failed error={error:?}");
+                self.ui.agents.channel = false;
+                self.ui.agent_note = format!("Канал не открыт: {error}");
+                self.ui
+                    .set_status(format!("Канал агентов не открыт: {error}"), true);
+            }
+        }
+    }
+    fn close_agent_channel(&mut self, why: &str) {
+        let Some(channel) = self.agent.take() else {
+            return;
+        };
+        // Dropping the channel stops its thread and closes the pipe.
+        drop(channel);
+        if let Some(job) = self.agent_handoff.take() {
+            // The job stops at its next check; nobody waits for its folder.
+            job.cancel();
+        }
+        if let Some(path) = self.agent_endpoint.take() {
+            agent::remove_endpoint(&path);
+        }
+        self.agent_conn = None;
+        self.agent_tasks.clear();
+        self.ui.agent_client = None;
+        self.ui.agent_note = "Канал закрыт".into();
+        eprintln!("agent_channel_closed why={why:?}");
+    }
+    /// One request of connection `conn`, answered from the shown model.
+    fn agent_answer(
+        &mut self,
+        conn: u64,
+        id: &ad_agent::rpc::Id,
+        request: ad_agent::session::Request,
+    ) -> Option<Result<serde_json::Value, ad_agent::rpc::Error>> {
+        use ad_agent::rpc::{Code, Error};
+        let switches = self.ui.agents;
+        let call = match request {
+            ad_agent::session::Request::ListTools => {
+                return Some(Ok(self.agent_registry.list(|k| switches.allows(k))));
+            }
+            ad_agent::session::Request::Call(call) => call,
+        };
+        if !switches.allows(call.kind) {
+            let switch = agent::Switches::label(call.kind);
+            eprintln!("agent_refused tool={} switch={switch:?}", call.tool);
+            return Some(Err(Error::new(
+                Code::NotAllowed,
+                format!("the owner's switch «{switch}» is off"),
+            )
+            .with("switch", serde_json::json!(switch))));
+        }
+        if call.tool == "scan_run" {
+            return Some(self.agent_scan(conn, &call));
+        }
+        if call.tool == "motion_check" {
+            if self.motion_running {
+                return Some(Err(Error::new(
+                    Code::Busy,
+                    "a motion check is running; wait for its task/finished",
+                )));
+            }
+            if !self.start_motion_check() {
+                return Some(Err(Error::new(
+                    Code::NotFound,
+                    "the shown model has no clips",
+                )));
+            }
+            self.agent_task_seq += 1;
+            let task = format!("motion-{}", self.agent_task_seq);
+            self.agent_motion = Some((conn, task.clone()));
+            let snapshot = self
+                .current
+                .as_ref()
+                .map(|a| (a.document().id().0, a.document().revision()));
+            return Some(Ok(ad_agent::tools::envelope(
+                serde_json::json!({"task": task, "started": true, "next": "motion_findings after task/finished"}),
+                snapshot,
+                &call.warnings,
+                &[],
+            )));
+        }
+        if call.kind == ad_agent::tools::Kind::Edit {
+            return self.agent_edit_call(conn, id, call);
+        }
+        if call.tool == "surgeon_handoff" {
+            return Some(self.agent_handoff_start(conn, &call));
+        }
+        let models = self.agent_models();
+        let (path, dirty, read_only) = if self.parked.is_none() {
+            (self.working_path.as_deref(), self.is_dirty(), false)
+        } else {
+            let path = self
+                .compare
+                .shown
+                .and_then(|s| self.compare.slots.get(s)?.as_ref()?.path.as_deref());
+            (path, false, true)
+        };
+        let ctx = agent::Context {
+            motion: self.motion.as_deref(),
+            bone_map: self.ui.bone_map.as_deref(),
+            asset: self.current.as_ref(),
+            path,
+            dirty,
+            read_only,
+            scan: self.ui.scan.as_deref(),
+            scan_running: self.scan_running,
+            models,
+            history: self.history.as_ref(),
+            run: u64::from(std::process::id()),
+        };
+        Some(agent::answer(&call, &ctx))
+    }
+    /// `scan_run`: the same scan as the owner's buttons, in the background.
+    fn agent_scan(
+        &mut self,
+        conn: u64,
+        call: &ad_agent::tools::Call,
+    ) -> Result<serde_json::Value, ad_agent::rpc::Error> {
+        use ad_agent::rpc::{Code, Error};
+        let key = call
+            .arguments
+            .get("level")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("deep");
+        let level = agent::level_of(key)
+            .ok_or_else(|| Error::new(Code::InvalidParams, format!("no scan level {key:?}")))?;
+        let Some(asset) = self.current.as_ref() else {
+            return Err(Error::new(Code::UnknownDocument, "AD shows no model"));
+        };
+        let snapshot = (asset.document().id().0, asset.document().revision());
+        if let Some(running) = self.scan_running {
+            return Err(Error::new(
+                Code::Busy,
+                format!(
+                    "a {} scan is running; wait for it",
+                    agent::level_key(running)
+                ),
+            )
+            .with("running", serde_json::json!(agent::level_key(running))));
+        }
+        self.agent_task_seq += 1;
+        let task = format!("scan-{}", self.agent_task_seq);
+        let client = self
+            .agent_conn
+            .as_ref()
+            .map(|c| c.1.clone())
+            .unwrap_or_default();
+        eprintln!("agent_scan task={task} level={key} client={client:?}");
+        self.start_scan(level);
+        self.agent_tasks.push((conn, task.clone(), level));
+        Ok(ad_agent::tools::envelope(
+            serde_json::json!({"task": task, "level": key, "started": true}),
+            Some(snapshot),
+            &call.warnings,
+            &[],
+        ))
+    }
+    /// `task/finished` for the agent's scans once nothing runs any more.
+    fn agent_finished_scans(&mut self) {
+        if self.scan_running.is_some() || self.agent_tasks.is_empty() {
+            return;
+        }
+        let tasks = std::mem::take(&mut self.agent_tasks);
+        let Some(channel) = self.agent.as_ref() else {
+            return;
+        };
+        let current = self
+            .current
+            .as_ref()
+            .map(|a| (a.document().id(), a.document().revision()));
+        for (conn, task, level) in tasks {
+            let done = self
+                .ui
+                .scan
+                .as_deref()
+                .filter(|s| s.level == level && Some((s.document, s.revision)) == current);
+            let params = serde_json::json!({
+                "task": task,
+                "level": agent::level_key(level),
+                "ok": done.is_some(),
+                "document": current.map(|c| c.0.0),
+                "revision": current.map(|c| c.1),
+                "cards": done.map(|s| s.cards.len()),
+                "millis": done.map(|s| s.millis as u64),
+            });
+            eprintln!("agent_task_finished task={task} ok={}", done.is_some());
+            channel.send(conn, ad_agent::rpc::notification("task/finished", params));
+        }
+    }
+    /// The models open in AD for `model_list`.
+    fn agent_models(&self) -> Vec<agent::ModelEntry> {
+        let entry = |asset: &PreparedAsset, path: Option<&std::path::Path>, place, slot, shown| {
+            agent::ModelEntry {
+                document: asset.document().id().0,
+                revision: asset.document().revision(),
+                name: asset.document().name().to_owned(),
+                path: path.map(std::path::Path::to_path_buf),
+                place,
+                slot,
+                shown,
+            }
+        };
+        let mut models = Vec::new();
+        if self.parked.is_none() {
+            if let Some(asset) = self.current.as_ref() {
+                models.push(entry(
+                    asset,
+                    self.working_path.as_deref(),
+                    "basic",
+                    None,
+                    true,
+                ));
+            }
+            return models;
+        }
+        for slot in 0..self.compare.slots.len() {
+            if let (Some(asset), Some(e)) =
+                (self.slot_asset(slot), self.compare.slots[slot].as_ref())
+            {
+                let basic = self.compare.basic_slot() == Some(slot);
+                let path = if basic {
+                    self.parked.as_ref().and_then(|p| p.working_path.as_deref())
+                } else {
+                    e.path.as_deref()
+                };
+                models.push(entry(
+                    asset,
+                    path,
+                    if basic { "basic" } else { "compare" },
+                    Some(slot),
+                    self.compare.shown == Some(slot),
+                ));
+            }
+        }
+        models
+    }
+    /// --smoke-agent: once the channel is open, a client in this process
+    /// talks to it over the real pipe; the result is printed for the script.
+    fn advance_agent_smoke(&mut self) {
+        if self.smoke_agent_wanted && self.agent.is_some() && self.smoke_agent.is_none() {
+            let name = agent_pipe::pipe_name();
+            self.smoke_agent = Some(std::thread::spawn(move || agent_smoke_client(&name)));
+            return;
+        }
+        if self
+            .smoke_agent
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            self.smoke_agent_wanted = false;
+            let result = self.smoke_agent.take().map(|t| {
+                t.join()
+                    .unwrap_or_else(|_| Err("the client panicked".into()))
+            });
+            match result {
+                Some(Ok(line)) => eprintln!("agent_smoke {line} ok=true"),
+                Some(Err(error)) => eprintln!("agent_smoke error={error:?} ok=false"),
+                None => {}
+            }
+        }
+    }
+    /// Owner 2026-12-16: while the selection is frozen a click in the
+    /// viewport does not change it; says so in the status line.
+    fn selection_frozen_notice(&mut self) -> bool {
+        if self.ui.selection_frozen {
+            self.ui.set_status(
+                "Выбор заморожен: другие объекты не выбираются · снять — кнопка со снежинкой или S",
+                false,
+            );
+        }
+        self.ui.selection_frozen
+    }
+    /// --smoke-freeze: the object at the viewport centre is hit; frozen on
+    /// another object (or on nothing) it is not, and a click keeps the
+    /// selection. The smoke script requires `ok=true`.
+    fn freeze_smoke(&mut self) {
+        let [cx, cy] = self.ui.scene_centre_px();
+        let before = self.pick_at(cx, cy);
+        let node_count = self
+            .current
+            .as_ref()
+            .map_or(0, |a| a.document().nodes().len());
+        let centre_draws = before.map(|n| self.subtree_draws(n)).unwrap_or_default();
+        let other = (0..node_count).map(ad_document::NodeId).find(|&n| {
+            let draws = self.subtree_draws(n);
+            !draws.is_empty() && draws.iter().all(|d| !centre_draws.contains(d))
+        });
+        self.ui.tree.select_only(other);
+        self.ui.selection_frozen = true;
+        let after = self.pick_at(cx, cy);
+        let allowed = other.map(|n| self.subtree_draws(n)).unwrap_or_default();
+        let after_ok =
+            after.is_none_or(|n| self.subtree_draws(n).iter().all(|d| allowed.contains(d)));
+        // The release path of a plain click while frozen.
+        let blocked = self.selection_frozen_notice();
+        let kept = self.ui.tree.all_selected() == other.into_iter().collect::<Vec<_>>();
+        self.ui.selection_frozen = false;
+        self.ui.tree.select_only(None);
+        let ok = before.is_some() && after_ok && blocked && kept;
+        eprintln!(
+            "freeze_smoke before={} other={} after={} kept={kept} ok={ok}",
+            before.map_or(-1, |n| n.0 as i64),
+            other.map_or(-1, |n| n.0 as i64),
+            after.map_or(-1, |n| n.0 as i64),
+        );
+    }
+    /// Owner 2026-12-16: the freeze holds while the same model is shown.
+    fn track_frozen_selection(&mut self) {
+        let shown = self.current.as_ref().map(|a| a.document().id());
+        if !self.ui.selection_frozen {
+            if self.frozen_on.take().is_some() {
+                eprintln!("selection_frozen on=false");
+            }
+            return;
+        }
+        match (self.frozen_on, shown) {
+            (None, Some(id)) => {
+                self.frozen_on = Some(id);
+                eprintln!(
+                    "selection_frozen on=true selected={}",
+                    self.ui.tree.all_selected().len()
+                );
+            }
+            (Some(was), Some(id)) if was == id => {}
+            _ => {
+                self.ui.selection_frozen = false;
+                self.frozen_on = None;
+                eprintln!("selection_frozen on=false reason=model_changed");
+                if shown.is_some() {
+                    self.ui
+                        .set_status("Заморозка выбора снята: показана другая модель", false);
+                }
+            }
         }
     }
     /// Draws of a node and all nodes under it.
@@ -4528,6 +5310,7 @@ impl App {
     /// edit. Nothing stays previewed and the gizmo follows the selection.
     fn reset_gizmo_state(&mut self) {
         self.model_preview = None;
+        self.scale_wheel_until = None;
         self.model_pending = false;
         self.model_turning = None;
         self.object_drag = None;
@@ -4775,6 +5558,9 @@ impl App {
     /// Shift + click adds the object under the pointer, Ctrl + click removes
     /// it; a click on empty space with a modifier changes nothing.
     fn modified_click(&mut self, x: f64, y: f64) {
+        if self.selection_frozen_notice() {
+            return;
+        }
         let Some(node) = self.pick_at(x, y) else {
             return;
         };
@@ -5050,6 +5836,102 @@ impl App {
         eprintln!("scan_started level={}", level.number());
         self.ui
             .set_status(format!("Сканирование «{}»…", level.label()), false);
+    }
+    /// ADR-0087 (7.2): checks every clip's motion in the background.
+    fn start_motion_check(&mut self) -> bool {
+        let Some(asset) = self
+            .current
+            .as_ref()
+            .filter(|a| !a.document().animation_clips().is_empty())
+        else {
+            self.ui
+                .set_status("Проверка движения: у модели нет клипов", true);
+            return false;
+        };
+        let bones = self.ui.bone_map.clone();
+        self.motion_running = true;
+        self.motions.request(motion_ui::MotionInput {
+            session: asset.session.clone(),
+            bones,
+        });
+        eprintln!(
+            "motion_started clips={}",
+            asset.document().animation_clips().len()
+        );
+        self.ui.set_status("Проверка движения…", false);
+        true
+    }
+    /// The finished motion check: kept if it is of the shown revision.
+    fn advance_motion(&mut self) {
+        if self.smoke_motion == 1 && self.current.is_some() {
+            self.smoke_motion = 2;
+            self.start_motion_check();
+        }
+        let Some(done) = self.motions.poll() else {
+            return;
+        };
+        if done.ticket != self.motions.ticket() {
+            return;
+        }
+        self.motion_running = false;
+        let summary = match done.result {
+            Ok(report) => {
+                let warnings = report
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity == ad_analysis::motion::Severity::Warning)
+                    .count();
+                eprintln!(
+                    "motion_done clips={} findings={} warnings={warnings} ms={} uncertainty={}",
+                    report.clips.len(),
+                    report.findings.len(),
+                    report.millis,
+                    report.uncertainty.len()
+                );
+                if self.smoke_motion == 2 {
+                    self.smoke_motion = 3;
+                    eprintln!(
+                        "motion_smoke clips={} findings={} height={:.3}",
+                        report.clips.len(),
+                        report.findings.len(),
+                        report.height
+                    );
+                }
+                self.ui.set_status(
+                    format!(
+                        "Проверка движения: клипов {}, замечаний {warnings}, сведений {} · {} мс",
+                        report.clips.len(),
+                        report.findings.len() - warnings,
+                        report.millis
+                    ),
+                    false,
+                );
+                let summary = serde_json::json!({
+                    "ok": true,
+                    "clips": report.clips.len(),
+                    "findings": report.findings.len(),
+                    "warnings": warnings,
+                    "document": report.document.0,
+                    "revision": report.revision,
+                    "millis": report.millis as u64,
+                });
+                self.motion = Some(std::sync::Arc::new(report));
+                summary
+            }
+            Err(error) => {
+                eprintln!("motion_failed error={error}");
+                self.ui
+                    .set_status(format!("Проверка движения не выполнена: {error}"), true);
+                serde_json::json!({"ok": false, "reason": error.to_string()})
+            }
+        };
+        if let Some((conn, task)) = self.agent_motion.take()
+            && let Some(channel) = self.agent.as_ref()
+        {
+            let mut params = summary;
+            params["task"] = serde_json::json!(task);
+            channel.send(conn, ad_agent::rpc::notification("task/finished", params));
+        }
     }
     /// ADR-0078: asks where to write the cards of the open model.
     fn choose_card_export(&mut self) {
@@ -5388,6 +6270,17 @@ impl App {
         }
         self.ui.scan = self.scan.clone();
         self.ui.scanning = self.scan_running;
+        self.ui.motion = self.motion.clone();
+        self.ui.motion_running = self.motion_running;
+        // ADR-0087: the bone map, once per shown revision.
+        let shown = self
+            .current
+            .as_ref()
+            .map(|a| (a.document().id(), a.document().revision()));
+        if self.bone_map_key != shown {
+            self.bone_map_key = shown;
+            self.ui.bone_map = self.current.as_ref().and_then(bone_map_ui::compute);
+        }
     }
     /// ADR-0082 (review A): every element of a finding on the model; the
     /// camera only turns to it.
@@ -5521,6 +6414,9 @@ impl App {
     /// P7 joint gizmo on the key editor's joint: Rigging tab, skeleton
     /// shown, a clip chosen and paused, a joint with TRS channels.
     fn joint_gizmo(&self, width: u32, height: u32) -> Option<joint_gizmo::JointGizmo> {
+        if !self.ui.joint_gizmo_on {
+            return None;
+        }
         let controls = self.playback.controls;
         if self.ui.mode() == viewer_ui::Mode::Rig {
             return self.rest_gizmo(width, height);
@@ -5935,6 +6831,137 @@ impl App {
         }
         Ok(())
     }
+    /// Window pixels of a node's draws (their middle) as shown now.
+    fn shown_node_px(&mut self, name: &str) -> Option<(f64, f64)> {
+        let node = self
+            .current
+            .as_ref()?
+            .document()
+            .nodes()
+            .iter()
+            .position(|n| n.name == name)
+            .map(ad_document::NodeId)?;
+        self.ensure_pick_cache();
+        let moved = self.shown_moves();
+        let draws = self.subtree_draws(node);
+        let cache = self.pick_cache.as_ref()?;
+        let (lo, hi) = *cache.data.bounds.get(*draws.first()?)?;
+        let mut centre = (lo + hi) * 0.5;
+        if let Some(m) = moved
+            .as_ref()
+            .and_then(|m| m.get(node.0).copied().flatten())
+        {
+            centre = m.transform_point3(centre);
+        }
+        let (w, h) = self.last_view;
+        let uv = self.camera.project(centre.to_array(), w, h)?;
+        let [x, y] = self.ui.uv_px(uv);
+        Some((x, y))
+    }
+    fn pose_node(&self) -> Option<ad_document::NodeId> {
+        let id = self.current.as_ref()?.document().id().0;
+        self.ui.context.data(|d| {
+            d.get_temp::<ad_document::NodeId>(viewer_ui::skeleton_ui::animation_node_id(id))
+        })
+    }
+    fn node_named(&self, node: Option<ad_document::NodeId>) -> String {
+        node.and_then(|n| {
+            Some(
+                self.current
+                    .as_ref()?
+                    .document()
+                    .nodes()
+                    .get(n.0)?
+                    .name
+                    .clone(),
+            )
+        })
+        .unwrap_or_else(|| "-".into())
+    }
+    /// --smoke-pose on Deforming_Objects.glb (a skinned mesh and keyed
+    /// rigid parts «Spinner» and «Blink»).
+    fn advance_pose_smoke(&mut self) -> GpuResult<()> {
+        if !self.smoke_pose
+            || self.parked.is_some()
+            || self.pose_smoke.is_some_and(|s| s.0 == 4)
+            || self.editing
+            || self.renderer.as_ref().is_none_or(|r| r.mesh_frames < 10)
+            || self.current.is_none()
+            || self.last_view.0 == 0
+        {
+            return Ok(());
+        }
+        let frames = self.renderer.as_ref().map_or(0, |r| r.mesh_frames);
+        let posed = self.playback.shown_pose().is_some() && self.playback.is_idle();
+        let (stage, since) = self.pose_smoke.unwrap_or((0, frames));
+        let waited = frames >= since + 5;
+        let (w, h) = self.last_view;
+        match self.pose_smoke {
+            None => {
+                self.set_mode(viewer_ui::Mode::Animation);
+                if self.playback.controls.clip.is_none() {
+                    self.toggle_playback();
+                }
+                self.pose_smoke = Some((0, frames));
+            }
+            Some((0, _)) if waited && self.playback.controls.playing => {
+                self.toggle_playback();
+                self.pose_smoke = Some((0, frames));
+            }
+            Some((0, _)) if waited && posed => {
+                let Some((x, y)) = self.shown_node_px("Spinner") else {
+                    return Err("Pose smoke: Spinner not on screen".into());
+                };
+                self.pose_click(x, y);
+                let spinner = self.pose_node();
+                let gizmo = self.joint_gizmo(w, h).is_some();
+                eprintln!(
+                    "pose_smoke first={} gizmo={gizmo}",
+                    self.node_named(spinner)
+                );
+                self.set_mode(viewer_ui::Mode::Basic);
+                self.set_mode(viewer_ui::Mode::Animation);
+                self.pose_smoke = Some((1, frames));
+            }
+            Some((1, _)) if waited && posed => {
+                let Some((x, y)) = self.shown_node_px("Blink") else {
+                    return Err("Pose smoke: Blink not on screen".into());
+                };
+                self.pose_click(x, y);
+                let after = self.node_named(self.pose_node());
+                // Two clicks on empty space (a viewport corner) clear it.
+                let [cx, cy] = self.ui.uv_px([0.02, 0.97]);
+                self.pose_click(cx, cy);
+                self.pose_click(cx, cy);
+                let cleared = self.pose_node().is_none() && self.joint_gizmo(w, h).is_none();
+                eprintln!("pose_smoke after_modes={after} cleared={cleared}");
+                self.pose_smoke = Some((2, frames));
+            }
+            Some((2, _)) if waited => {
+                // The key editor ran meanwhile and did not choose a node.
+                let stays = self.pose_node().is_none();
+                let skinned = self.shown_node_px("Skinned");
+                if let Some((x, y)) = skinned {
+                    self.pose_click(x, y);
+                }
+                let joint = self.node_named(self.pose_node());
+                let shown = self.joint_gizmo(w, h).is_some();
+                self.run_command(input::Action::ToggleModelGizmo);
+                let hidden = self.joint_gizmo(w, h).is_none() && !self.ui.joint_gizmo_on;
+                self.run_command(input::Action::ToggleModelGizmo);
+                eprintln!(
+                    "pose_smoke stays_cleared={stays} skinned_joint={joint} gizmo_shown={shown} key_hides={hidden}"
+                );
+                self.pose_smoke = Some((3, frames));
+            }
+            Some((3, _)) => {
+                let _ = stage;
+                self.pose_smoke = Some((4, frames));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     fn advance_morph_smoke(&mut self) -> GpuResult<()> {
         if !self.smoke_morph
             || self.parked.is_some()
@@ -6004,6 +7031,31 @@ impl App {
         } else {
             asset.document().placement()
         };
+        // Owner 2026-12-16: the wheel over the centre square and the
+        // «Размер» slider size what the gizmo works on; the wheel's change
+        // is published once it rests.
+        let wheel_done = actions.scale_wheel.is_none()
+            && self.scale_wheel_until.is_some_and(|t| Instant::now() >= t);
+        if !self.model_pending {
+            let delta =
+                (actions.scale_wheel.is_some() || actions.scale_preview.is_some()).then(|| {
+                    self.model_preview
+                        .get_or_insert_with(|| model_gizmo::Delta::new(model_gizmo::pivot(bounds)))
+                });
+            if let Some(delta) = delta {
+                if let Some(steps) = actions.scale_wheel {
+                    model_gizmo::wheel_scale(delta, current, steps);
+                    self.scale_wheel_until = Some(Instant::now() + SCALE_WHEEL_REST);
+                }
+                if let Some(factor) = actions.scale_preview {
+                    model_gizmo::set_scale(delta, current, factor);
+                }
+            }
+        }
+        if wheel_done {
+            self.scale_wheel_until = None;
+        }
+        let drag_end = actions.model_drag_end || wheel_done;
         if let Some((handle, [nx, ny])) = actions.model_drag
             && !self.model_pending
         {
@@ -6015,9 +7067,15 @@ impl App {
                 // Knobs turn through `model_ring_drag` (by angle).
                 model_gizmo::Handle::Rotate(_) => {}
                 model_gizmo::Handle::Plane(plane) => {
-                    if let Some(g) =
-                        model_gizmo::screen(&self.camera, bounds, None, None, width, height)
-                    {
+                    if let Some(g) = model_gizmo::screen(
+                        &self.camera,
+                        bounds,
+                        None,
+                        None,
+                        width,
+                        height,
+                        self.ui.gizmo_size,
+                    ) {
                         let [u, v] = gizmo_paint::PLANES[plane.min(2)];
                         let axis_px = |axis: usize| {
                             g.ends[axis].map(|end| {
@@ -6028,21 +7086,27 @@ impl App {
                             })
                         };
                         if let (Some(u_px), Some(v_px)) = (axis_px(u), axis_px(v)) {
-                            let len = model_gizmo::handle_length(bounds);
+                            let len = model_gizmo::handle_length(bounds, self.ui.gizmo_size);
                             model_gizmo::drag_plane(delta, plane, len, drag, u_px, v_px);
                         }
                     }
                 }
                 model_gizmo::Handle::Axis(axis) => {
-                    if let Some(g) =
-                        model_gizmo::screen(&self.camera, bounds, None, None, width, height)
-                        && let Some(end) = g.ends[axis]
+                    if let Some(g) = model_gizmo::screen(
+                        &self.camera,
+                        bounds,
+                        None,
+                        None,
+                        width,
+                        height,
+                        self.ui.gizmo_size,
+                    ) && let Some(end) = g.ends[axis]
                     {
                         let axis_px = [
                             (end[0] - g.pivot[0]) * width as f32,
                             (end[1] - g.pivot[1]) * height as f32,
                         ];
-                        let len = model_gizmo::handle_length(bounds);
+                        let len = model_gizmo::handle_length(bounds, self.ui.gizmo_size);
                         model_gizmo::drag_axis(delta, axis, len, drag, axis_px);
                     }
                 }
@@ -6064,10 +7128,10 @@ impl App {
             let axis_vector = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z][axis.min(2)];
             model_gizmo::drag_ring(delta, axis, step, axis_vector.dot(eye.normalize_or_zero()));
         }
-        if actions.model_drag_end {
+        if drag_end {
             self.model_turning = None;
         }
-        if actions.model_drag_end && !self.model_pending && self.ui.object_gizmo.is_some() {
+        if drag_end && !self.model_pending && self.ui.object_gizmo.is_some() {
             // ADR-0048: the object gizmo edits the selected nodes (one edit
             // for the whole group), not the placement.
             if let Some(delta) = self.model_preview.filter(|d| !d.is_noop()) {
@@ -6097,7 +7161,7 @@ impl App {
             } else {
                 self.model_preview = None;
             }
-        } else if actions.model_drag_end && !self.model_pending {
+        } else if drag_end && !self.model_pending {
             match self.model_preview {
                 Some(delta) if !delta.is_noop() => {
                     let placement = delta.placement(current);
@@ -6184,6 +7248,15 @@ impl App {
             eprintln!("view_settings_changed axes={}", self.ui.show_axes);
         }
         self.save_view_settings(false);
+        self.track_frozen_selection();
+        if self.smoke_freeze
+            && self.current.is_some()
+            && self.ui.scene_size()[0] > 0.
+            && self.last_view.0 > 0
+        {
+            self.smoke_freeze = false;
+            self.freeze_smoke();
+        }
         // ADR-0040 lamp gizmo: lamp 1.25 model radii from the centre.
         let (view_w, view_h) = self.last_view;
         self.ui.skeleton = if self.ui.skeleton_on {
@@ -6238,6 +7311,8 @@ impl App {
             && !self.model_pending
             && !self.ui.gizmo_dragging
             && !self.ui.editing_placement()
+            && self.scale_wheel_until.is_none()
+            && self.ui.scale_draft.is_none()
         {
             self.model_preview = None;
             self.model_turning = None;
@@ -6258,6 +7333,7 @@ impl App {
                 self.model_turning,
                 view_w,
                 view_h,
+                self.ui.gizmo_size,
             )
         });
         if self.parked.is_some() {
@@ -6270,6 +7346,7 @@ impl App {
                         self.free_turning,
                         view_w,
                         view_h,
+                        self.ui.gizmo_size,
                     )
                     .map(compare::free_handles)
                 })
@@ -6442,21 +7519,48 @@ impl App {
         });
         renderer.set_grid(floor_grid);
         // ADR-0044: lamp shadow fitted to the model and its shadow on the floor.
-        renderer.set_compare_viewports(compare_viewports);
-        // Owner 2026-11-28: no shadows in «Вьюпорты» for now.
+        // Point lamp: a perspective shadow from the lamp itself.
+        let lamp_position = lamp_frame
+            .filter(|_| self.ui.shadows)
+            .map(|(centre, radius)| {
+                (glam::Vec3::from_array(centre)
+                    + glam::Vec3::from_array(self.ui.lighting.direction)
+                        * radius
+                        * self.ui.lighting.distance)
+                    .to_array()
+            });
+        // ADR-0084 «Вьюпорты»: the same lamp, but each model's shadow is
+        // fitted to that model and its floor alone (its own tile of the map).
+        let tile_side = ad_render_vulkan::shadow::tile_side(compare_viewports.len());
+        renderer.set_compare_viewports(
+            compare_viewports
+                .into_iter()
+                .map(
+                    |(viewport, bounds)| ad_render_vulkan::renderer::CompareViewport {
+                        shadow: lamp_position.and_then(|lamp| {
+                            let (matrix, texel) = lamp::point_shadow_matrix(
+                                lamp,
+                                bounds,
+                                viewport.grid.map(|g| g.floor_y),
+                                tile_side,
+                            )?;
+                            Some(ad_render_vulkan::shadow::ViewportShadow {
+                                light_view_projection: matrix.to_cols_array_2d(),
+                                normal_offset: texel * 1.5,
+                            })
+                        }),
+                        ..viewport
+                    },
+                )
+                .collect(),
+        );
         renderer.set_shadow(
             self.current
                 .as_ref()
-                .filter(|_| self.ui.shadows && !viewports_on)
-                .and_then(|asset| {
-                    // Point lamp: a perspective shadow from the lamp itself.
-                    let (centre, radius) = lamp_frame?;
-                    let position = glam::Vec3::from_array(centre)
-                        + glam::Vec3::from_array(self.ui.lighting.direction)
-                            * radius
-                            * self.ui.lighting.distance;
+                .zip(lamp_position)
+                .and_then(|(asset, lamp)| {
                     lamp::point_shadow_matrix(
-                        position.to_array(),
+                        lamp,
                         compare_bounds.unwrap_or(asset.snapshot().bounds),
                         floor_grid.map(|g| g.floor_y),
                         ad_render_vulkan::shadow::SIZE,
@@ -6589,6 +7693,11 @@ impl App {
             self.pending_guard = Some(AfterSave::Close);
         }
         // ADR-0076 P9.1: the settings folder and the reset of the view.
+        if actions.agent_disconnect
+            && let Some(channel) = self.agent.as_ref()
+        {
+            channel.kick();
+        }
         if actions.open_settings_folder
             && let Some(folder) = self.view_settings_path.as_ref().and_then(|p| p.parent())
             && let Err(error) = std::fs::create_dir_all(folder).and_then(|()| {
@@ -6845,6 +7954,9 @@ impl App {
         if let Some(level) = actions.scan {
             self.start_scan(level);
         }
+        if actions.motion_check {
+            self.start_motion_check();
+        }
         if actions.save_picture {
             self.save_picture();
         }
@@ -6953,6 +8065,8 @@ impl App {
         // ADR-0083: before any early return, so a finished scan is taken
         // also while an import or an edit runs.
         self.advance_scan();
+        self.advance_motion();
+        self.agent_tick();
         self.advance_card_export();
         self.advance_picture();
         self.refresh_model_history();
@@ -7068,6 +8182,7 @@ impl App {
         self.advance_edit_smoke()?;
         self.advance_morph_smoke()?;
         self.advance_modes_smoke()?;
+        self.advance_pose_smoke()?;
         self.advance_autosave();
         if std::mem::take(&mut self.smoke_recover) && !self.recovery_found.is_empty() {
             let actions = viewer_ui::Actions {
@@ -7254,6 +8369,8 @@ impl App {
                         && self.restored_from.is_none()
                         && !matches!(self.smoke_scan, 1 | 2)
                         && !matches!(self.smoke_cards, 1..=3)
+                        && !self.smoke_agent_wanted
+                        && !(self.smoke_pose && self.pose_smoke.is_none_or(|s| s.0 != 4))
                         && self.recovering.is_none() =>
                 {
                     native::request_close(window)?;
@@ -7411,7 +8528,11 @@ impl ApplicationHandler for App {
                             // Ctrl on an object or anything on empty space: a
                             // click changes the selection, a drag draws a box.
                             _ => {
-                                if let Some(start) = self.cursor.filter(|_| self.parked.is_none()) {
+                                if let Some(start) = self.cursor.filter(|_| {
+                                    self.parked.is_none()
+                                        && !self.ui.selection_frozen
+                                        && self.ui.work == viewer_ui::Mode::Basic
+                                }) {
                                     self.marquee = Some(Marquee {
                                         start,
                                         now: start,
@@ -7460,9 +8581,11 @@ impl ApplicationHandler for App {
                         if self.parked.is_some() {
                             // ADR-0068: a click on a model chooses it.
                             self.compare_click(x, y);
+                        } else if self.ui.work != viewer_ui::Mode::Basic {
+                            self.pose_click(x, y);
                         } else if self.press_mods.ctrl || self.press_mods.shift {
                             self.modified_click(x, y);
-                        } else {
+                        } else if !self.selection_frozen_notice() {
                             let picked = self.pick_at(x, y);
                             self.select(picked);
                         }
@@ -7476,6 +8599,7 @@ impl ApplicationHandler for App {
                     let picked = self.pick_at(x, y);
                     if let Some(node) = picked
                         && !self.ui.tree.is_selected(node)
+                        && !self.ui.selection_frozen
                     {
                         self.ui.tree.select_only(Some(node));
                     }
@@ -7673,6 +8797,281 @@ struct Marquee {
     active: bool,
 }
 
+use std::io::{Read as _, Write as _};
+/// --smoke-agent: the test client over the real pipe.
+struct Client {
+    pipe: std::fs::File,
+    reader: ad_agent::framing::FrameReader,
+    buffer: Vec<u8>,
+    id: i64,
+    notifications: Vec<serde_json::Value>,
+}
+impl Client {
+    fn next(&mut self) -> Result<serde_json::Value, String> {
+        loop {
+            if let Some(frame) = self.reader.next_frame() {
+                return frame
+                    .map_err(|e| format!("{e:?}"))?
+                    .map_err(|e| format!("bad JSON from AD: {e}"));
+            }
+            let n = self
+                .pipe
+                .read(&mut self.buffer)
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("AD closed the pipe".into());
+            }
+            self.reader.push(&self.buffer[..n]);
+        }
+    }
+    /// The answer with our id; notifications on the way are kept.
+    fn ask(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.id += 1;
+        let message = serde_json::json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
+        self.pipe
+            .write_all(&ad_agent::framing::encode(&message))
+            .map_err(|e| e.to_string())?;
+        loop {
+            let answer = self.next()?;
+            if answer.get("id") == Some(&serde_json::json!(self.id)) {
+                return Ok(answer);
+            }
+            self.notifications.push(answer);
+        }
+    }
+    fn notification(&mut self, method: &str) -> Result<serde_json::Value, String> {
+        if let Some(i) = self
+            .notifications
+            .iter()
+            .position(|n| n["method"] == method)
+        {
+            return Ok(self.notifications.remove(i));
+        }
+        loop {
+            let message = self.next()?;
+            if message["method"] == method {
+                return Ok(message);
+            }
+        }
+    }
+}
+
+/// --smoke-agent: the test client — initialize, tools/list, the read tools,
+/// a refused call, a scan with its task/finished; one summary line.
+fn agent_smoke_client(name: &str) -> Result<String, String> {
+    use serde_json::{Value, json};
+    let pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name)
+        .map_err(|e| format!("open {name}: {e}"))?;
+    let mut client = Client {
+        pipe,
+        reader: ad_agent::framing::FrameReader::new(),
+        buffer: vec![0u8; 64 << 10],
+        id: 0,
+        notifications: Vec::new(),
+    };
+    let init = client.ask(
+        "initialize",
+        json!({"protocol": "ad.agent/1", "client": {"name": "smoke-diagnostician", "version": "1"}}),
+    )?;
+    let tools = client.ask("tools/list", json!({}))?["result"]["tools"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let call = |name: &str, arguments: Value| json!({"name": name, "arguments": arguments});
+    let summary = client.ask("tools/call", call("model_summary", json!({})))?;
+    let triangles = summary["result"]["content"]["triangles"]
+        .as_u64()
+        .unwrap_or(0);
+    let revision = summary["result"]["revision"].as_u64();
+    let findings = client.ask("tools/call", call("findings_list", json!({"limit": 5})))?;
+    let total = findings["result"]["content"]["total"].as_u64().unwrap_or(0);
+    let card = if total > 0 {
+        let card = client.ask("tools/call", call("finding_card", json!({"index": 0})))?;
+        card["result"]["content"]["card"]["schema"] == "ad.card/1"
+    } else {
+        true
+    };
+    let models =
+        client.ask("tools/call", call("model_list", json!({})))?["result"]["content"]["models"]
+            .as_array()
+            .map_or(0, Vec::len);
+    let unknown =
+        client.ask("tools/call", call("no_such_tool", json!({})))?["error"]["data"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+    let scan = client.ask("tools/call", call("scan_run", json!({"level": "deep"})))?;
+    let task = scan["result"]["content"]["task"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let finished = client.notification("task/finished")?;
+    let deep =
+        client.ask("tools/call", call("scan_cards", json!({})))?["result"]["content"]["cards"]
+            .as_array()
+            .map_or(0, Vec::len);
+    let edits = agent_smoke_edits(&mut client)?;
+    let ok = init["result"]["protocol"] == "ad.agent/1"
+        && tools >= 17
+        && triangles > 0
+        && revision.is_some()
+        && card
+        && models >= 1
+        && unknown == "unknown_tool"
+        && !task.is_empty()
+        && finished["params"]["task"] == task.as_str()
+        && finished["params"]["ok"] == true
+        && deep > 0;
+    if !ok {
+        return Err(format!(
+            "tools={tools} triangles={triangles} findings={total} card={card} models={models} unknown={unknown} task={task:?} finished={finished} deep_cards={deep}"
+        ));
+    }
+    Ok(format!(
+        "tools={tools} triangles={triangles} findings={total} card={card} models={models} refused={unknown} scan={task} deep_cards={deep} edits={edits}"
+    ))
+}
+/// The edit tools, the owner's path: preview, apply (keyed, twice),
+/// Undo, Redo, the history line, a finding for the Surgeon, a stale
+/// revision, the queue.
+fn agent_smoke_edits(client: &mut Client) -> Result<String, String> {
+    use serde_json::{Value, json};
+    let call = |name: &str, arguments: Value| json!({"name": name, "arguments": arguments});
+    let mut passed = Vec::new();
+    let list = client.ask(
+        "tools/call",
+        call("findings_list", json!({"repairable": true, "limit": 1})),
+    )?;
+    let index = list["result"]["content"]["items"][0]["index"]
+        .as_u64()
+        .ok_or_else(|| format!("no repairable finding: {list}"))?;
+    let preview = client.ask(
+        "tools/call",
+        call("repair_preview", json!({"index": index})),
+    )?;
+    let id = preview["result"]["content"]["preview"]
+        .as_str()
+        .ok_or_else(|| format!("no preview: {preview}"))?
+        .to_owned();
+    let revision = preview["result"]["revision"].as_u64().unwrap_or(0);
+    passed.push("preview");
+    let apply = json!({"name": "repair_apply", "arguments": {"preview": id}, "expected_revision": revision, "key": "smoke-1"});
+    let applied = client.ask("tools/call", apply.clone())?;
+    let after = applied["result"]["content"]["revision"]
+        .as_u64()
+        .unwrap_or(0);
+    if applied["result"]["content"]["ok"] != true || after <= revision {
+        return Err(format!("apply: {applied}"));
+    }
+    passed.push("apply");
+    let again = client.ask("tools/call", apply)?;
+    if again["result"]["content"]["revision"].as_u64() != Some(after)
+        || !again["result"]["warnings"]
+            .to_string()
+            .contains("key was used before")
+    {
+        return Err(format!("repeat: {again}"));
+    }
+    passed.push("repeat");
+    let undo = client.ask("tools/call", call("edit_undo", json!({})))?;
+    if undo["result"]["content"]["ok"] != true {
+        return Err(format!("undo: {undo}"));
+    }
+    passed.push("undo");
+    let redo = client.ask("tools/call", call("edit_redo", json!({})))?;
+    if redo["result"]["content"]["ok"] != true {
+        return Err(format!("redo: {redo}"));
+    }
+    passed.push("redo");
+    let history = client.ask("tools/call", call("history_list", json!({"limit": 3})))?;
+    let actors = history["result"]["content"]["records"].to_string();
+    if !actors.contains("agent:smoke-diagnostician") {
+        return Err(format!("history: {history}"));
+    }
+    passed.push("history");
+    let other = client.ask(
+        "tools/call",
+        call("findings_list", json!({"repairable": false, "limit": 1})),
+    )?;
+    if let Some(i) = other["result"]["content"]["items"][0]["index"].as_u64() {
+        let surgeon = client.ask("tools/call", call("repair_preview", json!({"index": i})))?;
+        if surgeon["result"]["content"]["surgeon"] != true {
+            return Err(format!("surgeon: {surgeon}"));
+        }
+    }
+    passed.push("surgeon");
+    let stale = client.ask(
+        "tools/call",
+        json!({"name": "repair_preview", "arguments": {"index": 0}, "expected_revision": revision}),
+    )?;
+    if stale["error"]["data"]["reason"] != "stale_revision" {
+        return Err(format!("stale: {stale}"));
+    }
+    passed.push("stale");
+    let queue = client.ask("tools/call", call("queue_apply", json!({})))?;
+    let task = queue["result"]["content"]["task"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let finished = client.notification("task/finished")?;
+    if task.is_empty()
+        || finished["params"]["task"] != task.as_str()
+        || finished["params"]["queue"].is_null()
+    {
+        return Err(format!("queue: {queue} {finished}"));
+    }
+    passed.push("queue");
+    let handoff = client.ask(
+        "tools/call",
+        call(
+            "surgeon_handoff",
+            json!({"note": "smoke: what AD cannot repair", "pictures": 2}),
+        ),
+    )?;
+    let task = handoff["result"]["content"]["task"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let ready = client.notification("handoff/ready")?;
+    let manifest = ready["params"]["manifest"].as_str().unwrap_or("");
+    let manifest: Value = std::fs::read(manifest)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| format!("no manifest: {ready}"))?;
+    let folder = std::path::PathBuf::from(ready["params"]["folder"].as_str().unwrap_or(""));
+    let model = folder.join(manifest["model"]["file"].as_str().unwrap_or("-"));
+    if task.is_empty()
+        || manifest["schema"] != "ad.handoff/1"
+        || manifest["model"]["exported"] != true
+        || !model.exists()
+        || !folder.join("cards.jsonl").exists()
+        || ready["params"]["pictures"].as_u64().unwrap_or(0) == 0
+    {
+        return Err(format!("handoff: {handoff} {ready}"));
+    }
+    eprintln!(
+        "handoff_smoke findings={} pictures={} model_bytes={}",
+        ready["params"]["findings"],
+        ready["params"]["pictures"],
+        std::fs::metadata(&model).map_or(0, |m| m.len())
+    );
+    passed.push("handoff");
+    if !client
+        .notifications
+        .iter()
+        .any(|n| n["method"] == "document/changed")
+    {
+        return Err("no document/changed after the edits".into());
+    }
+    Ok(passed.join(","))
+}
+
 /// Window title prefix with the program version (Cargo workspace version).
 pub(crate) const APP_TITLE: &str = concat!("Asset Doctor RT-PT v", env!("CARGO_PKG_VERSION"));
 
@@ -7721,6 +9120,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_edit = false;
     let mut smoke_morph = false;
     let mut smoke_modes = false;
+    let mut smoke_pose = false;
     let mut smoke_move = None;
     let mut smoke_focus = false;
     let mut smoke_scan = false;
@@ -7848,6 +9248,9 @@ fn run() -> GpuResult<()> {
     let mut initial_view = None;
     let mut smoke_work_tree = false;
     let mut smoke_select = false;
+    let mut smoke_freeze = false;
+    let mut smoke_agent = false;
+    let mut smoke_motion = false;
     // ADR-0049 updates. The updater passes these on to the restarted
     // program so that a smoke run keeps using its own files.
     let mut updates = updates::Updates::default();
@@ -7908,6 +9311,7 @@ fn run() -> GpuResult<()> {
             "--smoke-edit" => smoke_edit = true,
             "--smoke-morph" => smoke_morph = true,
             "--smoke-modes" => smoke_modes = true,
+            "--smoke-pose" => smoke_pose = true,
             "--smoke-focus" => smoke_focus = true,
             "--smoke-scan" => smoke_scan = true,
             "--smoke-cards" => smoke_cards = true,
@@ -8001,6 +9405,9 @@ fn run() -> GpuResult<()> {
             "--smoke-view-change" => smoke_view_change = true,
             "--smoke-work-tree" => smoke_work_tree = true,
             "--smoke-select" => smoke_select = true,
+            "--smoke-freeze" => smoke_freeze = true,
+            "--smoke-agent" => smoke_agent = true,
+            "--smoke-motion" => smoke_motion = true,
             "--channel" => {
                 ui.channel = args
                     .next()
@@ -8278,6 +9685,32 @@ fn run() -> GpuResult<()> {
         press: None,
         press_mods: input::Mods::NONE,
         marquee: None,
+        frozen_on: None,
+        smoke_freeze,
+        agent: None,
+        agent_registry: std::sync::Arc::new(agent::registry()),
+        agent_endpoint: None,
+        agent_conn: None,
+        agent_tasks: Vec::new(),
+        agent_task_seq: 0,
+        smoke_agent: None,
+        smoke_agent_wanted: smoke_agent,
+        edit_actor: history::Actor::Owner,
+        edit_note: None,
+        last_publish: None,
+        agent_edit: None,
+        agent_preview: None,
+        agent_keys: std::collections::VecDeque::new(),
+        agent_queue: None,
+        agent_seen: None,
+        agent_preview_seq: 0,
+        agent_handoff: None,
+        bone_map_key: None,
+        motions: motion_ui::new_motions(),
+        motion: None,
+        motion_running: false,
+        agent_motion: None,
+        smoke_motion: u8::from(smoke_motion),
         smoke_select,
         initial_view,
         smoke_input,
@@ -8328,6 +9761,8 @@ fn run() -> GpuResult<()> {
         smoke_move,
         scale_changes: 0,
         modes_smoke: None,
+        smoke_pose,
+        pose_smoke: None,
         smoke_crash,
         session,
         autosaves: recovery::new_autosaves(),
@@ -8357,6 +9792,8 @@ fn run() -> GpuResult<()> {
         measure_status: None,
         stats_cache: Default::default(),
         compare_last_click: None,
+        pose_empty_click: None,
+        scale_wheel_until: None,
         failed_replacement_preserved: false,
         smoke_gpu_fault,
         smoke_good,

@@ -560,6 +560,81 @@ impl ViewerUi {
         ui.add_space(4.);
         ui.label(RichText::new(title).strong().size(14.5));
     }
+    /// Owner 2026-12-16: «Размер» — the selected part, or the whole model
+    /// when nothing is selected (as the gizmo), by a slider (the gizmo's centre square sizes by the wheel). Dragging
+    /// previews; releasing is one edit.
+    fn scale_params(&mut self, ui: &mut egui::Ui, asset: &PreparedAsset, actions: &mut Actions) {
+        use ad_document::Placement;
+        self.icon_heading(ui, crate::icons::Icon::UniformScale, "Размер");
+        // The gizmo follows the selection: a selected part, else the model.
+        let part = self.object_gizmo.is_some();
+        let document = asset.document();
+        let target = match self.object_gizmo {
+            Some(node) => format!(
+                "Часть «{}»",
+                document
+                    .nodes()
+                    .get(node.0)
+                    .map_or("?", |n| n.name.as_str())
+            ),
+            None => "Вся модель".to_owned(),
+        };
+        // The model shows its scale from the imported size; a part, the
+        // factor from its size now (back to 1 after each edit).
+        let base = if part { 1. } else { self.placement.scale };
+        let range = if part {
+            0.1..=10.
+        } else {
+            Placement::MIN_SCALE.max(0.01)..=Placement::MAX_SCALE.min(100.)
+        };
+        let mut shown = base * self.scale_draft.unwrap_or(1.);
+        let response = ui
+            .add(
+                egui::Slider::new(&mut shown, range)
+                    .logarithmic(true)
+                    .max_decimals(3)
+                    .text(if part { "× от текущего" } else { "× от исходного" }),
+            )
+            .hint(format!("{target}: тяните — предпросмотр, отпускание — одна правка (Ctrl+Z отменит). Колёсико над квадратом в центре гизмо — шаг 10 %."));
+        if response.changed() && shown.is_finite() && base > 0. {
+            let factor = shown / base;
+            self.scale_draft = Some(factor);
+            actions.scale_preview = Some(factor);
+        }
+        if (response.drag_stopped() || (response.changed() && !response.dragged()))
+            && self.scale_draft.take().is_some()
+        {
+            actions.model_drag_end = true;
+        }
+        ui.horizontal(|ui| {
+            ui.weak(&target);
+            if part
+                && ui
+                    .add_enabled(
+                        !self.selection_frozen,
+                        egui::Button::new("Вся модель").small(),
+                    )
+                    .hint(
+                        "Снять выбор: ползунок и гизмо — для всей модели (не при заморозке выбора)",
+                    )
+                    .clicked()
+            {
+                self.tree.select_only(None);
+                self.scale_draft = None;
+            }
+        });
+    }
+    /// [`Self::heading`] with an icon before the title (owner 2026-12-16:
+    /// icons where they help to find a section).
+    fn icon_heading(&self, ui: &mut egui::Ui, icon: crate::icons::Icon, title: &str) {
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            if let Some(image) = self.icons.image(icon, 20.) {
+                ui.add(image);
+            }
+            ui.label(RichText::new(title).strong().size(14.5));
+        });
+    }
 
     /// Owner 2026-12-01: «Очистить сцену?» — the models leave the scene
     /// only after «Очистить»; unsaved Basic edits are asked about next.
@@ -691,6 +766,29 @@ impl ViewerUi {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     self.bug_button(ui);
+                                    // ADR-0085: the connected agent and the
+                                    // owner's way to end its connection.
+                                    if let Some(name) = self.agent_client.clone() {
+                                        if ui
+                                            .button("Отключить")
+                                            .hint("Разорвать соединение агента; канал остаётся открытым, агент может подключиться снова")
+                                            .clicked()
+                                        {
+                                            actions.agent_disconnect = true;
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("Агент: {name}"))
+                                                .color(Color32::from_rgb(150, 210, 255)),
+                                        )
+                                        .hint("К AD подключён агент через канал агентов (ADR-0085)");
+                                        if let Some(image) = self
+                                            .icons
+                                            .image(crate::icons::Icon::Agents, 18.)
+                                        {
+                                            ui.add(image);
+                                        }
+                                        ui.separator();
+                                    }
                                     if ui.available_width() > 520. {
                                         ui.label(
                                             RichText::new("Vulkan · геометрия и базовые цвета")
@@ -809,6 +907,8 @@ impl ViewerUi {
         ui.separator();
         self.graphics_settings(ui, actions);
         ui.separator();
+        self.agent_settings(ui);
+        ui.separator();
         Self::heading(ui, "Анимация");
         ui.checkbox(
             &mut self.autoplay,
@@ -830,6 +930,35 @@ impl ViewerUi {
             actions.exit = true;
             self.menu = None;
         }
+    }
+
+    /// ADR-0085: «Агенты» — the channel and what agents may do.
+    fn agent_settings(&mut self, ui: &mut egui::Ui) {
+        // Folded: one line in the menu until opened.
+        let title = match (&self.agent_client, self.agents.channel) {
+            (Some(name), _) => format!("Агенты · подключён {name}"),
+            (None, true) => "Агенты · канал открыт".to_owned(),
+            (None, false) => "Агенты · выключено".to_owned(),
+        };
+        egui::CollapsingHeader::new(RichText::new(title).strong())
+            .id_salt("agent_settings")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.weak("Агенты (Диагност через ConHub) работают инструментами AD. Только этот компьютер и ваша учётная запись Windows; сохранение поверх файла — только ваше «Сохранить».");
+                ui.checkbox(&mut self.agents.channel, "Канал агентов")
+                    .hint("Открывает канал (именованный pipe) для агентов. Выключено — канала нет вовсе. Включено — агент может читать модель, находки, карточки и историю.");
+                ui.add_enabled_ui(self.agents.channel, |ui| {
+                    ui.checkbox(&mut self.agents.scan, "Сканирование")
+                        .hint("Агент может запускать сканирование «Баланс», «Глубокий», «Полный» в фоне; модель не меняется.");
+                    ui.checkbox(&mut self.agents.edit, "Правки")
+                        .hint("Агент может делать предпросмотр, ремонт тем же путём, что «Применить» (одна запись Undo на шаг, в истории — имя агента), Undo/Redo и очередь ремонтов. Сохранение в файл — только ваше.");
+                    ui.checkbox(&mut self.agents.handoff, "Передача Хирургу")
+                        .hint("Агент может передать то, что AD не исправит, Хирургу в Blender: папка в данных AD с карточками, снимками, копией модели и описанием. Ваш файл не меняется.");
+                });
+                if !self.agent_note.is_empty() {
+                    ui.weak(&self.agent_note);
+                }
+            });
     }
 
     /// ADR-0076 P9.1: «Графика» — the video card (next start), vertical
@@ -1613,6 +1742,7 @@ impl ViewerUi {
                             self.playback,
                             &mut self.joint_local_axes,
                             &mut self.joint_gizmo_size,
+                            &mut self.joint_gizmo_on,
                             &mut self.skeleton_on,
                             &mut self.root_path,
                             &mut self.fit,
@@ -1652,7 +1782,7 @@ impl ViewerUi {
                 Self::heading(ui, "Скелет");
                 ui.checkbox(&mut self.skeleton_on, "Показывать скелет")
                     .hint("Кости, суставы и гизмо выбранного сустава · Z");
-                Self::heading(ui, "Гизмо сустава");
+                self.icon_heading(ui, crate::icons::Icon::TransformGizmo, "Гизмо сустава");
                 ui.checkbox(&mut self.joint_local_axes, "Локальные оси")
                     .hint("Стрелки гизмо по осям сустава; выключено — по осям сцены");
                 ui.add(
@@ -1661,7 +1791,11 @@ impl ViewerUi {
                         .fixed_decimals(1),
                 )
                 .hint("Размер гизмо сустава");
+                ui.checkbox(&mut self.joint_gizmo_on, "Показывать гизмо")
+                    .hint("Скрытое гизмо не мешает смотреть; выбор сустава остаётся. Клавиша gizmo — как в Basic. Двойной щелчок по пустому месту снимает выбор.");
                 ui.weak("Те же переключатели есть в нижней панели Rig; значения сохраняются между запусками.");
+                self.icon_heading(ui, crate::icons::Icon::BoneChain, "Таблица костей");
+                crate::bone_map_ui::section(ui, self.bone_map.as_deref());
             }
             Mode::Animation => {
                 Self::heading(ui, "Открытие модели");
@@ -1670,6 +1804,15 @@ impl ViewerUi {
                     "Запускать первый клип при открытии модели",
                 )
                 .hint("Модель с анимацией сразу проигрывает свой первый клип; Пробел — пауза.");
+                self.icon_heading(ui, crate::icons::Icon::MotionCheck, "Проверка движения");
+                crate::motion_ui::section(
+                    ui,
+                    &self.icons,
+                    asset,
+                    self.motion.as_deref(),
+                    self.motion_running,
+                    &mut actions.motion_check,
+                );
                 Self::heading(ui, "Движение корня");
                 ui.checkbox(
                     &mut self.root_path.show,
@@ -1678,7 +1821,7 @@ impl ViewerUi {
                 .hint("Линия, по которой корень скелета (или выбранный сустав) проходит за клип.");
             }
             _ => {
-                self.basic_params(ui, actions);
+                self.basic_params(ui, asset, actions);
                 if let Some(asset) = asset {
                     self.about_model(ui, asset);
                 }
@@ -1687,7 +1830,12 @@ impl ViewerUi {
     }
 
     /// «Параметры» · Basic.
-    fn basic_params(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
+    fn basic_params(
+        &mut self,
+        ui: &mut egui::Ui,
+        asset: Option<&PreparedAsset>,
+        actions: &mut Actions,
+    ) {
         Self::heading(ui, "Сравнение");
         if ui
             .checkbox(
@@ -1698,6 +1846,16 @@ impl ViewerUi {
             .changed()
         {
             actions.auto_compare_changed = true;
+        }
+        self.icon_heading(
+            ui,
+            crate::icons::Icon::TransformGizmo,
+            "Гизмо модели и объекта",
+        );
+        super::playback_bar::gizmo_size_controls(ui, &mut self.gizmo_size);
+        ui.weak("То же — в меню «Размер» на нижней панели. Заморозка выбора — кнопка со снежинкой внизу слева, рядом с лампой, или S.");
+        if let Some(asset) = asset {
+            self.scale_params(ui, asset, actions);
         }
         Self::heading(ui, "Находка на модели");
         ui.horizontal(|ui| {

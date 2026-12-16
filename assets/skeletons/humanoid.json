@@ -1,0 +1,47 @@
+{
+  "schema": "ad.skeleton/1",
+  "profile": "humanoid",
+  "title": "Гуманоид",
+  "note": "ADR-0087. Names are compared after normalisation: lower case, the prefixes below removed, the side (left/right, l/r, .L/_l) taken out, separators dropped. 'chain': every name of the spine and chest marks a spine bone; they are ordered from the hips up, the lowest is the spine, the highest the chest, the ones between are listed as extra spine bones. Bones with 'required' decide whether the map is full.",
+  "prefixes": [
+    "mixamorig:", "mixamorig_", "mixamorig", "j_bip_", "j_adj_", "j_sec_",
+    "bip001 ", "bip001_", "bip01 ", "bip01_", "def-", "org-", "mch-",
+    "cc_base_", "rig_", "armature_", "b_"
+  ],
+  "sides": {
+    "left": ["l", "left", "лев", "левая", "левый", "левое"],
+    "right": ["r", "right", "прав", "правая", "правый", "правое"]
+  },
+  "auxiliary": ["twist", "share", "roll", "end", "top", "nub", "eye", "facial", "adj", "jaw", "tongue"],
+  "bones": [
+    {"id": "hips", "title": "Таз", "side": "center", "required": true, "names": ["hips", "pelvis", "hip", "таз"]},
+    {"id": "spine", "title": "Позвоночник", "side": "center", "chain": "first", "names": ["spine", "spine0", "spine01", "spine1", "waist", "torso", "abdomen", "позвоночник", "живот", "поясница"]},
+    {"id": "chest", "title": "Грудь", "side": "center", "chain": "last", "names": ["chest", "spine02", "spine2", "spine03", "spine3", "chest1", "ribcage", "грудь"]},
+    {"id": "upper_chest", "title": "Верх груди", "side": "center", "names": ["upperchest"]},
+    {"id": "neck", "title": "Шея", "side": "center", "names": ["neck", "neck01", "neck1", "шея"]},
+    {"id": "head", "title": "Голова", "side": "center", "required": true, "names": ["head", "голова"]},
+    {"id": "shoulder", "title": "Ключица", "side": "pair", "names": ["shoulder", "clavicle", "collar", "collarbone", "ключица"]},
+    {"id": "upper_arm", "title": "Плечо", "side": "pair", "required": true, "names": ["upperarm", "arm", "uparm", "humerus", "плечо"]},
+    {"id": "lower_arm", "title": "Предплечье", "side": "pair", "required": true, "names": ["forearm", "lowerarm", "elbow", "предплечье"]},
+    {"id": "hand", "title": "Кисть", "side": "pair", "required": true, "names": ["hand", "wrist", "кисть"]},
+    {"id": "upper_leg", "title": "Бедро", "side": "pair", "required": true, "names": ["upperleg", "upleg", "thigh", "бедро"]},
+    {"id": "lower_leg", "title": "Голень", "side": "pair", "required": true, "names": ["lowerleg", "leg", "calf", "shin", "голень", "нога"]},
+    {"id": "foot", "title": "Стопа", "side": "pair", "required": true, "names": ["foot", "ankle", "стопа", "ступня"]},
+    {"id": "toes", "title": "Пальцы стопы", "side": "pair", "names": ["toebase", "toes", "toe", "ball", "носок"]},
+    {"id": "thumb_1", "title": "Большой палец 1", "side": "pair", "names": ["thumb1", "handthumb1", "thumb01"]},
+    {"id": "thumb_2", "title": "Большой палец 2", "side": "pair", "names": ["thumb2", "handthumb2", "thumb02"]},
+    {"id": "thumb_3", "title": "Большой палец 3", "side": "pair", "names": ["thumb3", "handthumb3", "thumb03"]},
+    {"id": "index_1", "title": "Указательный 1", "side": "pair", "names": ["index1", "handindex1", "index01"]},
+    {"id": "index_2", "title": "Указательный 2", "side": "pair", "names": ["index2", "handindex2", "index02"]},
+    {"id": "index_3", "title": "Указательный 3", "side": "pair", "names": ["index3", "handindex3", "index03"]},
+    {"id": "middle_1", "title": "Средний 1", "side": "pair", "names": ["middle1", "handmiddle1", "mid1", "middle01"]},
+    {"id": "middle_2", "title": "Средний 2", "side": "pair", "names": ["middle2", "handmiddle2", "mid2", "middle02"]},
+    {"id": "middle_3", "title": "Средний 3", "side": "pair", "names": ["middle3", "handmiddle3", "mid3", "middle03"]},
+    {"id": "ring_1", "title": "Безымянный 1", "side": "pair", "names": ["ring1", "handring1", "ring01"]},
+    {"id": "ring_2", "title": "Безымянный 2", "side": "pair", "names": ["ring2", "handring2", "ring02"]},
+    {"id": "ring_3", "title": "Безымянный 3", "side": "pair", "names": ["ring3", "handring3", "ring03"]},
+    {"id": "little_1", "title": "Мизинец 1", "side": "pair", "names": ["little1", "pinky1", "handpinky1", "little01", "pinky01"]},
+    {"id": "little_2", "title": "Мизинец 2", "side": "pair", "names": ["little2", "pinky2", "handpinky2", "little02", "pinky02"]},
+    {"id": "little_3", "title": "Мизинец 3", "side": "pair", "names": ["little3", "pinky3", "handpinky3", "little03", "pinky03"]}
+  ]
+}

@@ -1,0 +1,13 @@
+[package]
+name = "ad-agent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# ADR-0085: the agent channel protocol `ad.agent/1` (framing, JSON-RPC,
+# methods, session). No window, GPU or pipe code.
+[dependencies]
+serde_json = "=1.0.157"
+
+[lints]
+workspace = true
