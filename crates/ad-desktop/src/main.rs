@@ -4657,7 +4657,7 @@ impl App {
             if !self.start_motion_check() {
                 return Some(Err(Error::new(
                     Code::NotFound,
-                    "the shown model has no skinned skeleton",
+                    "the shown model has no clips",
                 )));
             }
             self.agent_task_seq += 1;
@@ -5609,11 +5609,16 @@ impl App {
     }
     /// ADR-0087 (7.2): checks every clip's motion in the background.
     fn start_motion_check(&mut self) -> bool {
-        let (Some(asset), Some(bones)) = (self.current.as_ref(), self.ui.bone_map.clone()) else {
+        let Some(asset) = self
+            .current
+            .as_ref()
+            .filter(|a| !a.document().animation_clips().is_empty())
+        else {
             self.ui
-                .set_status("Проверка движения: у модели нет скелета со скином", true);
+                .set_status("Проверка движения: у модели нет клипов", true);
             return false;
         };
+        let bones = self.ui.bone_map.clone();
         self.motion_running = true;
         self.motions.request(motion_ui::MotionInput {
             session: asset.session.clone(),
@@ -5628,7 +5633,7 @@ impl App {
     }
     /// The finished motion check: kept if it is of the shown revision.
     fn advance_motion(&mut self) {
-        if self.smoke_motion == 1 && self.current.is_some() && self.ui.bone_map.is_some() {
+        if self.smoke_motion == 1 && self.current.is_some() {
             self.smoke_motion = 2;
             self.start_motion_check();
         }

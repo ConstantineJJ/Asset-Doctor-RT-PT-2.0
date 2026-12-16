@@ -23,6 +23,7 @@ name = "ad-analysis"
 version = "2.21.0"
 dependencies = [
  "ad-document",
+ "glam",
  "robust",
  "serde_json",
 ]

@@ -83,6 +83,12 @@ impl View {
         let target = centre(&spot);
         let extent = (radius(&spot) * 1.6).clamp(model_radius * 0.12, model_radius * 1.1);
         let back = best_side(scene, focus, sub(target, centre(&model)));
+        Self::toward(target, extent, back, aspect)
+    }
+    /// ADR-0087: the camera on `target` from the direction `back` (from the
+    /// target toward the eye), framing `extent` around it.
+    pub fn toward(target: V3, extent: f32, back: V3, aspect: f32) -> Self {
+        let back = normalize(back).unwrap_or([0., 0., 1.]);
         let tan = (FOV * 0.5).tan();
         let distance = extent / tan / aspect.min(1.);
         let eye = add(target, scale(back, distance));
@@ -354,9 +360,49 @@ pub fn render(
     height: u32,
     cancel: &Cancellation,
 ) -> AssetResult<Shot> {
+    let aspect = width.max(1) as f32 / height.max(1) as f32;
+    render_with(
+        scene,
+        focus,
+        View::of(scene, focus, aspect),
+        color,
+        width,
+        height,
+        cancel,
+    )
+}
+
+/// ADR-0087: the whole model from a given side (`back`: toward the eye),
+/// e.g. the front and the side of a motion contact sheet (step 7.4; until
+/// then only the calibration pictures use it).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn render_from(
+    scene: &GeometrySnapshot,
+    focus: &Focus,
+    back: [f32; 3],
+    color: [u8; 3],
+    width: u32,
+    height: u32,
+    cancel: &Cancellation,
+) -> AssetResult<Shot> {
+    let aspect = width.max(1) as f32 / height.max(1) as f32;
+    let spot = focus.bounds.unwrap_or(scene.bounds);
+    let extent = radius(&spot).max(1e-6) * 1.05;
+    let view = View::toward(centre(&spot), extent, back, aspect);
+    render_with(scene, focus, view, color, width, height, cancel)
+}
+
+fn render_with(
+    scene: &GeometrySnapshot,
+    focus: &Focus,
+    view: View,
+    color: [u8; 3],
+    width: u32,
+    height: u32,
+    cancel: &Cancellation,
+) -> AssetResult<Shot> {
     let (out_w, out_h) = (width.max(1) as usize, height.max(1) as usize);
     let aspect = out_w as f32 / out_h as f32;
-    let view = View::of(scene, focus, aspect);
     let (w, h) = (out_w * SUPER, out_h * SUPER);
     let mut raster = Raster {
         width: w,

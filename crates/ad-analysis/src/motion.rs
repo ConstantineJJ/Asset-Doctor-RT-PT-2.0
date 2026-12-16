@@ -21,6 +21,12 @@ pub enum MotionCode {
     Sliding,
     /// M004: a planted, still foot not flat.
     NotFlat,
+    /// M005: the legs crossed (or through each other).
+    LegsCross,
+    /// M006: a hand inside the body.
+    HandInBody,
+    /// M007: a part of a mechanism inside another.
+    PartInPart,
     /// M008: a pose jump between neighbouring samples.
     Jerk,
     /// M009: a cycle whose last pose is not its first.
@@ -35,6 +41,9 @@ impl MotionCode {
             Self::Floating => "M002",
             Self::Sliding => "M003",
             Self::NotFlat => "M004",
+            Self::LegsCross => "M005",
+            Self::HandInBody => "M006",
+            Self::PartInPart => "M007",
             Self::Jerk => "M008",
             Self::OpenLoop => "M009",
             Self::RestOffFloor => "M010",
@@ -46,6 +55,9 @@ impl MotionCode {
             Self::Floating => "Стопа висит над полом",
             Self::Sliding => "Опорная стопа скользит",
             Self::NotFlat => "Опорная стопа стоит не ровно",
+            Self::LegsCross => "Ноги перекрещены",
+            Self::HandInBody => "Кисть в теле",
+            Self::PartInPart => "Деталь в детали",
             Self::Jerk => "Рывок",
             Self::OpenLoop => "Цикл не замкнут",
             Self::RestOffFloor => "Поза покоя не на полу",
@@ -117,6 +129,10 @@ pub struct Limits {
     pub jerk_factor: f32,
     pub jerk_min: f32,
     pub loop_gap: f32,
+    /// M006: how much deeper than at rest a hand may go into the body.
+    pub inside: f32,
+    /// M005: how far the feet may swap sides.
+    pub cross: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,6 +179,8 @@ impl Settings {
                 jerk_factor: f("jerk_factor")?,
                 jerk_min: f("jerk_min")?,
                 loop_gap: f("loop")?,
+                inside: f("inside")?,
+                cross: f("cross")?,
             },
         })
     }
@@ -212,6 +230,11 @@ pub struct Track {
     /// The body's main joints (mapped, no fingers or helpers): the loop is
     /// judged on them; empty — on every joint.
     pub core: Vec<usize>,
+    /// ADR-0087 (7.3): the body at every sample, at rest, and the names of
+    /// its capsules.
+    pub body: Vec<Option<crate::body::BodySample>>,
+    pub body_rest: Option<crate::body::BodySample>,
+    pub capsules: Vec<String>,
 }
 
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -432,6 +455,81 @@ pub fn rules(
             },
         ));
     }
+    // M006: a hand deeper in the body than it is at rest.
+    for (k, side) in [Side::Left, Side::Right].into_iter().enumerate() {
+        let base = track
+            .body_rest
+            .and_then(|b| b.hands[k])
+            .map_or(0., |(d, _)| d.max(0.));
+        let excess = |i: usize| {
+            track
+                .body
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|b| b.hands[k])
+                .map(|(d, c)| (d - base, c))
+        };
+        for (a, b) in runs(n, |i| excess(i).is_some_and(|(e, _)| e > l.inside * h)) {
+            if b == a {
+                continue; // one sample is a graze, not a pose
+            }
+            let (worst, capsule) = (a..=b)
+                .filter_map(excess)
+                .max_by(|x, y| x.0.total_cmp(&y.0))
+                .unwrap_or((0., 0));
+            out.push(finding(
+                MotionCode::HandInBody,
+                Severity::Warning,
+                (a, b),
+                Some(side),
+                track.capsules.get(capsule).cloned().into_iter().collect(),
+                worst,
+                l.inside * h,
+                format!(
+                    "входит в тело на {:.1}% высоты глубже, чем в покое",
+                    worst / h * 100.
+                ),
+            ));
+        }
+    }
+    // M005: the feet swap sides; through each other when the shins meet.
+    let legs = |i: usize| track.body.get(i).copied().flatten().and_then(|b| b.legs);
+    for (a, b) in runs(n, |i| {
+        legs(i).is_some_and(|(swap, _, _)| swap > l.cross * h)
+    }) {
+        let worst = (a..=b)
+            .filter_map(legs)
+            .map(|(s, _, _)| s)
+            .fold(0f32, f32::max);
+        let through = (a..=b)
+            .filter_map(legs)
+            .any(|(_, gap, radii)| radii > 0. && gap < radii * 0.5);
+        out.push(finding(
+            MotionCode::LegsCross,
+            if through {
+                Severity::Warning
+            } else {
+                Severity::Information
+            },
+            (a, b),
+            None,
+            Vec::new(),
+            worst,
+            l.cross * h,
+            if through {
+                format!(
+                    "стопы поменялись сторонами на {:.1}% высоты, голени проходят друг сквозь друга",
+                    worst / h * 100.
+                )
+            } else {
+                format!(
+                    "стопы поменялись сторонами на {:.1}% высоты (если не задумано)",
+                    worst / h * 100.
+                )
+            },
+        ));
+    }
     // M008: an isolated jump of joints between two samples.
     if n >= 3 {
         let mut spikes: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
@@ -477,12 +575,11 @@ pub fn rules(
     }
     // M009: a cycle ends where it began (measured from the hips, so a
     // cycle that walks forward still closes).
-    if clip.cycle
-        && n >= 2
-        && let Some(r) = track.reference
-    {
+    if clip.cycle && n >= 2 && !track.joints.is_empty() {
+        // From the hips; a mechanism without one: where things are.
         let rel = |j: usize, i: usize| {
-            let (p, o) = (track.joints[j][i], track.joints[r][i]);
+            let p = track.joints[j][i];
+            let o = track.reference.map_or([0.; 3], |r| track.joints[r][i]);
             [p[0] - o[0], p[1] - o[1], p[2] - o[2]]
         };
         let (mut worst, mut joint) = (0f32, 0);
@@ -497,9 +594,11 @@ pub fn rules(
                 (worst, joint) = (gap, j);
             }
         }
-        let rise = (track.joints[r][0][1] - track.joints[r][n - 1][1]).abs();
-        if rise > worst {
-            (worst, joint) = (rise, r);
+        if let Some(r) = track.reference {
+            let rise = (track.joints[r][0][1] - track.joints[r][n - 1][1]).abs();
+            if rise > worst {
+                (worst, joint) = (rise, r);
+            }
         }
         if worst > l.loop_gap * h {
             out.push(finding(
@@ -525,10 +624,12 @@ pub fn rules(
 fn merge(found: Vec<MotionFinding>) -> Vec<MotionFinding> {
     let mut out: Vec<MotionFinding> = Vec::new();
     for f in found {
-        match out
-            .iter_mut()
-            .find(|o| o.code == f.code && o.side == f.side && o.severity == f.severity)
-        {
+        match out.iter_mut().find(|o| {
+            o.code == f.code
+                && o.side == f.side
+                && o.severity == f.severity
+                && (f.code != MotionCode::PartInPart || o.joints == f.joints)
+        }) {
             None => {
                 let mut f = f;
                 f.episodes = vec![(f.start, f.end)];
@@ -695,11 +796,45 @@ pub fn check(
             },
         });
     }
-    let reference = map
-        .get("hips", Side::Center)
-        .map(|m| m.joint)
-        .or_else(|| skeleton.joints.iter().position(|j| j.parent.is_none()));
-    let names: Vec<String> = skeleton.joints.iter().map(|j| j.name.clone()).collect();
+    let body = crate::body::Body::build(skeleton, map, &layout, &owner, &rest);
+    let body_rest = (!body.is_empty()).then(|| body.sample(&layout, &rest));
+    let capsule_names: Vec<String> = body.capsules.iter().map(|c| c.name.clone()).collect();
+    // M007: the rigid parts of a mechanism.
+    let msettings = crate::mechanism::Settings::bundled().ok();
+    let (parts, too_big) = msettings.map_or((Vec::new(), Vec::new()), |s| {
+        crate::mechanism::parts(document, s)
+    });
+    if !too_big.is_empty() {
+        report.uncertainty.push(format!(
+            "крупные детали не проверялись на «деталь в детали»: {}",
+            too_big
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let world = |m: &[[[f32; 4]; 4]], node: NodeId| {
+        m.get(node.0)
+            .map_or(glam::Mat4::IDENTITY, glam::Mat4::from_cols_array_2d)
+    };
+    let part_rest: Vec<glam::Mat4> = parts.iter().map(|p| world(&rest, p.node)).collect();
+    // A mechanism without a skeleton: its parts are the points followed
+    // (jerks, cycles).
+    let by_parts = skeleton.joints.is_empty();
+    let reference = if by_parts {
+        None
+    } else {
+        map.get("hips", Side::Center)
+            .map(|m| m.joint)
+            .or_else(|| skeleton.joints.iter().position(|j| j.parent.is_none()))
+    };
+    let names: Vec<String> = if by_parts {
+        parts.iter().map(|p| p.name.clone()).collect()
+    } else {
+        skeleton.joints.iter().map(|j| j.name.clone()).collect()
+    };
     let core: Vec<usize> = map
         .mapped
         .iter()
@@ -736,23 +871,39 @@ pub fn check(
                     }
                 })
                 .collect(),
-            joints: vec![Vec::with_capacity(n); skeleton.joints.len()],
+            joints: vec![Vec::with_capacity(n); names.len()],
             names: names.clone(),
             reference,
             feet_have_steps: Some(()),
             core: core.clone(),
+            body_rest,
+            capsules: capsule_names.clone(),
             ..Track::default()
         };
         // The sole points of each sample (at most 256 per foot, the same
         // vertices every time) give the steps of the part on the floor.
         let mut soles: [Vec<Vec<[f32; 3]>>; 2] = [Vec::new(), Vec::new()];
+        let mut part_worlds: Vec<Vec<glam::Mat4>> = Vec::new();
         for &t in &track.times.clone() {
             cancel.check()?;
             let m = view.pose_matrices(&layout, Some((c, t, None)), cancel)?;
-            for (j, joint) in skeleton.joints.iter().enumerate() {
-                let w = m.get(joint.node.0).copied().unwrap_or([[0.; 4]; 4]);
-                track.joints[j].push([w[3][0], w[3][1], w[3][2]]);
+            if by_parts {
+                for (j, part) in parts.iter().enumerate() {
+                    let w = world(&m, part.node);
+                    track.joints[j].push(w.w_axis.truncate().to_array());
+                }
+            } else {
+                for (j, joint) in skeleton.joints.iter().enumerate() {
+                    let w = m.get(joint.node.0).copied().unwrap_or([[0.; 4]; 4]);
+                    track.joints[j].push([w[3][0], w[3][1], w[3][2]]);
+                }
             }
+            if parts.len() >= 2 {
+                part_worlds.push(parts.iter().map(|p| world(&m, p.node)).collect());
+            }
+            track
+                .body
+                .push((!body.is_empty()).then(|| body.sample(&layout, &m)));
             for k in 0..2 {
                 let (sample, points) = foot_sample(
                     &feet[k],
@@ -790,6 +941,27 @@ pub fn check(
         report
             .findings
             .extend(rules(&summary, &track, height, settings));
+        if let Some(ms) = msettings {
+            let mut found = part_findings(
+                &summary,
+                &track.times,
+                &parts,
+                &part_rest,
+                &part_worlds,
+                ms,
+                cancel,
+            )?;
+            if found.len() > ms.shown_per_clip {
+                found.sort_by(|a, b| b.value.total_cmp(&a.value));
+                let hidden = found.len() - ms.shown_per_clip;
+                found.truncate(ms.shown_per_clip);
+                report.uncertainty.push(format!(
+                    "клип «{}»: показаны {} худших пар «деталь в детали», ещё {hidden} не показаны",
+                    summary.name, ms.shown_per_clip
+                ));
+            }
+            report.findings.extend(found);
+        }
         report.clips.push(summary);
     }
     if capped > 0 {
@@ -805,6 +977,104 @@ pub fn check(
     }
     report.millis = started.elapsed().as_millis();
     Ok(report)
+}
+
+/// M007 on one clip: pairs of parts that move against each other and go
+/// further into each other than at rest (allowed pairs skipped).
+fn part_findings(
+    clip: &ClipSummary,
+    times: &[f32],
+    parts: &[crate::mechanism::Part],
+    rest: &[glam::Mat4],
+    worlds: &[Vec<glam::Mat4>],
+    settings: &crate::mechanism::Settings,
+    cancel: &Cancellation,
+) -> AssetResult<Vec<MotionFinding>> {
+    use crate::mechanism::{inside, points, world_bounds};
+    let mut out = Vec::new();
+    if parts.len() < 2 || worlds.is_empty() {
+        return Ok(out);
+    }
+    let overlap = |a: (glam::Vec3, glam::Vec3), b: (glam::Vec3, glam::Vec3)| {
+        a.0.cmple(b.1).all() && b.0.cmple(a.1).all()
+    };
+    let moved = |i: usize, j: usize| {
+        let base = worlds[0][j].inverse() * worlds[0][i];
+        worlds.iter().any(|w| {
+            let rel = w[j].inverse() * w[i];
+            !rel.abs_diff_eq(base, 1e-4)
+        })
+    };
+    let mut pairs = 0;
+    for i in 0..parts.len() {
+        for j in 0..parts.len() {
+            if i == j || settings.allows(&parts[i].name, &parts[j].name) || !moved(i, j) {
+                continue;
+            }
+            pairs += 1;
+            if pairs > 2000 {
+                return Ok(out);
+            }
+            cancel.check()?;
+            let n = points(&parts[i]).max(1) as f32;
+            let at_rest = inside(&parts[i], &rest[i], &parts[j], &rest[j].inverse()) as f32 / n;
+            let share: Vec<f32> = worlds
+                .iter()
+                .map(|w| {
+                    if overlap(
+                        world_bounds(&parts[i], &w[i]),
+                        world_bounds(&parts[j], &w[j]),
+                    ) {
+                        inside(&parts[i], &w[i], &parts[j], &w[j].inverse()) as f32 / n
+                    } else {
+                        0.
+                    }
+                })
+                .collect();
+            let deeper = |k: usize| share[k] - at_rest > settings.part_inside;
+            let mut episodes = Vec::new();
+            let mut worst = 0f32;
+            for (a, b) in runs(share.len(), deeper) {
+                if b == a {
+                    continue;
+                }
+                episodes.push((times[a], times[b]));
+                worst = (a..=b).map(|k| share[k] - at_rest).fold(worst, f32::max);
+            }
+            if let (Some(first), Some(last)) = (episodes.first(), episodes.last()) {
+                out.push(MotionFinding {
+                    code: MotionCode::PartInPart,
+                    severity: Severity::Warning,
+                    clip: Some(clip.clip),
+                    clip_name: clip.name.clone(),
+                    start: first.0,
+                    end: last.1,
+                    side: None,
+                    joints: vec![parts[i].name.clone(), parts[j].name.clone()],
+                    value: worst,
+                    limit: settings.part_inside,
+                    note: format!(
+                        "«{}» входит в «{}»: {:.0}% её точек глубже, чем в покое{}{}",
+                        parts[i].name,
+                        parts[j].name,
+                        worst * 100.,
+                        if episodes.len() > 1 {
+                            format!(" · эпизодов {}", episodes.len())
+                        } else {
+                            String::new()
+                        },
+                        if crate::mechanism::twin(&parts[i].name, &parts[j].name) {
+                            " · похоже на двойника детали (копия с .001): одна движется, другая нет"
+                        } else {
+                            ""
+                        }
+                    ),
+                    episodes,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The foot's lowest point, contact and heel/toe tilt in one pose, and up
@@ -905,6 +1175,9 @@ mod tests {
             reference: Some(0),
             feet_have_steps: None,
             core: Vec::new(),
+            body: Vec::new(),
+            body_rest: None,
+            capsules: Vec::new(),
         }
     }
     fn on_floor(x: f32) -> Option<FootSample> {
@@ -1000,6 +1273,48 @@ mod tests {
             f.iter()
                 .all(|f| f.code == MotionCode::Sliding && f.severity == Severity::Information)
         );
+    }
+
+    #[test]
+    fn a_hand_deeper_than_at_rest_and_crossed_legs_are_found() {
+        use crate::body::BodySample;
+        let mut t = track(|k, _| on_floor(k as f32 * 0.2), |j, _| [0., j as f32, 0.]);
+        t.capsules = vec!["chest".into()];
+        // At rest the left hand already touches (depth 0.01): only more counts.
+        t.body_rest = Some(BodySample {
+            hands: [Some((0.01, 0)), Some((-0.2, 0))],
+            legs: Some((-0.2, 0.3, 0.2)),
+        });
+        t.body = (0..31)
+            .map(|i| {
+                Some(BodySample {
+                    hands: [
+                        Some((if (10..14).contains(&i) { 0.12 } else { 0.02 }, 0)),
+                        Some((if i == 20 { 0.2 } else { -0.2 }, 0)),
+                    ],
+                    legs: Some(if (5..9).contains(&i) {
+                        (0.1, if i == 6 { 0.05 } else { 0.3 }, 0.2)
+                    } else {
+                        (-0.2, 0.3, 0.2)
+                    }),
+                })
+            })
+            .collect();
+        let f = rules(&clip(false), &t, 1.8, settings());
+        let hands: Vec<_> = f
+            .iter()
+            .filter(|f| f.code == MotionCode::HandInBody)
+            .collect();
+        assert_eq!(hands.len(), 1, "one sample is a graze: {hands:?}");
+        assert_eq!(hands[0].side, Some(Side::Left));
+        assert_eq!(hands[0].joints, ["chest"]);
+        assert!((hands[0].value - 0.11).abs() < 1e-5);
+        let legs: Vec<_> = f
+            .iter()
+            .filter(|f| f.code == MotionCode::LegsCross)
+            .collect();
+        assert_eq!(legs.len(), 1);
+        assert_eq!(legs[0].severity, Severity::Warning, "the shins met");
     }
 
     #[test]

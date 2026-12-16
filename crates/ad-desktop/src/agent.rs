@@ -138,7 +138,7 @@ pub fn registry() -> Registry {
             "motion_findings",
             "Находки движения",
             Kind::Read,
-            "The latest motion check of the shown revision (ADR-0087): every finding — foot under the floor, floating, sliding, not flat, jerk, open cycle, rest pose off the floor — with clip, time, episodes, side, joints, the measured value and its limit. Filter by clip (name or index) and rule (M001…).",
+            "The latest motion check of the shown revision (ADR-0087): every finding — foot under the floor, floating, sliding, not flat, legs crossed, hand in the body, a mechanism's part in another, jerk, open cycle, rest pose off the floor — with clip, time, episodes, side, joints, the measured value and its limit. Filter by clip (name or index) and rule (M001…).",
             json!({
                 "type": "object",
                 "properties": {

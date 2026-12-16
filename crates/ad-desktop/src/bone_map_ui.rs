@@ -301,4 +301,158 @@ mod tests {
             }
         }
     }
+
+    /// Calibration picture (not run by default): AD_MOTION_PICTURE =
+    /// "model.glb|clip name part|seconds|out.png" — the posed model.
+    #[test]
+    #[ignore]
+    fn motion_picture() {
+        let Ok(spec) = std::env::var("AD_MOTION_PICTURE") else {
+            return;
+        };
+        let parts: Vec<&str> = spec.split('|').collect();
+        let cancel = ad_document::Cancellation::default();
+        let asset = crate::imports::prepare(&crate::worker::Request {
+            ticket: 1,
+            input: std::path::PathBuf::from(parts[0]),
+            cancel: cancel.clone(),
+        })
+        .unwrap();
+        let document = asset.document();
+        let clip = document
+            .animation_clips()
+            .iter()
+            .position(|c| c.name.contains(parts[1]))
+            .unwrap();
+        let time: f32 = parts[2].parse().unwrap();
+        let scene = document
+            .view()
+            .animated_snapshot(
+                clip,
+                time,
+                None,
+                ad_document::ImportLimits::default(),
+                &cancel,
+            )
+            .unwrap();
+        let focus = crate::finding_focus::Focus {
+            document: document.id(),
+            revision: document.revision(),
+            mesh: ad_document::MeshId(0),
+            title: String::new(),
+            count: 0,
+            fetched: 0,
+            drawn: 0,
+            instances: 0,
+            segments: Vec::new(),
+            points: Vec::new(),
+            bounds: None,
+        };
+        for (suffix, back) in [("front", [0., 0.1, 1.]), ("side", [1., 0.1, 0.])] {
+            let shot = crate::snapshot::render_from(
+                &scene,
+                &focus,
+                back,
+                [255, 220, 0],
+                520,
+                640,
+                &cancel,
+            )
+            .unwrap();
+            let out = parts[3].replace(".png", &format!("-{suffix}.png"));
+            std::fs::write(out, crate::snapshot::png(&shot).unwrap()).unwrap();
+        }
+        println!(
+            "picture clip={} t={time}",
+            document.animation_clips()[clip].name
+        );
+        // Ground truth: hand vertices inside the rest of the mesh (ray parity).
+        let view = document.view();
+        let layout = view
+            .skin_layout_without_morphs(ad_document::ImportLimits::default(), &cancel)
+            .unwrap()
+            .unwrap();
+        let skeleton = ad_analysis::bones::Skeleton::of(document, &cancel).unwrap();
+        let map =
+            ad_analysis::bones::map(&skeleton, ad_analysis::bones::Profile::humanoid().unwrap());
+        let rig = document.rig();
+        let owner: Vec<Option<ad_document::NodeId>> = layout
+            .vertices
+            .iter()
+            .map(|v| {
+                let (k, w) = v
+                    .weights
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))?;
+                (*w >= 0.5)
+                    .then(|| layout.slot_node(v.slots[k], rig))
+                    .flatten()
+            })
+            .collect();
+        for side in [
+            ad_analysis::bones::Side::Left,
+            ad_analysis::bones::Side::Right,
+        ] {
+            let Some(hand) = map.get("hand", side) else {
+                continue;
+            };
+            let under: Vec<ad_document::NodeId> = (0..skeleton.joints.len())
+                .filter(|&j| {
+                    let mut at = Some(j);
+                    while let Some(i) = at {
+                        if i == hand.joint {
+                            return true;
+                        }
+                        at = skeleton.joints[i].parent;
+                    }
+                    false
+                })
+                .map(|j| skeleton.joints[j].node)
+                .collect();
+            let is_hand = |v: usize| owner[v].is_some_and(|n| under.contains(&n));
+            let hand_verts: Vec<usize> =
+                (0..layout.vertices.len()).filter(|&v| is_hand(v)).collect();
+            let pos = &scene.positions;
+            let mut inside = 0;
+            for &v in &hand_verts {
+                let p = pos[v];
+                let mut crossings = 0;
+                for tri in scene.indices.as_chunks::<3>().0 {
+                    let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    if is_hand(a) && is_hand(b) && is_hand(c) {
+                        continue;
+                    }
+                    let (pa, pb, pc) = (pos[a], pos[b], pos[c]);
+                    let d = |u: [f32; 3], w: [f32; 3]| {
+                        (u[1] - p[1]) * (w[2] - p[2]) - (u[2] - p[2]) * (w[1] - p[1])
+                    };
+                    let (s1, s2, s3) = (d(pa, pb), d(pb, pc), d(pc, pa));
+                    if !((s1 > 0. && s2 > 0. && s3 > 0.) || (s1 < 0. && s2 < 0. && s3 < 0.)) {
+                        continue;
+                    }
+                    let n = [
+                        (pb[1] - pa[1]) * (pc[2] - pa[2]) - (pb[2] - pa[2]) * (pc[1] - pa[1]),
+                        (pb[2] - pa[2]) * (pc[0] - pa[0]) - (pb[0] - pa[0]) * (pc[2] - pa[2]),
+                        (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]),
+                    ];
+                    if n[0].abs() < 1e-12 {
+                        continue;
+                    }
+                    let x = pa[0] + (n[1] * (pa[1] - p[1]) + n[2] * (pa[2] - p[2])) / n[0];
+                    if x > p[0] {
+                        crossings += 1;
+                    }
+                }
+                if crossings % 2 == 1 {
+                    inside += 1;
+                }
+            }
+            println!(
+                "truth side={side:?} hand_vertices={} inside_mesh={inside} ({:.0}%)",
+                hand_verts.len(),
+                inside as f32 * 100. / hand_verts.len().max(1) as f32
+            );
+        }
+    }
 }

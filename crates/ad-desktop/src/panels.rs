@@ -1726,7 +1726,6 @@ impl ViewerUi {
                     asset,
                     self.motion.as_deref(),
                     self.motion_running,
-                    self.bone_map.is_some(),
                     &mut actions.motion_check,
                 );
                 Self::heading(ui, "Движение корня");

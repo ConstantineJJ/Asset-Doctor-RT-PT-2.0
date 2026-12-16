@@ -8,7 +8,8 @@ use std::sync::Arc;
 /// What a background motion check reads.
 pub struct MotionInput {
     pub session: Arc<ad_commands::Session>,
-    pub bones: Arc<crate::bone_map_ui::BoneMapView>,
+    /// None for a model without a skin (a mechanism): its parts are checked.
+    pub bones: Option<Arc<crate::bone_map_ui::BoneMapView>>,
 }
 pub type Motions = crate::worker::Worker<MotionInput, MotionReport>;
 pub fn new_motions() -> Motions {
@@ -18,13 +19,29 @@ pub fn new_motions() -> Motions {
                 ad_document::AssetError::new(ad_document::ErrorCode::InvalidFormat, e)
             })?;
             let input = &request.input;
-            ad_analysis::motion::check(
-                input.session.document(),
-                &input.bones.skeleton,
-                &input.bones.map,
-                settings,
-                &request.cancel,
-            )
+            match &input.bones {
+                Some(bones) => ad_analysis::motion::check(
+                    input.session.document(),
+                    &bones.skeleton,
+                    &bones.map,
+                    settings,
+                    &request.cancel,
+                ),
+                None => {
+                    let skeleton = ad_analysis::bones::Skeleton::default();
+                    let profile = ad_analysis::bones::Profile::humanoid().map_err(|e| {
+                        ad_document::AssetError::new(ad_document::ErrorCode::InvalidFormat, e)
+                    })?;
+                    let map = ad_analysis::bones::map(&skeleton, profile);
+                    ad_analysis::motion::check(
+                        input.session.document(),
+                        &skeleton,
+                        &map,
+                        settings,
+                        &request.cancel,
+                    )
+                }
+            }
         },
         "Проверка движения прервана внутренней ошибкой",
     )
@@ -72,17 +89,16 @@ pub fn section(
     asset: Option<&crate::imports::PreparedAsset>,
     report: Option<&MotionReport>,
     running: bool,
-    has_skeleton: bool,
     check: &mut bool,
 ) {
-    if !has_skeleton {
-        ui.weak("У модели нет скелета со скином — проверять движение нечем.");
+    if asset.is_none_or(|a| a.document().animation_clips().is_empty()) {
+        ui.weak("У модели нет клипов — проверять движение нечем.");
         return;
     }
     ui.horizontal(|ui| {
         let button = ui
             .add_enabled(!running, egui::Button::new("Проверить движение"))
-            .on_hover_text("Каждый клип по кадрам (30 в секунду): стопа под полом, висит, скользит, стоит не ровно, рывки, незамкнутые циклы. Пол — Y = 0. Модель не меняется.");
+            .on_hover_text("Каждый клип по кадрам (30 в секунду): стопа под полом, висит, скользит, стоит не ровно, ноги перекрещены, кисть в теле, деталь механизма в детали, рывки, незамкнутые циклы. Пол — Y = 0. Модель не меняется.");
         if button.clicked() {
             *check = true;
         }
