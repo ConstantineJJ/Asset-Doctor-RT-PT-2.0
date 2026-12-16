@@ -283,6 +283,8 @@ pub struct Actions {
     pub reset_view_settings: bool,
     /// ADR-0076 P9.1: «Папка настроек».
     pub open_settings_folder: bool,
+    /// ADR-0085: the owner's «Отключить» beside «Агент: имя».
+    pub agent_disconnect: bool,
     /// ADR-0076 P9.2: open a file or folder in Windows (a crash report,
     /// the logs folder).
     pub open_path: Option<std::path::PathBuf>,
@@ -639,6 +641,12 @@ pub struct ViewerUi {
     /// Owner 2026-12-16: the selection is frozen — viewport clicks do not
     /// change it and only the selected objects can be hit (and dragged).
     pub selection_frozen: bool,
+    /// ADR-0085: «Настройки» → «Агенты» (all off by default).
+    pub agents: crate::agent::Switches,
+    /// The connected agent's name (status line «Агент: имя»).
+    pub agent_client: Option<String>,
+    /// What the channel is doing, under the switches.
+    pub agent_note: String,
     joint_drag: Option<(skeleton_ui::JointHandle, [f32; 2], [f32; 4])>,
     /// ADR-0063: the ring turn in progress (model gizmo: axis and track;
     /// joint gizmo: the track of the dragged ring).
@@ -961,6 +969,9 @@ impl Default for ViewerUi {
             joint_gizmo_size: 1.,
             gizmo_size: 1.,
             selection_frozen: false,
+            agents: Default::default(),
+            agent_client: None,
+            agent_note: String::new(),
             joint_drag: None,
             model_turn: None,
             model_free_drag: None,

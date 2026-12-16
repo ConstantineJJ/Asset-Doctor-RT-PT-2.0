@@ -49,6 +49,7 @@ dependencies = [
 name = "ad-desktop"
 version = "2.21.0"
 dependencies = [
+ "ad-agent",
  "ad-analysis",
  "ad-card",
  "ad-commands",

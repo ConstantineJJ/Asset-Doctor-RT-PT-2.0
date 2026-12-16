@@ -12,6 +12,8 @@ macro_rules! eprintln {
 }
 
 mod accent;
+mod agent;
+mod agent_pipe;
 mod camera;
 mod card_export;
 mod compare;
@@ -186,6 +188,19 @@ struct App {
     frozen_on: Option<ad_document::DocumentId>,
     /// --smoke-freeze: checks the selection freeze once a model is shown.
     smoke_freeze: bool,
+    /// ADR-0085: the agent channel (only while «Канал агентов» is on).
+    agent: Option<agent_pipe::Channel>,
+    agent_registry: std::sync::Arc<ad_agent::tools::Registry>,
+    /// The endpoint file this run wrote (removed when the channel closes).
+    agent_endpoint: Option<PathBuf>,
+    /// The connected agent: connection number and name.
+    agent_conn: Option<(u64, String)>,
+    /// Scans an agent started: connection, task id, level.
+    agent_tasks: Vec<(u64, String, scan::Level)>,
+    agent_task_seq: u64,
+    /// --smoke-agent: a client in this process talks to the channel.
+    smoke_agent: Option<std::thread::JoinHandle<Result<String, String>>>,
+    smoke_agent_wanted: bool,
     smoke_select: bool,
     /// --camera-view: applied once a model is shown.
     initial_view: Option<camera::View>,
@@ -489,6 +504,7 @@ impl App {
             self.measure_status = Some(m.abort("closed before the measurement ended"));
         }
         self.save_view_settings(true);
+        self.close_agent_channel("AD закрывается");
         // ADR-0076 P9.2: a normal exit — the marker goes; P9.3: the copy of
         // unsaved edits too (closing passed the unsaved question), but not
         // when the program stops on an error.
@@ -4431,6 +4447,323 @@ impl App {
             None => eprintln!("selection_cleared"),
         }
     }
+    /// ADR-0085: opens or closes the channel by the owner's switch, takes
+    /// what the pipe thread reported and answers the agent's requests.
+    fn agent_tick(&mut self) {
+        if self.smoke_agent_wanted && self.current.is_some() && self.agent.is_none() {
+            self.ui.agents = agent::Switches {
+                channel: true,
+                scan: true,
+                ..Default::default()
+            };
+        }
+        match (self.ui.agents.channel, self.agent.is_some()) {
+            (true, false) => self.open_agent_channel(),
+            (false, true) => self.close_agent_channel("канал выключен владельцем"),
+            _ => {}
+        }
+        let Some(channel) = self.agent.as_ref() else {
+            return;
+        };
+        let events = channel.poll();
+        let mut failed = None;
+        for event in events {
+            match event {
+                agent_pipe::Event::Connected {
+                    conn,
+                    client,
+                    version,
+                    pid,
+                } => {
+                    eprintln!(
+                        "agent_connected conn={conn} client={client:?} version={version:?} pid={pid}"
+                    );
+                    self.ui
+                        .set_status(format!("Агент подключился: {client}"), false);
+                    self.ui.agent_client = Some(client.clone());
+                    self.agent_conn = Some((conn, client));
+                }
+                agent_pipe::Event::Request { conn, id, request } => {
+                    let reply = self.agent_answer(conn, request);
+                    if let Some(channel) = self.agent.as_ref() {
+                        channel.send(conn, ad_agent::session::answer(&id, reply));
+                    }
+                }
+                agent_pipe::Event::Closed { conn, reason } => {
+                    eprintln!("agent_disconnected conn={conn} reason={reason:?}");
+                    if self.agent_conn.as_ref().is_some_and(|c| c.0 == conn) {
+                        let name = self.agent_conn.take().map(|c| c.1).unwrap_or_default();
+                        self.ui.agent_client = None;
+                        self.ui
+                            .set_status(format!("Агент отключился: {name}"), false);
+                    }
+                    self.agent_tasks.retain(|t| t.0 != conn);
+                }
+                agent_pipe::Event::Failed(error) => failed = Some(error),
+            }
+        }
+        if let Some(error) = failed {
+            eprintln!("agent_channel_failed error={error:?}");
+            self.ui.agents.channel = false;
+            self.close_agent_channel(&format!("сбой канала: {error}"));
+            self.ui
+                .set_status(format!("Канал агентов закрыт после сбоя: {error}"), true);
+        }
+        self.agent_finished_scans();
+        self.advance_agent_smoke();
+    }
+    fn open_agent_channel(&mut self) {
+        let name = agent_pipe::pipe_name();
+        let session = std::process::id().to_string();
+        match agent_pipe::Channel::start(
+            name.clone(),
+            self.agent_registry.clone(),
+            env!("CARGO_PKG_VERSION").to_owned(),
+            session,
+        ) {
+            Ok(channel) => {
+                let started = history::now();
+                self.agent_endpoint = data_dir::root().map(|root| agent::endpoint_path(&root));
+                if let Some(path) = self.agent_endpoint.as_ref()
+                    && let Err(error) = agent::write_endpoint(
+                        path,
+                        &agent::endpoint(&name, env!("CARGO_PKG_VERSION"), started),
+                    )
+                {
+                    eprintln!(
+                        "agent_endpoint_failed path={} error={error}",
+                        path.display()
+                    );
+                }
+                eprintln!(
+                    "agent_channel_open pipe={name} tools={}",
+                    self.agent_registry.len()
+                );
+                self.ui.agent_note = format!("Канал открыт: {name}");
+                self.agent = Some(channel);
+            }
+            Err(error) => {
+                eprintln!("agent_channel_failed error={error:?}");
+                self.ui.agents.channel = false;
+                self.ui.agent_note = format!("Канал не открыт: {error}");
+                self.ui
+                    .set_status(format!("Канал агентов не открыт: {error}"), true);
+            }
+        }
+    }
+    fn close_agent_channel(&mut self, why: &str) {
+        let Some(channel) = self.agent.take() else {
+            return;
+        };
+        // Dropping the channel stops its thread and closes the pipe.
+        drop(channel);
+        if let Some(path) = self.agent_endpoint.take() {
+            agent::remove_endpoint(&path);
+        }
+        self.agent_conn = None;
+        self.agent_tasks.clear();
+        self.ui.agent_client = None;
+        self.ui.agent_note = "Канал закрыт".into();
+        eprintln!("agent_channel_closed why={why:?}");
+    }
+    /// One request of connection `conn`, answered from the shown model.
+    fn agent_answer(
+        &mut self,
+        conn: u64,
+        request: ad_agent::session::Request,
+    ) -> Result<serde_json::Value, ad_agent::rpc::Error> {
+        use ad_agent::rpc::{Code, Error};
+        let switches = self.ui.agents;
+        let call = match request {
+            ad_agent::session::Request::ListTools => {
+                return Ok(self.agent_registry.list(|k| switches.allows(k)));
+            }
+            ad_agent::session::Request::Call(call) => call,
+        };
+        if !switches.allows(call.kind) {
+            let switch = agent::Switches::label(call.kind);
+            eprintln!("agent_refused tool={} switch={switch:?}", call.tool);
+            return Err(Error::new(
+                Code::NotAllowed,
+                format!("the owner's switch «{switch}» is off"),
+            )
+            .with("switch", serde_json::json!(switch)));
+        }
+        if call.tool == "scan_run" {
+            return self.agent_scan(conn, &call);
+        }
+        let models = self.agent_models();
+        let (path, dirty, read_only) = if self.parked.is_none() {
+            (self.working_path.as_deref(), self.is_dirty(), false)
+        } else {
+            let path = self
+                .compare
+                .shown
+                .and_then(|s| self.compare.slots.get(s)?.as_ref()?.path.as_deref());
+            (path, false, true)
+        };
+        let ctx = agent::Context {
+            asset: self.current.as_ref(),
+            path,
+            dirty,
+            read_only,
+            scan: self.ui.scan.as_deref(),
+            scan_running: self.scan_running,
+            models,
+            history: self.history.as_ref(),
+            run: u64::from(std::process::id()),
+        };
+        agent::answer(&call, &ctx)
+    }
+    /// `scan_run`: the same scan as the owner's buttons, in the background.
+    fn agent_scan(
+        &mut self,
+        conn: u64,
+        call: &ad_agent::tools::Call,
+    ) -> Result<serde_json::Value, ad_agent::rpc::Error> {
+        use ad_agent::rpc::{Code, Error};
+        let key = call
+            .arguments
+            .get("level")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("deep");
+        let level = agent::level_of(key)
+            .ok_or_else(|| Error::new(Code::InvalidParams, format!("no scan level {key:?}")))?;
+        let Some(asset) = self.current.as_ref() else {
+            return Err(Error::new(Code::UnknownDocument, "AD shows no model"));
+        };
+        let snapshot = (asset.document().id().0, asset.document().revision());
+        if let Some(running) = self.scan_running {
+            return Err(Error::new(
+                Code::Busy,
+                format!(
+                    "a {} scan is running; wait for it",
+                    agent::level_key(running)
+                ),
+            )
+            .with("running", serde_json::json!(agent::level_key(running))));
+        }
+        self.agent_task_seq += 1;
+        let task = format!("scan-{}", self.agent_task_seq);
+        let client = self
+            .agent_conn
+            .as_ref()
+            .map(|c| c.1.clone())
+            .unwrap_or_default();
+        eprintln!("agent_scan task={task} level={key} client={client:?}");
+        self.start_scan(level);
+        self.agent_tasks.push((conn, task.clone(), level));
+        Ok(ad_agent::tools::envelope(
+            serde_json::json!({"task": task, "level": key, "started": true}),
+            Some(snapshot),
+            &call.warnings,
+            &[],
+        ))
+    }
+    /// `task/finished` for the agent's scans once nothing runs any more.
+    fn agent_finished_scans(&mut self) {
+        if self.scan_running.is_some() || self.agent_tasks.is_empty() {
+            return;
+        }
+        let tasks = std::mem::take(&mut self.agent_tasks);
+        let Some(channel) = self.agent.as_ref() else {
+            return;
+        };
+        let current = self
+            .current
+            .as_ref()
+            .map(|a| (a.document().id(), a.document().revision()));
+        for (conn, task, level) in tasks {
+            let done = self
+                .ui
+                .scan
+                .as_deref()
+                .filter(|s| s.level == level && Some((s.document, s.revision)) == current);
+            let params = serde_json::json!({
+                "task": task,
+                "level": agent::level_key(level),
+                "ok": done.is_some(),
+                "document": current.map(|c| c.0.0),
+                "revision": current.map(|c| c.1),
+                "cards": done.map(|s| s.cards.len()),
+                "millis": done.map(|s| s.millis as u64),
+            });
+            eprintln!("agent_task_finished task={task} ok={}", done.is_some());
+            channel.send(conn, ad_agent::rpc::notification("task/finished", params));
+        }
+    }
+    /// The models open in AD for `model_list`.
+    fn agent_models(&self) -> Vec<agent::ModelEntry> {
+        let entry = |asset: &PreparedAsset, path: Option<&std::path::Path>, place, slot, shown| {
+            agent::ModelEntry {
+                document: asset.document().id().0,
+                revision: asset.document().revision(),
+                name: asset.document().name().to_owned(),
+                path: path.map(std::path::Path::to_path_buf),
+                place,
+                slot,
+                shown,
+            }
+        };
+        let mut models = Vec::new();
+        if self.parked.is_none() {
+            if let Some(asset) = self.current.as_ref() {
+                models.push(entry(
+                    asset,
+                    self.working_path.as_deref(),
+                    "basic",
+                    None,
+                    true,
+                ));
+            }
+            return models;
+        }
+        for slot in 0..self.compare.slots.len() {
+            if let (Some(asset), Some(e)) =
+                (self.slot_asset(slot), self.compare.slots[slot].as_ref())
+            {
+                let basic = self.compare.basic_slot() == Some(slot);
+                let path = if basic {
+                    self.parked.as_ref().and_then(|p| p.working_path.as_deref())
+                } else {
+                    e.path.as_deref()
+                };
+                models.push(entry(
+                    asset,
+                    path,
+                    if basic { "basic" } else { "compare" },
+                    Some(slot),
+                    self.compare.shown == Some(slot),
+                ));
+            }
+        }
+        models
+    }
+    /// --smoke-agent: once the channel is open, a client in this process
+    /// talks to it over the real pipe; the result is printed for the script.
+    fn advance_agent_smoke(&mut self) {
+        if self.smoke_agent_wanted && self.agent.is_some() && self.smoke_agent.is_none() {
+            let name = agent_pipe::pipe_name();
+            self.smoke_agent = Some(std::thread::spawn(move || agent_smoke_client(&name)));
+            return;
+        }
+        if self
+            .smoke_agent
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            self.smoke_agent_wanted = false;
+            let result = self.smoke_agent.take().map(|t| {
+                t.join()
+                    .unwrap_or_else(|_| Err("the client panicked".into()))
+            });
+            match result {
+                Some(Ok(line)) => eprintln!("agent_smoke {line} ok=true"),
+                Some(Err(error)) => eprintln!("agent_smoke error={error:?} ok=false"),
+                None => {}
+            }
+        }
+    }
     /// Owner 2026-12-16: while the selection is frozen a click in the
     /// viewport does not change it; says so in the status line.
     fn selection_frozen_notice(&mut self) -> bool {
@@ -6772,6 +7105,11 @@ impl App {
             self.pending_guard = Some(AfterSave::Close);
         }
         // ADR-0076 P9.1: the settings folder and the reset of the view.
+        if actions.agent_disconnect
+            && let Some(channel) = self.agent.as_ref()
+        {
+            channel.kick();
+        }
         if actions.open_settings_folder
             && let Some(folder) = self.view_settings_path.as_ref().and_then(|p| p.parent())
             && let Err(error) = std::fs::create_dir_all(folder).and_then(|()| {
@@ -7136,6 +7474,7 @@ impl App {
         // ADR-0083: before any early return, so a finished scan is taken
         // also while an import or an edit runs.
         self.advance_scan();
+        self.agent_tick();
         self.advance_card_export();
         self.advance_picture();
         self.refresh_model_history();
@@ -7437,6 +7776,7 @@ impl App {
                         && self.restored_from.is_none()
                         && !matches!(self.smoke_scan, 1 | 2)
                         && !matches!(self.smoke_cards, 1..=3)
+                        && !self.smoke_agent_wanted
                         && self.recovering.is_none() =>
                 {
                     native::request_close(window)?;
@@ -7860,6 +8200,141 @@ struct Marquee {
     active: bool,
 }
 
+/// --smoke-agent: the test client — initialize, tools/list, the read tools,
+/// a refused call, a scan with its task/finished; one summary line.
+fn agent_smoke_client(name: &str) -> Result<String, String> {
+    use serde_json::{Value, json};
+    use std::io::{Read, Write};
+    struct Client {
+        pipe: std::fs::File,
+        reader: ad_agent::framing::FrameReader,
+        buffer: Vec<u8>,
+        id: i64,
+        notifications: Vec<Value>,
+    }
+    impl Client {
+        fn next(&mut self) -> Result<Value, String> {
+            loop {
+                if let Some(frame) = self.reader.next_frame() {
+                    return frame
+                        .map_err(|e| format!("{e:?}"))?
+                        .map_err(|e| format!("bad JSON from AD: {e}"));
+                }
+                let n = self
+                    .pipe
+                    .read(&mut self.buffer)
+                    .map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("AD closed the pipe".into());
+                }
+                self.reader.push(&self.buffer[..n]);
+            }
+        }
+        /// The answer with our id; notifications on the way are kept.
+        fn ask(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.id += 1;
+            let message =
+                json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
+            self.pipe
+                .write_all(&ad_agent::framing::encode(&message))
+                .map_err(|e| e.to_string())?;
+            loop {
+                let answer = self.next()?;
+                if answer.get("id") == Some(&json!(self.id)) {
+                    return Ok(answer);
+                }
+                self.notifications.push(answer);
+            }
+        }
+        fn notification(&mut self, method: &str) -> Result<Value, String> {
+            if let Some(i) = self
+                .notifications
+                .iter()
+                .position(|n| n["method"] == method)
+            {
+                return Ok(self.notifications.remove(i));
+            }
+            loop {
+                let message = self.next()?;
+                if message["method"] == method {
+                    return Ok(message);
+                }
+            }
+        }
+    }
+    let pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(name)
+        .map_err(|e| format!("open {name}: {e}"))?;
+    let mut client = Client {
+        pipe,
+        reader: ad_agent::framing::FrameReader::new(),
+        buffer: vec![0u8; 64 << 10],
+        id: 0,
+        notifications: Vec::new(),
+    };
+    let init = client.ask(
+        "initialize",
+        json!({"protocol": "ad.agent/1", "client": {"name": "smoke-diagnostician", "version": "1"}}),
+    )?;
+    let tools = client.ask("tools/list", json!({}))?["result"]["tools"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let call = |name: &str, arguments: Value| json!({"name": name, "arguments": arguments});
+    let summary = client.ask("tools/call", call("model_summary", json!({})))?;
+    let triangles = summary["result"]["content"]["triangles"]
+        .as_u64()
+        .unwrap_or(0);
+    let revision = summary["result"]["revision"].as_u64();
+    let findings = client.ask("tools/call", call("findings_list", json!({"limit": 5})))?;
+    let total = findings["result"]["content"]["total"].as_u64().unwrap_or(0);
+    let card = if total > 0 {
+        let card = client.ask("tools/call", call("finding_card", json!({"index": 0})))?;
+        card["result"]["content"]["card"]["schema"] == "ad.card/1"
+    } else {
+        true
+    };
+    let models =
+        client.ask("tools/call", call("model_list", json!({})))?["result"]["content"]["models"]
+            .as_array()
+            .map_or(0, Vec::len);
+    let unknown =
+        client.ask("tools/call", call("no_such_tool", json!({})))?["error"]["data"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+    let scan = client.ask("tools/call", call("scan_run", json!({"level": "deep"})))?;
+    let task = scan["result"]["content"]["task"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let finished = client.notification("task/finished")?;
+    let deep =
+        client.ask("tools/call", call("scan_cards", json!({})))?["result"]["content"]["cards"]
+            .as_array()
+            .map_or(0, Vec::len);
+    let ok = init["result"]["protocol"] == "ad.agent/1"
+        && tools >= 7
+        && triangles > 0
+        && revision.is_some()
+        && card
+        && models >= 1
+        && unknown == "unknown_tool"
+        && !task.is_empty()
+        && finished["params"]["task"] == task.as_str()
+        && finished["params"]["ok"] == true
+        && deep > 0;
+    if !ok {
+        return Err(format!(
+            "tools={tools} triangles={triangles} findings={total} card={card} models={models} unknown={unknown} task={task:?} finished={finished} deep_cards={deep}"
+        ));
+    }
+    Ok(format!(
+        "tools={tools} triangles={triangles} findings={total} card={card} models={models} refused={unknown} scan={task} deep_cards={deep}"
+    ))
+}
+
 /// Window title prefix with the program version (Cargo workspace version).
 pub(crate) const APP_TITLE: &str = concat!("Asset Doctor RT-PT v", env!("CARGO_PKG_VERSION"));
 
@@ -8036,6 +8511,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_work_tree = false;
     let mut smoke_select = false;
     let mut smoke_freeze = false;
+    let mut smoke_agent = false;
     // ADR-0049 updates. The updater passes these on to the restarted
     // program so that a smoke run keeps using its own files.
     let mut updates = updates::Updates::default();
@@ -8190,6 +8666,7 @@ fn run() -> GpuResult<()> {
             "--smoke-work-tree" => smoke_work_tree = true,
             "--smoke-select" => smoke_select = true,
             "--smoke-freeze" => smoke_freeze = true,
+            "--smoke-agent" => smoke_agent = true,
             "--channel" => {
                 ui.channel = args
                     .next()
@@ -8469,6 +8946,14 @@ fn run() -> GpuResult<()> {
         marquee: None,
         frozen_on: None,
         smoke_freeze,
+        agent: None,
+        agent_registry: std::sync::Arc::new(agent::registry()),
+        agent_endpoint: None,
+        agent_conn: None,
+        agent_tasks: Vec::new(),
+        agent_task_seq: 0,
+        smoke_agent: None,
+        smoke_agent_wanted: smoke_agent,
         smoke_select,
         initial_view,
         smoke_input,

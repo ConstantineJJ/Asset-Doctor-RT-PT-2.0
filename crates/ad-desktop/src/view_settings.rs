@@ -97,6 +97,13 @@ impl ViewerUi {
                 },
                 "vsync": self.vsync,
             },
+            // ADR-0085: the agent channel and what agents may do.
+            "agents": {
+                "channel": self.agents.channel,
+                "scan": self.agents.scan,
+                "edit": self.agents.edit,
+                "handoff": self.agents.handoff,
+            },
             "lamp": {
                 "enabled": l.enabled,
                 "direction": l.direction,
@@ -270,6 +277,12 @@ impl ViewerUi {
                     None => bad.push("window_place".into()),
                 }
             }
+        }
+        if let Some(agents) = value.get("agents") {
+            flag(agents, "channel", &mut self.agents.channel, &mut bad);
+            flag(agents, "scan", &mut self.agents.scan, &mut bad);
+            flag(agents, "edit", &mut self.agents.edit, &mut bad);
+            flag(agents, "handoff", &mut self.agents.handoff, &mut bad);
         }
         if let Some(graphics) = value.get("graphics") {
             flag(graphics, "vsync", &mut self.vsync, &mut bad);

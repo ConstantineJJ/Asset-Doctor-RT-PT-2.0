@@ -691,6 +691,23 @@ impl ViewerUi {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     self.bug_button(ui);
+                                    // ADR-0085: the connected agent and the
+                                    // owner's way to end its connection.
+                                    if let Some(name) = self.agent_client.clone() {
+                                        if ui
+                                            .button("Отключить")
+                                            .hint("Разорвать соединение агента; канал остаётся открытым, агент может подключиться снова")
+                                            .clicked()
+                                        {
+                                            actions.agent_disconnect = true;
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("Агент: {name}"))
+                                                .color(Color32::from_rgb(150, 210, 255)),
+                                        )
+                                        .hint("К AD подключён агент через канал агентов (ADR-0085)");
+                                        ui.separator();
+                                    }
                                     if ui.available_width() > 520. {
                                         ui.label(
                                             RichText::new("Vulkan · геометрия и базовые цвета")
@@ -809,6 +826,8 @@ impl ViewerUi {
         ui.separator();
         self.graphics_settings(ui, actions);
         ui.separator();
+        self.agent_settings(ui);
+        ui.separator();
         Self::heading(ui, "Анимация");
         ui.checkbox(
             &mut self.autoplay,
@@ -830,6 +849,35 @@ impl ViewerUi {
             actions.exit = true;
             self.menu = None;
         }
+    }
+
+    /// ADR-0085: «Агенты» — the channel and what agents may do.
+    fn agent_settings(&mut self, ui: &mut egui::Ui) {
+        // Folded: one line in the menu until opened.
+        let title = match (&self.agent_client, self.agents.channel) {
+            (Some(name), _) => format!("Агенты · подключён {name}"),
+            (None, true) => "Агенты · канал открыт".to_owned(),
+            (None, false) => "Агенты · выключено".to_owned(),
+        };
+        egui::CollapsingHeader::new(RichText::new(title).strong())
+            .id_salt("agent_settings")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.weak("Агенты (Диагност через ConHub) работают инструментами AD. Только этот компьютер и ваша учётная запись Windows; сохранение поверх файла — только ваше «Сохранить».");
+                ui.checkbox(&mut self.agents.channel, "Канал агентов")
+                    .hint("Открывает канал (именованный pipe) для агентов. Выключено — канала нет вовсе. Включено — агент может читать модель, находки, карточки и историю.");
+                ui.add_enabled_ui(self.agents.channel, |ui| {
+                    ui.checkbox(&mut self.agents.scan, "Сканирование")
+                        .hint("Агент может запускать сканирование «Баланс», «Глубокий», «Полный» в фоне; модель не меняется.");
+                    ui.checkbox(&mut self.agents.edit, "Правки")
+                        .hint("Агент сможет делать предпросмотр и ремонт тем же путём, что «Применить» (одна запись Undo на шаг). Инструменты правок появятся в следующих шагах.");
+                    ui.checkbox(&mut self.agents.handoff, "Передача Хирургу")
+                        .hint("Агент сможет передать то, что AD не исправит, Хирургу в Blender с полным описанием. Инструмент появится позже.");
+                });
+                if !self.agent_note.is_empty() {
+                    ui.weak(&self.agent_note);
+                }
+            });
     }
 
     /// ADR-0076 P9.1: «Графика» — the video card (next start), vertical
