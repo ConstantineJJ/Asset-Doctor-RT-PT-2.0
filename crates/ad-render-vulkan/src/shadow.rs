@@ -31,6 +31,67 @@ impl ShadowSettings {
     }
 }
 
+/// ADR-0084 «Вьюпорты»: one viewport's own shadow — the lamp's matrix
+/// fitted to that model alone (drawn into its tile of the map).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewportShadow {
+    /// World to light clip space of the tile (depth 0..1, standard Z).
+    pub light_view_projection: [[f32; 4]; 4],
+    /// World-space offset along the surface normal before the lookup.
+    pub normal_offset: f32,
+}
+impl ViewportShadow {
+    pub fn valid(&self) -> bool {
+        self.light_view_projection
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+            && self.normal_offset.is_finite()
+            && self.normal_offset > 0.
+    }
+}
+
+/// A square part of the shadow map in texels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tile {
+    pub x: u32,
+    pub y: u32,
+    pub side: u32,
+}
+impl Tile {
+    /// The whole map (the single view).
+    pub const WHOLE: Tile = Tile {
+        x: 0,
+        y: 0,
+        side: SIZE,
+    };
+    /// Texture coordinates: left, top and side (0..1).
+    pub fn uv(&self) -> [f32; 3] {
+        let size = SIZE as f32;
+        [
+            self.x as f32 / size,
+            self.y as f32 / size,
+            self.side as f32 / size,
+        ]
+    }
+}
+/// Side of a tile when the map is shared by `count` viewports: the smallest
+/// square grid that holds them all.
+pub fn tile_side(count: usize) -> u32 {
+    let columns = (1..=SIZE).find(|k| (k * k) as usize >= count.max(1));
+    SIZE / columns.unwrap_or(SIZE)
+}
+/// The tile of viewport `index` among `count`.
+pub fn tile(index: usize, count: usize) -> Tile {
+    let side = tile_side(count);
+    let columns = (SIZE / side) as usize;
+    Tile {
+        x: (index % columns) as u32 * side,
+        y: (index / columns) as u32 * side,
+        side,
+    }
+}
+
 pub(crate) struct ShadowMap {
     pub view: vk::ImageView,
     pub sampler: vk::Sampler,
@@ -236,6 +297,10 @@ impl ShadowMap {
             let viewport = vk::PipelineViewportStateCreateInfo::default()
                 .viewports(&viewports)
                 .scissors(&scissors);
+            // ADR-0084: each «Вьюпорты» model is drawn into its own tile.
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
             // Two-sided casters; a constant and slope bias against acne.
             let raster = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
@@ -260,6 +325,7 @@ impl ShadowMap {
                 .multisample_state(&samples)
                 .depth_stencil_state(&depth)
                 .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
                 .layout(map.layout)
                 .render_pass(map.pass)
                 .subpass(0)];
@@ -348,6 +414,41 @@ impl ShadowMap {
             );
         }
     }
+    /// Draws the next casters into `tile` (ADR-0084).
+    ///
+    /// # Safety
+    /// `command` is recording inside the shadow pass with its pipeline bound.
+    pub unsafe fn set_tile(&self, command: vk::CommandBuffer, tile: Tile) {
+        // SAFETY: caller contract; the pipeline declares both states dynamic.
+        unsafe {
+            self.gpu.device.cmd_set_viewport(
+                command,
+                0,
+                &[vk::Viewport {
+                    x: tile.x as f32,
+                    y: tile.y as f32,
+                    width: tile.side as f32,
+                    height: tile.side as f32,
+                    min_depth: 0.,
+                    max_depth: 1.,
+                }],
+            );
+            self.gpu.device.cmd_set_scissor(
+                command,
+                0,
+                &[vk::Rect2D {
+                    offset: vk::Offset2D {
+                        x: tile.x as i32,
+                        y: tile.y as i32,
+                    },
+                    extent: vk::Extent2D {
+                        width: tile.side,
+                        height: tile.side,
+                    },
+                }],
+            );
+        }
+    }
 }
 impl Drop for ShadowMap {
     fn drop(&mut self) {
@@ -369,6 +470,63 @@ impl Drop for ShadowMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn viewport_tiles_share_the_map_without_overlap() {
+        assert_eq!(tile_side(0), SIZE);
+        assert_eq!(tile_side(1), SIZE);
+        assert_eq!(tile_side(2), SIZE / 2);
+        assert_eq!(tile_side(4), SIZE / 2);
+        assert_eq!(tile_side(5), SIZE / 3);
+        assert_eq!(tile_side(10), SIZE / 4);
+        for count in 1..=crate::frame::MAX_VIEWPORTS {
+            let tiles: Vec<Tile> = (0..count).map(|i| tile(i, count)).collect();
+            for (i, a) in tiles.iter().enumerate() {
+                assert!(
+                    a.x + a.side <= SIZE && a.y + a.side <= SIZE,
+                    "{count}: {a:?}"
+                );
+                for b in &tiles[i + 1..] {
+                    let apart = a.x + a.side <= b.x
+                        || b.x + b.side <= a.x
+                        || a.y + a.side <= b.y
+                        || b.y + b.side <= a.y;
+                    assert!(apart, "{count}: {a:?} overlaps {b:?}");
+                }
+            }
+        }
+        assert_eq!(tile(3, 4).uv(), [0.5, 0.5, 0.5]);
+        assert_eq!(Tile::WHOLE.uv(), [0., 0., 1.]);
+    }
+    #[test]
+    fn a_viewport_shadow_needs_a_finite_matrix_and_an_offset() {
+        let identity = [
+            [1., 0., 0., 0.],
+            [0., 1., 0., 0.],
+            [0., 0., 1., 0.],
+            [0., 0., 0., 1.],
+        ];
+        let ok = ViewportShadow {
+            light_view_projection: identity,
+            normal_offset: 0.01,
+        };
+        assert!(ok.valid());
+        assert!(
+            !ViewportShadow {
+                normal_offset: 0.,
+                ..ok
+            }
+            .valid()
+        );
+        let mut m = identity;
+        m[1][2] = f32::NAN;
+        assert!(
+            !ViewportShadow {
+                light_view_projection: m,
+                ..ok
+            }
+            .valid()
+        );
+    }
     #[test]
     fn settings_refuse_nonfinite_values_and_out_of_range_strength() {
         let identity = [

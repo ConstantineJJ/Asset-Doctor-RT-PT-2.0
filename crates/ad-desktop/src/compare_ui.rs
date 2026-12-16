@@ -963,10 +963,62 @@ impl ViewerUi {
                     {
                         self.lamp_button_rect = lamp.rect;
                     }
-                    if response.hovered() || lamp.hovered() {
+                    let freeze = self.freeze_button(ui);
+                    if response.hovered() || lamp.hovered() || freeze.hovered() {
                         self.pointer_on_gizmo = true;
                     }
                 });
+            });
+        self.bottom_left_rect = area.response.rect;
+    }
+    /// Owner 2026-12-16: the selection freeze beside the lamp — while on,
+    /// viewport clicks keep the selection, only the selected objects (or
+    /// the chosen Compare model) can be hit and dragged by the gizmo.
+    pub(super) fn freeze_button(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let button = match self.icons.image(Icon::FreezeSelection, 33.) {
+            Some(image) => egui::Button::image(image),
+            None => egui::Button::new("Заморозка"),
+        }
+        .corner_radius(14.)
+        .min_size(egui::vec2(34., 34.))
+        .selected(self.selection_frozen);
+        let response = ui.add(button).hint(if self.selection_frozen {
+            "Выбор заморожен: другие части и модели не выбираются, выбранное тянется за гизмо · щелчок — снять заморозку"
+        } else {
+            "Заморозить выбор: выбранная часть или модель остаётся выбранной, остальные не выбираются щелчком — удобно тянуть гизмо над другими частями"
+        });
+        if response.clicked() {
+            self.selection_frozen = !self.selection_frozen;
+            self.set_status(
+                if self.selection_frozen {
+                    "Выбор заморожен"
+                } else {
+                    "Заморозка выбора снята"
+                },
+                false,
+            );
+        }
+        #[cfg(test)]
+        {
+            self.freeze_button_rect = response.rect;
+        }
+        response
+    }
+    /// Compare «Свободный»: the freeze alone at the bottom-left.
+    pub(super) fn freeze_area(&mut self, context: &egui::Context) {
+        let scene = self.scene;
+        if scene.width() < 200. || scene.height() < 120. {
+            self.bottom_left_rect = egui::Rect::NOTHING;
+            return;
+        }
+        let area = egui::Area::new(egui::Id::new("compare_freeze"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(scene.left_bottom() + egui::vec2(10., -10.))
+            .show(context, |ui| {
+                if self.freeze_button(ui).hovered() {
+                    self.pointer_on_gizmo = true;
+                }
             });
         self.bottom_left_rect = area.response.rect;
     }

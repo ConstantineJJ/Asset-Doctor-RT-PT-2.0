@@ -633,6 +633,12 @@ pub struct ViewerUi {
     pub joint_local_axes: bool,
     /// Joint gizmo size, 0.5–2× of `joint_gizmo::RADIUS_PX`.
     pub joint_gizmo_size: f32,
+    /// Owner 2026-12-16: the model and object gizmo size, a factor in
+    /// `model_gizmo::SIZE_RANGE` (Small / Medium / Large and a slider).
+    pub gizmo_size: f32,
+    /// Owner 2026-12-16: the selection is frozen — viewport clicks do not
+    /// change it and only the selected objects can be hit (and dragged).
+    pub selection_frozen: bool,
     joint_drag: Option<(skeleton_ui::JointHandle, [f32; 2], [f32; 4])>,
     /// ADR-0063: the ring turn in progress (model gizmo: axis and track;
     /// joint gizmo: the track of the dragged ring).
@@ -705,6 +711,8 @@ pub struct ViewerUi {
     basic_gizmo_rects: [egui::Rect; 2],
     #[cfg(test)]
     lamp_button_rect: egui::Rect,
+    #[cfg(test)]
+    freeze_button_rect: egui::Rect,
     #[cfg(test)]
     basic_place_rects: [egui::Rect; 2],
     #[cfg(test)]
@@ -951,6 +959,8 @@ impl Default for ViewerUi {
             joint_gizmo: None,
             joint_local_axes: true,
             joint_gizmo_size: 1.,
+            gizmo_size: 1.,
+            selection_frozen: false,
             joint_drag: None,
             model_turn: None,
             model_free_drag: None,
@@ -1032,6 +1042,8 @@ impl Default for ViewerUi {
             basic_gizmo_rects: [egui::Rect::NOTHING; 2],
             #[cfg(test)]
             lamp_button_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
+            freeze_button_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             basic_place_rects: [egui::Rect::NOTHING; 2],
             #[cfg(test)]
@@ -2033,6 +2045,16 @@ impl ViewerUi {
             ]
         })
     }
+    /// Viewport size in points (zero before the first layout).
+    pub fn scene_size(&self) -> [f32; 2] {
+        [self.scene.width().max(0.), self.scene.height().max(0.)]
+    }
+    /// Viewport centre in window pixels.
+    pub fn scene_centre_px(&self) -> [f64; 2] {
+        let scale = f64::from(self.context.pixels_per_point());
+        let c = self.scene.center();
+        [f64::from(c.x) * scale, f64::from(c.y) * scale]
+    }
     /// Like `viewport_uv`, also outside the viewport (selection box ends).
     pub fn viewport_uv_unclamped(&self, x: f64, y: f64) -> Option<[f32; 2]> {
         let scale = self.context.pixels_per_point() as f64;
@@ -2471,6 +2493,13 @@ impl ViewerUi {
                     if let Some(view)=compare.as_ref() {
                         self.viewport_labels(root,view);
                         self.comparison_curtain(&context,view,width);
+                    }
+                    // Owner 2026-12-16: «Свободный» chooses a model among
+                    // others and drags it by the gizmo — the freeze too.
+                    if free {
+                        self.freeze_area(&context);
+                    } else {
+                        self.bottom_left_rect=egui::Rect::NOTHING;
                     }
                     self.strip_rect=egui::Rect::NOTHING;
                     self.corner_rect=egui::Rect::NOTHING;
@@ -3615,6 +3644,27 @@ FORMAT=32-bit_rle_rgbe
             size,
         );
         assert_eq!(ui.carousels[1].index, 1);
+    }
+    /// Owner 2026-12-16: the selection freeze sits right of the lamp and
+    /// toggles; the gizmo size presets land in the range.
+    #[test]
+    fn the_freeze_button_sits_beside_the_lamp_and_toggles() {
+        let asset = fixture("Pbr_Factors.glb");
+        let mut ui = ViewerUi::default();
+        let size = (1600., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let lamp = ui.lamp_button_rect;
+        let freeze = ui.freeze_button_rect;
+        assert!(freeze.is_positive());
+        assert!(freeze.left() >= lamp.right() && freeze.left() - lamp.right() < 20.);
+        assert!((freeze.center().y - lamp.center().y).abs() < 4.);
+        assert!(!ui.selection_frozen);
+        click(&mut ui, Some(&asset), freeze, size);
+        assert!(ui.selection_frozen);
+        warm(&mut ui, Some(&asset), size);
+        click(&mut ui, Some(&asset), freeze, size);
+        assert!(!ui.selection_frozen);
+        assert_eq!(ui.gizmo_size, 1.);
     }
     /// Owner 13.12: the lamp button in the Basic bar shows or hides the
     /// lamp's icon; a right click opens every lamp setting.

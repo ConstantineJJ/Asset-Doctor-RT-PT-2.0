@@ -34,6 +34,10 @@ pub(crate) struct FrameData {
     /// ADR-0068 Viewports: camera of each Compare viewport and its eye.
     pub viewport_view_projection: [[[f32; 4]; 4]; MAX_VIEWPORTS],
     pub viewport_eye: [[f32; 4]; MAX_VIEWPORTS],
+    /// ADR-0084: each viewport's lamp matrix and its shadow tile (left, top,
+    /// side in texture coordinates; w = normal offset, 0 = no shadow).
+    pub viewport_light: [[[f32; 4]; 4]; MAX_VIEWPORTS],
+    pub viewport_shadow: [[f32; 4]; MAX_VIEWPORTS],
 }
 /// Compare viewports (one per model, ADR-0068).
 pub const MAX_VIEWPORTS: usize = 10;
@@ -248,7 +252,9 @@ mod tests {
     use super::*;
     #[test]
     fn std140_frame_offsets_and_data_bytes_match_glsl() {
-        assert_eq!(std::mem::size_of::<FrameData>(), 496 + 640 + 160);
+        assert_eq!(std::mem::size_of::<FrameData>(), 496 + 2 * (640 + 160));
+        assert_eq!(std::mem::offset_of!(FrameData, viewport_light), 1296);
+        assert_eq!(std::mem::offset_of!(FrameData, viewport_shadow), 1936);
         assert_eq!(
             std::mem::offset_of!(FrameData, viewport_view_projection),
             496

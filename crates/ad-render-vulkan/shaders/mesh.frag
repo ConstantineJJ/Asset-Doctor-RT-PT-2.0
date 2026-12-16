@@ -20,7 +20,7 @@ layout(set=1,binding=8) uniform texture2D emissive_image;
 layout(set=1,binding=9) uniform sampler emissive_sampler;
 layout(location=0) out vec4 color;
 // ADR-0068 Viewports: one camera per Compare viewport (push turn.z = index + 1).
-layout(set=0,binding=0,std140) uniform Frame { mat4 view_projection; vec4 eye_exposure; vec4 lighting; vec4 sky_zenith; vec4 sky_horizon; vec4 sky_ground; vec4 light_direction; vec4 light_color; mat4 light_view_projection; vec4 shadow; vec4 ibl; vec4 sh[9]; mat4 node_preview; vec4 light_position; mat4 viewport_view_projection[10]; vec4 viewport_eye[10]; } frame;
+layout(set=0,binding=0,std140) uniform Frame { mat4 view_projection; vec4 eye_exposure; vec4 lighting; vec4 sky_zenith; vec4 sky_horizon; vec4 sky_ground; vec4 light_direction; vec4 light_color; mat4 light_view_projection; vec4 shadow; vec4 ibl; vec4 sh[9]; mat4 node_preview; vec4 light_position; mat4 viewport_view_projection[10]; vec4 viewport_eye[10]; mat4 viewport_light[10]; vec4 viewport_shadow[10]; } frame;
 // ADR-0047 environment panorama (linear RGBA16F, prefiltered levels).
 layout(set=0,binding=3) uniform texture2D environment_image;
 layout(set=0,binding=4) uniform sampler environment_sampler;
@@ -28,16 +28,29 @@ layout(set=0,binding=1) uniform texture2D shadow_map;
 layout(set=0,binding=2) uniform sampler shadow_sampler;
 // ADR-0044: lit fraction from the lamp's depth map (3x3 PCF), 1 outside it.
 // shadow: x strength (0 = off), y depth bias, z texel size, w normal offset.
-float lit_fraction(vec3 world) {
+// ADR-0084: viewport v > 0 of «Вьюпорты» reads its own tile with its own
+// lamp matrix (viewport_shadow: left, top, side; w normal offset, 0 = none).
+vec4 shadow_tile(int viewport) {
+    return viewport>0?frame.viewport_shadow[viewport-1]:vec4(0.0,0.0,1.0,frame.shadow.w);
+}
+float lit_fraction(vec3 world, int viewport) {
     if (frame.shadow.x<=0.0) {return 1.0;}
-    vec4 c=frame.light_view_projection*vec4(world,1.0);
+    vec4 tile=shadow_tile(viewport);
+    if (viewport>0 && tile.w<=0.0) {return 1.0;}
+    mat4 light=viewport>0?frame.viewport_light[viewport-1]:frame.light_view_projection;
+    vec4 c=light*vec4(world,1.0);
     vec3 n=c.xyz/c.w;
-    vec2 uv=n.xy*0.5+0.5;
-    if (uv.x<0.0 || uv.y<0.0 || uv.x>1.0 || uv.y>1.0 || n.z>1.0 || n.z<0.0) {return 1.0;}
+    vec2 local=n.xy*0.5+0.5;
+    if (local.x<0.0 || local.y<0.0 || local.x>1.0 || local.y>1.0 || n.z>1.0 || n.z<0.0) {return 1.0;}
+    vec2 uv=tile.xy+local*tile.z;
+    // Filter taps stay inside the tile (a neighbour holds another model).
+    vec2 lo=tile.xy+vec2(0.5*frame.shadow.z);
+    vec2 hi=tile.xy+vec2(tile.z-0.5*frame.shadow.z);
     float sum=0.0;
     for (int x=-1;x<=1;x++) {
         for (int y=-1;y<=1;y++) {
-            float depth=textureLod(sampler2D(shadow_map,shadow_sampler),uv+vec2(float(x),float(y))*frame.shadow.z,0.0).r;
+            vec2 tap=clamp(uv+vec2(float(x),float(y))*frame.shadow.z,lo,hi);
+            float depth=textureLod(sampler2D(shadow_map,shadow_sampler),tap,0.0).r;
             sum+=(n.z-frame.shadow.y<=depth)?1.0:0.0;
         }
     }
@@ -208,7 +221,8 @@ void main() {
     // Normal offset towards the lamp side keeps lit faces out of their own shadow.
     vec3 to_lamp=lamp_direction(world_position);
     float toward=dot(n,to_lamp)>=0.0?1.0:-1.0;
-    float lit=lit_fraction(world_position+n*toward*frame.shadow.w);
+    int shadow_view=int(pc.turn.z+0.5);
+    float lit=lit_fraction(world_position+n*toward*shadow_tile(shadow_view).w,shadow_view);
     vec3 light=vec3(0.25)+0.75*abs(dot(shade_n,to_lamp))*frame.light_color.rgb*lit*lamp_falloff(world_position);
     vec4 base=pc.base_color*tint;
     uint flags=uint(pc.view.x);

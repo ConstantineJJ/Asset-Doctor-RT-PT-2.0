@@ -171,7 +171,8 @@ pub(crate) struct GridPush {
     pub plane: [f32; 4],
     /// spacing, major every N, pattern, opacity
     pub style: [f32; 4],
-    /// theme colours a and b (rgb, w unused)
+    /// theme colours a and b (rgb; a.w: the «Вьюпорты» viewport whose shadow
+    /// tile the floor reads, 0 = the single view, ADR-0084; b.w unused)
     pub color_a: [f32; 4],
     pub color_b: [f32; 4],
 }

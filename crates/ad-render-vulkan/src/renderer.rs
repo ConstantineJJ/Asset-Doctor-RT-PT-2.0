@@ -85,6 +85,8 @@ pub struct CompareViewport {
     pub inverse_view_projection: [[f32; 4]; 4],
     pub eye: [f32; 3],
     pub grid: Option<crate::grid::GridSettings>,
+    /// ADR-0084: the lamp's shadow of this model alone (None: no shadow).
+    pub shadow: Option<crate::shadow::ViewportShadow>,
 }
 /// Shadow pass push constants: light matrix, then the scene's place.
 #[repr(C)]
@@ -171,6 +173,8 @@ pub struct Renderer {
     shadow_map: Option<crate::shadow::ShadowMap>,
     shadow: Option<crate::shadow::ShadowSettings>,
     shadow_frames: u64,
+    /// ADR-0084: viewport tiles drawn in the last shadow pass.
+    shadow_tiles: usize,
     view_projection: [[f32; 4]; 4],
     /// ADR-0040 floor grid; None hides it.
     grid: Option<crate::grid::GridSettings>,
@@ -266,6 +270,7 @@ impl Renderer {
             shadow_map: None,
             shadow: None,
             shadow_frames: 0,
+            shadow_tiles: 0,
             view_projection: [
                 [1., 0., 0., 0.],
                 [0., 1., 0., 0.],
@@ -513,7 +518,20 @@ impl Renderer {
                     && v.eye.iter().all(|x| x.is_finite())
             })
             .take(crate::frame::MAX_VIEWPORTS)
+            .map(|v| CompareViewport {
+                shadow: v.shadow.filter(crate::shadow::ViewportShadow::valid),
+                ..v
+            })
             .collect();
+    }
+    /// ADR-0084: each viewport's shadow and its tile of the map.
+    fn viewport_shadows(&self) -> Vec<(usize, crate::shadow::ViewportShadow, crate::shadow::Tile)> {
+        let count = self.viewports.len();
+        self.viewports
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| Some((i, v.shadow?, crate::shadow::tile(i, count))))
+            .collect()
     }
     pub fn compare_viewports(&self) -> usize {
         self.viewports.len()
@@ -709,6 +727,10 @@ impl Renderer {
     /// Frames with a recorded shadow pass (smoke evidence).
     pub fn shadow_frames(&self) -> u64 {
         self.shadow_frames
+    }
+    /// ADR-0084: «Вьюпорты» tiles of the last shadow pass (smoke evidence).
+    pub fn shadow_tiles(&self) -> usize {
+        self.shadow_tiles
     }
     pub fn has_skybox(&self) -> bool {
         self.skybox.is_some()
@@ -940,6 +962,21 @@ impl Renderer {
                     } else {
                         [0., 0., 0., 0.]
                     },
+                    viewport_light: {
+                        let mut light = [[[0.; 4]; 4]; crate::frame::MAX_VIEWPORTS];
+                        for (i, shadow, _) in self.viewport_shadows() {
+                            light[i] = shadow.light_view_projection;
+                        }
+                        light
+                    },
+                    viewport_shadow: {
+                        let mut tiles = [[0.; 4]; crate::frame::MAX_VIEWPORTS];
+                        for (i, shadow, tile) in self.viewport_shadows() {
+                            let [x, y, side] = tile.uv();
+                            tiles[i] = [x, y, side, shadow.normal_offset];
+                        }
+                        tiles
+                    },
                 })?;
             let (image, suboptimal) = match chain.loader.acquire_next_image(
                 chain.handle,
@@ -986,59 +1023,97 @@ impl Renderer {
                     drawn.push((scene, *place, false));
                 }
             }
-            if let (Some(shadow), Some(map), false) = (
-                self.active_shadow(),
-                self.shadow_map.as_ref(),
-                drawn.is_empty(),
-            ) {
+            // ADR-0084: the whole map for the single view; in «Вьюпорты»
+            // a tile per model, holding only that model, from its own fit.
+            let casts: Vec<(crate::shadow::Tile, [[f32; 4]; 4], Option<DocumentId>)> =
+                match self.active_shadow() {
+                    None => Vec::new(),
+                    Some(shadow) if self.viewports.is_empty() => {
+                        vec![(
+                            crate::shadow::Tile::WHOLE,
+                            shadow.light_view_projection,
+                            None,
+                        )]
+                    }
+                    Some(_) => self
+                        .viewport_shadows()
+                        .into_iter()
+                        .map(|(i, shadow, tile)| {
+                            (
+                                tile,
+                                shadow.light_view_projection,
+                                Some(self.viewports[i].document),
+                            )
+                        })
+                        .collect(),
+                };
+            if let (Some(map), false, false) =
+                (self.shadow_map.as_ref(), drawn.is_empty(), casts.is_empty())
+            {
                 map.begin(self.command);
                 device.cmd_bind_pipeline(
                     self.command,
                     vk::PipelineBindPoint::GRAPHICS,
                     map.pipeline,
                 );
-                for (scene, place, primary) in &drawn {
-                    let (place_push, turn_push) = place.push();
-                    let push = ShadowPush {
-                        light_view_projection: shadow.light_view_projection,
-                        place: place_push,
-                        turn: turn_push,
-                    };
-                    let bytes = std::slice::from_raw_parts(
-                        (&push as *const ShadowPush).cast::<u8>(),
-                        std::mem::size_of::<ShadowPush>(),
-                    );
-                    device.cmd_push_constants(
-                        self.command,
-                        map.layout,
-                        vk::ShaderStageFlags::VERTEX,
-                        0,
-                        bytes,
-                    );
-                    device.cmd_bind_vertex_buffers(self.command, 0, &[scene.vertices.handle], &[0]);
-                    device.cmd_bind_index_buffer(
-                        self.command,
-                        scene.indices.handle,
-                        0,
-                        vk::IndexType::UINT32,
-                    );
-                    for (index, draw) in scene.draws.iter().enumerate() {
-                        if *primary && self.draw_override(index, scene.draws.len()).hidden {
+                for (tile, light_view_projection, only) in &casts {
+                    map.set_tile(self.command, *tile);
+                    for (scene, place, primary) in &drawn {
+                        if only.is_some_and(|d| scene.document_id != d) {
                             continue;
                         }
-                        device.cmd_draw_indexed(
-                            self.command,
-                            draw.index_count,
-                            1,
-                            draw.index_start,
-                            0,
-                            0,
+                        let (place_push, turn_push) = place.push();
+                        let push = ShadowPush {
+                            light_view_projection: *light_view_projection,
+                            place: place_push,
+                            turn: turn_push,
+                        };
+                        let bytes = std::slice::from_raw_parts(
+                            (&push as *const ShadowPush).cast::<u8>(),
+                            std::mem::size_of::<ShadowPush>(),
                         );
+                        device.cmd_push_constants(
+                            self.command,
+                            map.layout,
+                            vk::ShaderStageFlags::VERTEX,
+                            0,
+                            bytes,
+                        );
+                        device.cmd_bind_vertex_buffers(
+                            self.command,
+                            0,
+                            &[scene.vertices.handle],
+                            &[0],
+                        );
+                        device.cmd_bind_index_buffer(
+                            self.command,
+                            scene.indices.handle,
+                            0,
+                            vk::IndexType::UINT32,
+                        );
+                        for (index, draw) in scene.draws.iter().enumerate() {
+                            if *primary && self.draw_override(index, scene.draws.len()).hidden {
+                                continue;
+                            }
+                            device.cmd_draw_indexed(
+                                self.command,
+                                draw.index_count,
+                                1,
+                                draw.index_start,
+                                0,
+                                0,
+                            );
+                        }
                     }
                 }
                 device.cmd_end_render_pass(self.command);
                 self.shadow_frames += 1;
             }
+            self.shadow_tiles = if self.viewports.is_empty() {
+                0
+            } else {
+                casts.len()
+            };
             let scene_rect = if let Some(frame) = ui.as_deref() {
                 frame.scene.and_then(|r| {
                     r.clipped(&SurfaceSize {
@@ -1371,7 +1446,9 @@ impl Renderer {
                         if pass == 2 {
                             // ADR-0040: floor grid after the model, depth-tested only.
                             if let (Some(grid), Some(pipeline)) = (view_grid, chain.grid.as_ref()) {
-                                let push = crate::grid::GridPush::new(view_matrix, grid);
+                                let mut push = crate::grid::GridPush::new(view_matrix, grid);
+                                // ADR-0084: the floor reads its viewport's shadow tile.
+                                push.color_a[3] = view_index;
                                 device.cmd_bind_pipeline(
                                     self.command,
                                     vk::PipelineBindPoint::GRAPHICS,
@@ -1431,7 +1508,9 @@ impl Renderer {
                                         floor_y: glow.floor_y + glow.radius * 0.002,
                                         ..*glow
                                     };
-                                    let push = crate::grid::GridPush::glow(view_matrix, &lifted);
+                                    let mut push =
+                                        crate::grid::GridPush::glow(view_matrix, &lifted);
+                                    push.color_a[3] = view_index;
                                     let bytes = std::slice::from_raw_parts(
                                         (&push as *const crate::grid::GridPush).cast::<u8>(),
                                         std::mem::size_of::<crate::grid::GridPush>(),

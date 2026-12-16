@@ -154,16 +154,30 @@ pub fn pivot(bounds: Bounds) -> [f32; 3] {
         (bounds.min[2] + bounds.max[2]) * 0.5,
     ]
 }
-/// Arrow length in world units: a share of the largest extent.
-pub fn handle_length(bounds: Bounds) -> f32 {
+/// Owner 2026-12-16: the gizmo size the owner picks (Parameters slider and
+/// the Small / Medium / Large presets), a factor on the arrow length.
+pub const SIZE_RANGE: std::ops::RangeInclusive<f32> = 0.4..=2.5;
+/// Small, Medium and Large.
+pub const SIZE_PRESETS: [(f32, &str); 3] = [(0.6, "Маленький"), (1., "Средний"), (1.6, "Большой")];
+/// The owner's size kept inside the range (1 for a broken value).
+pub fn size_factor(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(*SIZE_RANGE.start(), *SIZE_RANGE.end())
+    } else {
+        1.
+    }
+}
+/// Arrow length in world units: a share of the largest extent, times the
+/// owner's gizmo size.
+pub fn handle_length(bounds: Bounds, size: f32) -> f32 {
     let extent = (0..3)
         .map(|a| bounds.max[a] - bounds.min[a])
         .fold(0f32, f32::max);
-    (extent * 0.45).max(1e-6)
+    (extent * 0.45 * size_factor(size)).max(1e-6)
 }
 /// Rotation ring radius in world units.
-pub fn ring_radius(bounds: Bounds) -> f32 {
-    handle_length(bounds) * 1.25
+pub fn ring_radius(bounds: Bounds, size: f32) -> f32 {
+    handle_length(bounds, size) * 1.25
 }
 fn axis_vector(axis: usize) -> Vec3 {
     [Vec3::X, Vec3::Y, Vec3::Z][axis.min(2)]
@@ -255,6 +269,7 @@ pub fn screen(
     turning: Option<usize>,
     width: u32,
     height: u32,
+    size: f32,
 ) -> Option<crate::viewer_ui::ModelGizmo> {
     let base = pivot(bounds);
     let identity = Delta::new(base);
@@ -263,8 +278,8 @@ pub fn screen(
         .matrix()
         .transform_point3(Vec3::from_array(base))
         .to_array();
-    let len = handle_length(bounds) * d.factor;
-    let radius = ring_radius(bounds) * d.factor;
+    let len = handle_length(bounds, size) * d.factor;
+    let radius = ring_radius(bounds, size) * d.factor;
     let project = |p: [f32; 3]| camera.project(p, width, height);
     let ends = [0, 1, 2].map(|axis| {
         let mut end = origin;
@@ -350,6 +365,29 @@ mod tests {
         assert_eq!(fixed.to_array(), pivot(cube()), "bottom centre stays put");
     }
     #[test]
+    fn the_gizmo_size_scales_arrows_and_rings_and_stays_in_range() {
+        let medium = handle_length(cube(), 1.);
+        assert!((handle_length(cube(), 1.6) - medium * 1.6).abs() < 1e-5);
+        assert!((ring_radius(cube(), 0.6) - medium * 0.6 * 1.25).abs() < 1e-5);
+        assert_eq!(size_factor(f32::NAN), 1.);
+        assert_eq!(size_factor(99.), *SIZE_RANGE.end());
+        assert_eq!(size_factor(0.), *SIZE_RANGE.start());
+        for (size, _) in SIZE_PRESETS {
+            assert!(SIZE_RANGE.contains(&size));
+        }
+        // Drawn and dragged with the same length: the arrow tip on screen
+        // moves out with the size.
+        let mut camera = Camera::default();
+        camera.fit(cube());
+        let small = screen(&camera, cube(), None, None, 800, 600, 0.6).unwrap();
+        let large = screen(&camera, cube(), None, None, 800, 600, 1.6).unwrap();
+        let reach = |g: &crate::viewer_ui::ModelGizmo| {
+            let e = g.ends[0].unwrap();
+            (e[0] - g.pivot[0]).hypot(e[1] - g.pivot[1])
+        };
+        assert!(reach(&large) > reach(&small) * 2.);
+    }
+    #[test]
     fn numeric_targets_preview_exactly_and_floor_and_centre_move_the_model() {
         let current = Placement::IDENTITY.then([0.; 3], 1.5, [2., -1., 0.5]);
         let target = Placement {
@@ -386,8 +424,8 @@ mod tests {
         camera.fit(cube());
         let (w, h) = (1200, 760);
         let mut d = Delta::new(pivot(cube()));
-        let len = handle_length(cube());
-        let g = screen(&camera, cube(), None, None, w, h).unwrap();
+        let len = handle_length(cube(), 1.);
+        let g = screen(&camera, cube(), None, None, w, h, 1.).unwrap();
         for axis in 0..3 {
             let end = g.ends[axis].unwrap();
             let axis_px = [
@@ -457,7 +495,7 @@ mod tests {
             }
             let fixed = d.matrix().transform_point3(Vec3::from_array(pivot(cube())));
             assert!(near(fixed.to_array(), pivot(cube()), 1e-5));
-            let g = screen(&camera, cube(), Some(&d), Some(axis), w, h).unwrap();
+            let g = screen(&camera, cube(), Some(&d), Some(axis), w, h, 1.).unwrap();
             let slot = RING_AXES.iter().position(|a| *a == axis).unwrap();
             assert!(g.knobs[slot].is_some());
             assert_eq!(g.turned, Some(0.5), "the angle shown while turning");
@@ -470,7 +508,7 @@ mod tests {
         camera.fit(cube());
         let (w, h) = (1200, 800);
         let base = pivot(cube());
-        let radius = ring_radius(cube());
+        let radius = ring_radius(cube(), 1.);
         let centre = camera.project(base, w, h).unwrap();
         let px = |p: [f32; 3]| {
             let s = camera.project(p, w, h).unwrap();

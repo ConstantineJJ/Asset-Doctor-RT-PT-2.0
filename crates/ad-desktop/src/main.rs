@@ -181,6 +181,11 @@ struct App {
     /// removes) and the selection box started on empty space.
     press_mods: input::Mods,
     marquee: Option<Marquee>,
+    /// Owner 2026-12-16: the model the selection was frozen on; another
+    /// model shown (a new file, another Compare model) lifts the freeze.
+    frozen_on: Option<ad_document::DocumentId>,
+    /// --smoke-freeze: checks the selection freeze once a model is shown.
+    smoke_freeze: bool,
     smoke_select: bool,
     /// --camera-view: applied once a model is shown.
     initial_view: Option<camera::View>,
@@ -1402,6 +1407,16 @@ impl App {
             let hit = self.compare_pick(x, y);
             (hit, hit)
         };
+        // Owner 2026-12-16: a frozen selection keeps the chosen model; a
+        // click (or double click) on another one does nothing.
+        if let Some(slot) = slot
+            && self.compare.shown != Some(slot)
+            && self.selection_frozen_notice()
+        {
+            eprintln!("compare_click_frozen slot={slot}");
+            self.compare_last_click = None;
+            return;
+        }
         // Owner 2026-12-01: a double click on a model opens it in Basic:
         // the same model hit twice, soon, and near the first click.
         let now = Instant::now();
@@ -1576,9 +1591,15 @@ impl App {
             let drag = [nx * width as f32, ny * height as f32];
             match handle {
                 model_gizmo::Handle::Plane(2) => {
-                    if let Some(g) =
-                        model_gizmo::screen(&self.camera, bounds, None, None, width, height)
-                    {
+                    if let Some(g) = model_gizmo::screen(
+                        &self.camera,
+                        bounds,
+                        None,
+                        None,
+                        width,
+                        height,
+                        self.ui.gizmo_size,
+                    ) {
                         let axis_px = |axis: usize| {
                             g.ends[axis].map(|end| {
                                 [
@@ -1588,7 +1609,7 @@ impl App {
                             })
                         };
                         if let (Some(u_px), Some(v_px)) = (axis_px(0), axis_px(2)) {
-                            let len = model_gizmo::handle_length(bounds);
+                            let len = model_gizmo::handle_length(bounds, self.ui.gizmo_size);
                             model_gizmo::drag_plane(delta, 2, len, drag, u_px, v_px);
                         }
                     }
@@ -1650,11 +1671,15 @@ impl App {
             }
         }
     }
-    /// «Вьюпорты»: a viewport per model for this frame (window pixels).
+    /// «Вьюпорты»: a viewport per model for this frame (window pixels), with
+    /// the model's placed bounds (its shadow is fitted later in the frame).
     fn compare_viewports(
         &mut self,
         scene: Option<ad_render_vulkan::ui::ViewportRect>,
-    ) -> Vec<ad_render_vulkan::renderer::CompareViewport> {
+    ) -> Vec<(
+        ad_render_vulkan::renderer::CompareViewport,
+        ad_document::Bounds,
+    )> {
         self.compare_cells.clear();
         let Some(scene) = scene.filter(|_| self.in_viewports()) else {
             return Vec::new();
@@ -1681,19 +1706,23 @@ impl App {
             };
             let camera = &self.compare_cameras[slot];
             let view_projection = camera.matrix(rect.width, rect.height);
-            viewports.push(ad_render_vulkan::renderer::CompareViewport {
-                rect,
-                document,
-                view_projection,
-                inverse_view_projection: glam::Mat4::from_cols_array_2d(&view_projection)
-                    .inverse()
-                    .to_cols_array_2d(),
-                eye: camera.eye(rect.width, rect.height),
-                grid: self.ui.floor.and_then(|theme| {
-                    ad_render_vulkan::grid::grid_for_bounds(bounds.min, bounds.max)
-                        .map(|grid| ad_render_vulkan::grid::GridSettings { theme, ..grid })
-                }),
-            });
+            viewports.push((
+                ad_render_vulkan::renderer::CompareViewport {
+                    rect,
+                    document,
+                    view_projection,
+                    inverse_view_projection: glam::Mat4::from_cols_array_2d(&view_projection)
+                        .inverse()
+                        .to_cols_array_2d(),
+                    eye: camera.eye(rect.width, rect.height),
+                    grid: self.ui.floor.and_then(|theme| {
+                        ad_render_vulkan::grid::grid_for_bounds(bounds.min, bounds.max)
+                            .map(|grid| ad_render_vulkan::grid::GridSettings { theme, ..grid })
+                    }),
+                    shadow: None,
+                },
+                bounds,
+            ));
         }
         viewports
     }
@@ -2082,13 +2111,19 @@ impl App {
                     .renderer
                     .as_ref()
                     .map_or(0, Renderer::compare_viewports);
+                // ADR-0084: with a lit lamp every viewport casts its own shadow.
+                let tiles = self.renderer.as_ref().map_or(0, Renderer::shadow_tiles);
+                let lit = self.ui.shadows && self.ui.lighting.enabled;
                 eprintln!(
-                    "compare_smoke viewports={viewports} cells={} sync={}",
+                    "compare_smoke viewports={viewports} cells={} sync={} shadows={lit} shadow_tiles={tiles}",
                     self.compare_cells.len(),
                     self.compare.sync_cameras
                 );
                 if viewports != self.compare.count() {
                     return Err("Compare smoke: not one viewport per model".into());
+                }
+                if lit && tiles != viewports {
+                    return Err("Compare smoke: a viewport has no shadow of its own".into());
                 }
                 self.compare_submode = Some(compare::SubMode::Free);
                 self.compare_smoke = Some(10);
@@ -3067,7 +3102,11 @@ impl App {
             };
             let mut delta = model_gizmo::Delta::new(model_gizmo::pivot(bounds));
             delta.factor = 1.5;
-            delta.offset = [model_gizmo::handle_length(bounds), 0., 0.];
+            delta.offset = [
+                model_gizmo::handle_length(bounds, self.ui.gizmo_size),
+                0.,
+                0.,
+            ];
             // A quarter turn about Y keeps the placed bounds exact below.
             delta.turned = std::f32::consts::FRAC_PI_2;
             delta.rotation = glam::Quat::from_rotation_y(delta.turned).to_array();
@@ -4225,6 +4264,19 @@ impl App {
         let (w, h) = self.last_view;
         let marks = ui_model::node_marks(asset.document(), &self.ui.tree);
         let snapshot = asset.snapshot();
+        // Owner 2026-12-16: a frozen selection — only the selected objects
+        // (with everything under them) can be hit.
+        let frozen = self.ui.selection_frozen.then(|| {
+            let mut allowed = vec![false; snapshot.draws.len()];
+            for node in self.ui.tree.all_selected() {
+                for draw in self.subtree_draws(node) {
+                    if let Some(a) = allowed.get_mut(draw) {
+                        *a = true;
+                    }
+                }
+            }
+            allowed
+        });
         for radius in RINGS {
             let steps = if radius == 0. { 1 } else { 8 };
             let mut best: Option<(usize, glam::Vec3, f32)> = None;
@@ -4239,7 +4291,11 @@ impl App {
                 };
                 if let Some((draw, t)) =
                     picking::pick(snapshot, &cache.data, origin, direction, |i| {
+                        // Skipped: hidden, or outside a frozen selection.
                         marks.get(snapshot.draws[i].node.0).is_some_and(|m| m.0)
+                            || frozen
+                                .as_ref()
+                                .is_some_and(|f| f.get(i).copied() != Some(true))
                     })
                     && best.is_none_or(|b| t < b.2)
                 {
@@ -4373,6 +4429,80 @@ impl App {
         match name {
             Some(name) => self.ui.set_status(format!("Выбран объект: {name}"), false),
             None => eprintln!("selection_cleared"),
+        }
+    }
+    /// Owner 2026-12-16: while the selection is frozen a click in the
+    /// viewport does not change it; says so in the status line.
+    fn selection_frozen_notice(&mut self) -> bool {
+        if self.ui.selection_frozen {
+            self.ui.set_status(
+                "Выбор заморожен: другие объекты не выбираются · снимите заморозку кнопкой со снежинкой",
+                false,
+            );
+        }
+        self.ui.selection_frozen
+    }
+    /// --smoke-freeze: the object at the viewport centre is hit; frozen on
+    /// another object (or on nothing) it is not, and a click keeps the
+    /// selection. The smoke script requires `ok=true`.
+    fn freeze_smoke(&mut self) {
+        let [cx, cy] = self.ui.scene_centre_px();
+        let before = self.pick_at(cx, cy);
+        let node_count = self
+            .current
+            .as_ref()
+            .map_or(0, |a| a.document().nodes().len());
+        let centre_draws = before.map(|n| self.subtree_draws(n)).unwrap_or_default();
+        let other = (0..node_count).map(ad_document::NodeId).find(|&n| {
+            let draws = self.subtree_draws(n);
+            !draws.is_empty() && draws.iter().all(|d| !centre_draws.contains(d))
+        });
+        self.ui.tree.select_only(other);
+        self.ui.selection_frozen = true;
+        let after = self.pick_at(cx, cy);
+        let allowed = other.map(|n| self.subtree_draws(n)).unwrap_or_default();
+        let after_ok =
+            after.is_none_or(|n| self.subtree_draws(n).iter().all(|d| allowed.contains(d)));
+        // The release path of a plain click while frozen.
+        let blocked = self.selection_frozen_notice();
+        let kept = self.ui.tree.all_selected() == other.into_iter().collect::<Vec<_>>();
+        self.ui.selection_frozen = false;
+        self.ui.tree.select_only(None);
+        let ok = before.is_some() && after_ok && blocked && kept;
+        eprintln!(
+            "freeze_smoke before={} other={} after={} kept={kept} ok={ok}",
+            before.map_or(-1, |n| n.0 as i64),
+            other.map_or(-1, |n| n.0 as i64),
+            after.map_or(-1, |n| n.0 as i64),
+        );
+    }
+    /// Owner 2026-12-16: the freeze holds while the same model is shown.
+    fn track_frozen_selection(&mut self) {
+        let shown = self.current.as_ref().map(|a| a.document().id());
+        if !self.ui.selection_frozen {
+            if self.frozen_on.take().is_some() {
+                eprintln!("selection_frozen on=false");
+            }
+            return;
+        }
+        match (self.frozen_on, shown) {
+            (None, Some(id)) => {
+                self.frozen_on = Some(id);
+                eprintln!(
+                    "selection_frozen on=true selected={}",
+                    self.ui.tree.all_selected().len()
+                );
+            }
+            (Some(was), Some(id)) if was == id => {}
+            _ => {
+                self.ui.selection_frozen = false;
+                self.frozen_on = None;
+                eprintln!("selection_frozen on=false reason=model_changed");
+                if shown.is_some() {
+                    self.ui
+                        .set_status("Заморозка выбора снята: показана другая модель", false);
+                }
+            }
         }
     }
     /// Draws of a node and all nodes under it.
@@ -4775,6 +4905,9 @@ impl App {
     /// Shift + click adds the object under the pointer, Ctrl + click removes
     /// it; a click on empty space with a modifier changes nothing.
     fn modified_click(&mut self, x: f64, y: f64) {
+        if self.selection_frozen_notice() {
+            return;
+        }
         let Some(node) = self.pick_at(x, y) else {
             return;
         };
@@ -6015,9 +6148,15 @@ impl App {
                 // Knobs turn through `model_ring_drag` (by angle).
                 model_gizmo::Handle::Rotate(_) => {}
                 model_gizmo::Handle::Plane(plane) => {
-                    if let Some(g) =
-                        model_gizmo::screen(&self.camera, bounds, None, None, width, height)
-                    {
+                    if let Some(g) = model_gizmo::screen(
+                        &self.camera,
+                        bounds,
+                        None,
+                        None,
+                        width,
+                        height,
+                        self.ui.gizmo_size,
+                    ) {
                         let [u, v] = gizmo_paint::PLANES[plane.min(2)];
                         let axis_px = |axis: usize| {
                             g.ends[axis].map(|end| {
@@ -6028,21 +6167,27 @@ impl App {
                             })
                         };
                         if let (Some(u_px), Some(v_px)) = (axis_px(u), axis_px(v)) {
-                            let len = model_gizmo::handle_length(bounds);
+                            let len = model_gizmo::handle_length(bounds, self.ui.gizmo_size);
                             model_gizmo::drag_plane(delta, plane, len, drag, u_px, v_px);
                         }
                     }
                 }
                 model_gizmo::Handle::Axis(axis) => {
-                    if let Some(g) =
-                        model_gizmo::screen(&self.camera, bounds, None, None, width, height)
-                        && let Some(end) = g.ends[axis]
+                    if let Some(g) = model_gizmo::screen(
+                        &self.camera,
+                        bounds,
+                        None,
+                        None,
+                        width,
+                        height,
+                        self.ui.gizmo_size,
+                    ) && let Some(end) = g.ends[axis]
                     {
                         let axis_px = [
                             (end[0] - g.pivot[0]) * width as f32,
                             (end[1] - g.pivot[1]) * height as f32,
                         ];
-                        let len = model_gizmo::handle_length(bounds);
+                        let len = model_gizmo::handle_length(bounds, self.ui.gizmo_size);
                         model_gizmo::drag_axis(delta, axis, len, drag, axis_px);
                     }
                 }
@@ -6184,6 +6329,15 @@ impl App {
             eprintln!("view_settings_changed axes={}", self.ui.show_axes);
         }
         self.save_view_settings(false);
+        self.track_frozen_selection();
+        if self.smoke_freeze
+            && self.current.is_some()
+            && self.ui.scene_size()[0] > 0.
+            && self.last_view.0 > 0
+        {
+            self.smoke_freeze = false;
+            self.freeze_smoke();
+        }
         // ADR-0040 lamp gizmo: lamp 1.25 model radii from the centre.
         let (view_w, view_h) = self.last_view;
         self.ui.skeleton = if self.ui.skeleton_on {
@@ -6258,6 +6412,7 @@ impl App {
                 self.model_turning,
                 view_w,
                 view_h,
+                self.ui.gizmo_size,
             )
         });
         if self.parked.is_some() {
@@ -6270,6 +6425,7 @@ impl App {
                         self.free_turning,
                         view_w,
                         view_h,
+                        self.ui.gizmo_size,
                     )
                     .map(compare::free_handles)
                 })
@@ -6442,21 +6598,48 @@ impl App {
         });
         renderer.set_grid(floor_grid);
         // ADR-0044: lamp shadow fitted to the model and its shadow on the floor.
-        renderer.set_compare_viewports(compare_viewports);
-        // Owner 2026-11-28: no shadows in «Вьюпорты» for now.
+        // Point lamp: a perspective shadow from the lamp itself.
+        let lamp_position = lamp_frame
+            .filter(|_| self.ui.shadows)
+            .map(|(centre, radius)| {
+                (glam::Vec3::from_array(centre)
+                    + glam::Vec3::from_array(self.ui.lighting.direction)
+                        * radius
+                        * self.ui.lighting.distance)
+                    .to_array()
+            });
+        // ADR-0084 «Вьюпорты»: the same lamp, but each model's shadow is
+        // fitted to that model and its floor alone (its own tile of the map).
+        let tile_side = ad_render_vulkan::shadow::tile_side(compare_viewports.len());
+        renderer.set_compare_viewports(
+            compare_viewports
+                .into_iter()
+                .map(
+                    |(viewport, bounds)| ad_render_vulkan::renderer::CompareViewport {
+                        shadow: lamp_position.and_then(|lamp| {
+                            let (matrix, texel) = lamp::point_shadow_matrix(
+                                lamp,
+                                bounds,
+                                viewport.grid.map(|g| g.floor_y),
+                                tile_side,
+                            )?;
+                            Some(ad_render_vulkan::shadow::ViewportShadow {
+                                light_view_projection: matrix.to_cols_array_2d(),
+                                normal_offset: texel * 1.5,
+                            })
+                        }),
+                        ..viewport
+                    },
+                )
+                .collect(),
+        );
         renderer.set_shadow(
             self.current
                 .as_ref()
-                .filter(|_| self.ui.shadows && !viewports_on)
-                .and_then(|asset| {
-                    // Point lamp: a perspective shadow from the lamp itself.
-                    let (centre, radius) = lamp_frame?;
-                    let position = glam::Vec3::from_array(centre)
-                        + glam::Vec3::from_array(self.ui.lighting.direction)
-                            * radius
-                            * self.ui.lighting.distance;
+                .zip(lamp_position)
+                .and_then(|(asset, lamp)| {
                     lamp::point_shadow_matrix(
-                        position.to_array(),
+                        lamp,
                         compare_bounds.unwrap_or(asset.snapshot().bounds),
                         floor_grid.map(|g| g.floor_y),
                         ad_render_vulkan::shadow::SIZE,
@@ -7411,7 +7594,10 @@ impl ApplicationHandler for App {
                             // Ctrl on an object or anything on empty space: a
                             // click changes the selection, a drag draws a box.
                             _ => {
-                                if let Some(start) = self.cursor.filter(|_| self.parked.is_none()) {
+                                if let Some(start) = self
+                                    .cursor
+                                    .filter(|_| self.parked.is_none() && !self.ui.selection_frozen)
+                                {
                                     self.marquee = Some(Marquee {
                                         start,
                                         now: start,
@@ -7462,7 +7648,7 @@ impl ApplicationHandler for App {
                             self.compare_click(x, y);
                         } else if self.press_mods.ctrl || self.press_mods.shift {
                             self.modified_click(x, y);
-                        } else {
+                        } else if !self.selection_frozen_notice() {
                             let picked = self.pick_at(x, y);
                             self.select(picked);
                         }
@@ -7476,6 +7662,7 @@ impl ApplicationHandler for App {
                     let picked = self.pick_at(x, y);
                     if let Some(node) = picked
                         && !self.ui.tree.is_selected(node)
+                        && !self.ui.selection_frozen
                     {
                         self.ui.tree.select_only(Some(node));
                     }
@@ -7848,6 +8035,7 @@ fn run() -> GpuResult<()> {
     let mut initial_view = None;
     let mut smoke_work_tree = false;
     let mut smoke_select = false;
+    let mut smoke_freeze = false;
     // ADR-0049 updates. The updater passes these on to the restarted
     // program so that a smoke run keeps using its own files.
     let mut updates = updates::Updates::default();
@@ -8001,6 +8189,7 @@ fn run() -> GpuResult<()> {
             "--smoke-view-change" => smoke_view_change = true,
             "--smoke-work-tree" => smoke_work_tree = true,
             "--smoke-select" => smoke_select = true,
+            "--smoke-freeze" => smoke_freeze = true,
             "--channel" => {
                 ui.channel = args
                     .next()
@@ -8278,6 +8467,8 @@ fn run() -> GpuResult<()> {
         press: None,
         press_mods: input::Mods::NONE,
         marquee: None,
+        frozen_on: None,
+        smoke_freeze,
         smoke_select,
         initial_view,
         smoke_input,

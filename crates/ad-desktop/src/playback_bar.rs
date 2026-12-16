@@ -148,6 +148,13 @@ impl ViewerUi {
                             {
                                 self.basic_gizmo_rects = [model_button.rect, object_button.rect];
                             }
+                            // Owner 2026-12-16: Small / Medium / Large and the
+                            // fine slider (the same as in «Параметры»).
+                            ui.menu_button(name("Размер", "Р"), |ui| {
+                                gizmo_size_controls(ui, &mut self.gizmo_size);
+                            })
+                            .response
+                            .hint("Размер гизмо модели и объекта: маленький, средний, большой или точно ползунком · сохраняется между запусками");
                             ui.separator();
                             ui.add_enabled_ui(idle, |ui| {
                                 let floor = ui
@@ -905,6 +912,30 @@ fn timeline_menu(
             speed_field(ui, controls);
         });
     });
+}
+
+/// Owner 2026-12-16: the gizmo size presets and the slider from the smallest
+/// to the largest (bottom bar «Размер» and «Параметры» · Basic).
+pub(super) fn gizmo_size_controls(ui: &mut egui::Ui, size: &mut f32) {
+    use crate::model_gizmo::{SIZE_PRESETS, SIZE_RANGE};
+    ui.horizontal(|ui| {
+        for (preset, label) in SIZE_PRESETS {
+            let chosen = (*size - preset).abs() < 0.01;
+            if ui
+                .add(egui::Button::new(label).selected(chosen))
+                .hint(format!("Гизмо ×{preset:.1}"))
+                .clicked()
+            {
+                *size = preset;
+            }
+        }
+    });
+    ui.add(
+        egui::Slider::new(size, SIZE_RANGE)
+            .text("Размер гизмо")
+            .fixed_decimals(2),
+    )
+    .hint("Плавно от самого маленького до самого большого гизмо; стрелки, квадраты и кольца растут вместе");
 }
 
 #[cfg(test)]

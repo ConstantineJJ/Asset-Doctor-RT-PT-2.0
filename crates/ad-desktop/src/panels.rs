@@ -1699,6 +1699,9 @@ impl ViewerUi {
         {
             actions.auto_compare_changed = true;
         }
+        Self::heading(ui, "Гизмо модели и объекта");
+        super::playback_bar::gizmo_size_controls(ui, &mut self.gizmo_size);
+        ui.weak("То же — в меню «Размер» на нижней панели. Заморозка выбора — кнопка со снежинкой внизу слева, рядом с лампой.");
         Self::heading(ui, "Находка на модели");
         ui.horizontal(|ui| {
             ui.label("Цвет подсветки");

@@ -79,9 +79,12 @@ pub enum Icon {
     /// Crimson_Minimal_Style set).
     AllParts,
     SelectedPart,
+    /// Owner 2026-12-16: freezes the selection (freeze_31_cube_select.png
+    /// from the Crimson_Minimal_Neon set).
+    FreezeSelection,
 }
 
-const ALL: [(Icon, &str, &[u8]); 41] = [
+const ALL: [(Icon, &str, &[u8]); 42] = [
     (
         Icon::Basic,
         "basic",
@@ -286,6 +289,11 @@ const ALL: [(Icon, &str, &[u8]); 41] = [
         Icon::SelectedPart,
         "selected-part",
         include_bytes!("../../../assets/icons/selected-part.png"),
+    ),
+    (
+        Icon::FreezeSelection,
+        "freeze-selection",
+        include_bytes!("../../../assets/icons/freeze-selection.png"),
     ),
 ];
 
