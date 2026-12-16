@@ -285,6 +285,8 @@ pub struct Actions {
     pub open_settings_folder: bool,
     /// ADR-0085: the owner's «Отключить» beside «Агент: имя».
     pub agent_disconnect: bool,
+    /// ADR-0087: «Проверить движение».
+    pub motion_check: bool,
     /// ADR-0076 P9.2: open a file or folder in Windows (a crash report,
     /// the logs folder).
     pub open_path: Option<std::path::PathBuf>,
@@ -771,6 +773,9 @@ pub struct ViewerUi {
     pub scan: Option<std::sync::Arc<crate::scan::Scan>>,
     /// ADR-0087: the bone map of the shown model (None: no skin).
     pub bone_map: Option<std::sync::Arc<crate::bone_map_ui::BoneMapView>>,
+    /// ADR-0087 (7.2): the latest motion check and whether one runs.
+    pub motion: Option<std::sync::Arc<ad_analysis::motion::MotionReport>>,
+    pub motion_running: bool,
     pub scanning: Option<crate::scan::Level>,
     /// ADR-0078: the cards are being written.
     pub exporting: bool,
@@ -1019,6 +1024,8 @@ impl Default for ViewerUi {
             verdict: String::new(),
             scan: None,
             bone_map: None,
+            motion: None,
+            motion_running: false,
             scanning: None,
             exporting: false,
             #[cfg(test)]

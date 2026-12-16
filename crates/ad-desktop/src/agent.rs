@@ -135,6 +135,26 @@ pub fn registry() -> Registry {
             json!({"type": "object", "properties": {}}),
         ),
         tool(
+            "motion_findings",
+            "Находки движения",
+            Kind::Read,
+            "The latest motion check of the shown revision (ADR-0087): every finding — foot under the floor, floating, sliding, not flat, jerk, open cycle, rest pose off the floor — with clip, time, episodes, side, joints, the measured value and its limit. Filter by clip (name or index) and rule (M001…).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "clip": {"type": "string"},
+                    "rule": {"type": "string"}
+                }
+            }),
+        ),
+        tool(
+            "motion_check",
+            "Проверка движения",
+            Kind::Analyse,
+            "Checks every clip of the shown model in the background (the owner's «Сканирование» switch): the posed mesh after skinning, 30 samples per second, the floor at Y = 0. Answers at once with a task; task/finished brings the counts; read them with motion_findings.",
+            json!({"type": "object", "properties": {}}),
+        ),
+        tool(
             "scan_run",
             "Сканирование",
             Kind::Analyse,
@@ -212,6 +232,8 @@ pub struct Context<'a> {
     pub asset: Option<&'a PreparedAsset>,
     /// ADR-0087: the bone map of the shown revision.
     pub bone_map: Option<&'a crate::bone_map_ui::BoneMapView>,
+    /// ADR-0087 (7.2): the latest motion check.
+    pub motion: Option<&'a ad_analysis::motion::MotionReport>,
     pub path: Option<&'a Path>,
     pub dirty: bool,
     pub read_only: bool,
@@ -252,6 +274,7 @@ pub fn answer(call: &Call, ctx: &Context) -> Result<Value, Error> {
         "scan_cards" => scan_cards(ctx, &mut uncertainty)?,
         "history_list" => history_list(&call.arguments, ctx, &mut uncertainty)?,
         "bone_map" => bone_map(ctx, &mut uncertainty)?,
+        "motion_findings" => motion_findings(&call.arguments, ctx, &mut uncertainty)?,
         other => {
             return Err(Error::new(
                 Code::UnknownTool,
@@ -616,6 +639,29 @@ fn bone_map(ctx: &Context, uncertainty: &mut Vec<String>) -> Result<Value, Error
     Ok(crate::bone_map_ui::to_json(view))
 }
 
+fn motion_findings(
+    args: &Map<String, Value>,
+    ctx: &Context,
+    uncertainty: &mut Vec<String>,
+) -> Result<Value, Error> {
+    let document = ctx.asset.ok_or_else(no_model)?.document();
+    let report = ctx
+        .motion
+        .filter(|r| r.document == document.id() && r.revision == document.revision())
+        .ok_or_else(|| {
+            Error::new(
+                Code::NotScanned,
+                "no motion check of this revision; run motion_check (owner's «Сканирование» switch)",
+            )
+        })?;
+    uncertainty.extend(report.uncertainty.iter().cloned());
+    Ok(crate::motion_ui::to_json(
+        report,
+        args.get("clip").and_then(Value::as_str),
+        args.get("rule").and_then(Value::as_str),
+    ))
+}
+
 fn history_list(
     args: &Map<String, Value>,
     ctx: &Context,
@@ -669,6 +715,7 @@ mod tests {
     }
     fn context(asset: Option<&PreparedAsset>) -> Context<'_> {
         Context {
+            motion: None,
             bone_map: None,
             asset,
             path: None,
@@ -685,7 +732,7 @@ mod tests {
     #[test]
     fn every_tool_is_registered_with_its_kind() {
         let registry = registry();
-        assert_eq!(registry.len(), 15);
+        assert_eq!(registry.len(), 17);
         assert_eq!(registry.get("scan_run").unwrap().kind, Kind::Analyse);
         let off = Switches {
             channel: true,

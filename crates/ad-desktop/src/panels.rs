@@ -1720,6 +1720,15 @@ impl ViewerUi {
                     "Запускать первый клип при открытии модели",
                 )
                 .hint("Модель с анимацией сразу проигрывает свой первый клип; Пробел — пауза.");
+                Self::heading(ui, "Проверка движения");
+                crate::motion_ui::section(
+                    ui,
+                    asset,
+                    self.motion.as_deref(),
+                    self.motion_running,
+                    self.bone_map.is_some(),
+                    &mut actions.motion_check,
+                );
                 Self::heading(ui, "Движение корня");
                 ui.checkbox(
                     &mut self.root_path.show,

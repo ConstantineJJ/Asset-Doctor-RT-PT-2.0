@@ -40,6 +40,7 @@ mod log;
 mod measure;
 mod model_gizmo;
 mod model_info;
+mod motion_ui;
 mod native;
 mod picking;
 mod queue;
@@ -227,6 +228,13 @@ struct App {
     agent_handoff: Option<agent_edits::HandoffJob>,
     /// ADR-0087: the (document, revision) the bone map was computed for.
     bone_map_key: Option<(ad_document::DocumentId, u64)>,
+    /// ADR-0087 (7.2): the motion check in the background, its latest
+    /// result, an agent waiting for it, and the smoke step.
+    motions: motion_ui::Motions,
+    motion: Option<std::sync::Arc<ad_analysis::motion::MotionReport>>,
+    motion_running: bool,
+    agent_motion: Option<(u64, String)>,
+    smoke_motion: u8,
     smoke_select: bool,
     /// --camera-view: applied once a model is shown.
     initial_view: Option<camera::View>,
@@ -4639,6 +4647,33 @@ impl App {
         if call.tool == "scan_run" {
             return Some(self.agent_scan(conn, &call));
         }
+        if call.tool == "motion_check" {
+            if self.motion_running {
+                return Some(Err(Error::new(
+                    Code::Busy,
+                    "a motion check is running; wait for its task/finished",
+                )));
+            }
+            if !self.start_motion_check() {
+                return Some(Err(Error::new(
+                    Code::NotFound,
+                    "the shown model has no skinned skeleton",
+                )));
+            }
+            self.agent_task_seq += 1;
+            let task = format!("motion-{}", self.agent_task_seq);
+            self.agent_motion = Some((conn, task.clone()));
+            let snapshot = self
+                .current
+                .as_ref()
+                .map(|a| (a.document().id().0, a.document().revision()));
+            return Some(Ok(ad_agent::tools::envelope(
+                serde_json::json!({"task": task, "started": true, "next": "motion_findings after task/finished"}),
+                snapshot,
+                &call.warnings,
+                &[],
+            )));
+        }
         if call.kind == ad_agent::tools::Kind::Edit {
             return self.agent_edit_call(conn, id, call);
         }
@@ -4656,6 +4691,7 @@ impl App {
             (path, false, true)
         };
         let ctx = agent::Context {
+            motion: self.motion.as_deref(),
             bone_map: self.ui.bone_map.as_deref(),
             asset: self.current.as_ref(),
             path,
@@ -5571,6 +5607,97 @@ impl App {
         self.ui
             .set_status(format!("Сканирование «{}»…", level.label()), false);
     }
+    /// ADR-0087 (7.2): checks every clip's motion in the background.
+    fn start_motion_check(&mut self) -> bool {
+        let (Some(asset), Some(bones)) = (self.current.as_ref(), self.ui.bone_map.clone()) else {
+            self.ui
+                .set_status("Проверка движения: у модели нет скелета со скином", true);
+            return false;
+        };
+        self.motion_running = true;
+        self.motions.request(motion_ui::MotionInput {
+            session: asset.session.clone(),
+            bones,
+        });
+        eprintln!(
+            "motion_started clips={}",
+            asset.document().animation_clips().len()
+        );
+        self.ui.set_status("Проверка движения…", false);
+        true
+    }
+    /// The finished motion check: kept if it is of the shown revision.
+    fn advance_motion(&mut self) {
+        if self.smoke_motion == 1 && self.current.is_some() && self.ui.bone_map.is_some() {
+            self.smoke_motion = 2;
+            self.start_motion_check();
+        }
+        let Some(done) = self.motions.poll() else {
+            return;
+        };
+        if done.ticket != self.motions.ticket() {
+            return;
+        }
+        self.motion_running = false;
+        let summary = match done.result {
+            Ok(report) => {
+                let warnings = report
+                    .findings
+                    .iter()
+                    .filter(|f| f.severity == ad_analysis::motion::Severity::Warning)
+                    .count();
+                eprintln!(
+                    "motion_done clips={} findings={} warnings={warnings} ms={} uncertainty={}",
+                    report.clips.len(),
+                    report.findings.len(),
+                    report.millis,
+                    report.uncertainty.len()
+                );
+                if self.smoke_motion == 2 {
+                    self.smoke_motion = 3;
+                    eprintln!(
+                        "motion_smoke clips={} findings={} height={:.3}",
+                        report.clips.len(),
+                        report.findings.len(),
+                        report.height
+                    );
+                }
+                self.ui.set_status(
+                    format!(
+                        "Проверка движения: клипов {}, замечаний {warnings}, сведений {} · {} мс",
+                        report.clips.len(),
+                        report.findings.len() - warnings,
+                        report.millis
+                    ),
+                    false,
+                );
+                let summary = serde_json::json!({
+                    "ok": true,
+                    "clips": report.clips.len(),
+                    "findings": report.findings.len(),
+                    "warnings": warnings,
+                    "document": report.document.0,
+                    "revision": report.revision,
+                    "millis": report.millis as u64,
+                });
+                self.motion = Some(std::sync::Arc::new(report));
+                summary
+            }
+            Err(error) => {
+                eprintln!("motion_failed error={error}");
+                self.ui
+                    .set_status(format!("Проверка движения не выполнена: {error}"), true);
+                serde_json::json!({"ok": false, "reason": error.to_string()})
+            }
+        };
+        if let Some((conn, task)) = self.agent_motion.take()
+            && let Some(channel) = self.agent.as_ref()
+        {
+            let mut params = summary;
+            params["task"] = serde_json::json!(task);
+            channel.send(conn, ad_agent::rpc::notification("task/finished", params));
+        }
+    }
     /// ADR-0078: asks where to write the cards of the open model.
     fn choose_card_export(&mut self) {
         let (Some(asset), Some(window)) = (self.current.as_ref(), self.window.as_ref()) else {
@@ -5908,6 +6035,8 @@ impl App {
         }
         self.ui.scan = self.scan.clone();
         self.ui.scanning = self.scan_running;
+        self.ui.motion = self.motion.clone();
+        self.ui.motion_running = self.motion_running;
         // ADR-0087: the bone map, once per shown revision.
         let shown = self
             .current
@@ -7429,6 +7558,9 @@ impl App {
         if let Some(level) = actions.scan {
             self.start_scan(level);
         }
+        if actions.motion_check {
+            self.start_motion_check();
+        }
         if actions.save_picture {
             self.save_picture();
         }
@@ -7537,6 +7669,7 @@ impl App {
         // ADR-0083: before any early return, so a finished scan is taken
         // also while an import or an edit runs.
         self.advance_scan();
+        self.advance_motion();
         self.agent_tick();
         self.advance_card_export();
         self.advance_picture();
@@ -8384,7 +8517,7 @@ fn agent_smoke_client(name: &str) -> Result<String, String> {
             .map_or(0, Vec::len);
     let edits = agent_smoke_edits(&mut client)?;
     let ok = init["result"]["protocol"] == "ad.agent/1"
-        && tools >= 15
+        && tools >= 17
         && triangles > 0
         && revision.is_some()
         && card
@@ -8715,6 +8848,7 @@ fn run() -> GpuResult<()> {
     let mut smoke_select = false;
     let mut smoke_freeze = false;
     let mut smoke_agent = false;
+    let mut smoke_motion = false;
     // ADR-0049 updates. The updater passes these on to the restarted
     // program so that a smoke run keeps using its own files.
     let mut updates = updates::Updates::default();
@@ -8870,6 +9004,7 @@ fn run() -> GpuResult<()> {
             "--smoke-select" => smoke_select = true,
             "--smoke-freeze" => smoke_freeze = true,
             "--smoke-agent" => smoke_agent = true,
+            "--smoke-motion" => smoke_motion = true,
             "--channel" => {
                 ui.channel = args
                     .next()
@@ -9168,6 +9303,11 @@ fn run() -> GpuResult<()> {
         agent_preview_seq: 0,
         agent_handoff: None,
         bone_map_key: None,
+        motions: motion_ui::new_motions(),
+        motion: None,
+        motion_running: false,
+        agent_motion: None,
+        smoke_motion: u8::from(smoke_motion),
         smoke_select,
         initial_view,
         smoke_input,

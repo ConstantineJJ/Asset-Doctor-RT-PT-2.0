@@ -4,6 +4,7 @@ mod components;
 mod coverage;
 mod edges;
 mod identity;
+pub mod motion;
 mod uv;
 mod vertices;
 use ad_document::{

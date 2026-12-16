@@ -33,6 +33,28 @@ pub struct SkinLayout {
     nodes: usize,
     /// First palette slot per skin, when an instance uses that skin.
     skins: Vec<Option<usize>>,
+    /// First palette slot of every skin (used or not).
+    palette_starts: Vec<usize>,
+}
+
+impl SkinLayout {
+    /// ADR-0087: the node a matrix slot moves — a node's own world (a
+    /// static instance) or a skin's joint.
+    pub fn slot_node(&self, slot: u32, rig: Option<&crate::RigInspection>) -> Option<NodeId> {
+        let slot = slot as usize;
+        if slot < self.nodes {
+            return Some(NodeId(slot));
+        }
+        let rig = rig?;
+        self.palette_starts
+            .iter()
+            .zip(&rig.skins)
+            .find_map(|(&start, skin)| {
+                (start..start + skin.joints.len())
+                    .contains(&slot)
+                    .then(|| skin.joints[slot - start])
+            })
+    }
 }
 
 impl DocumentView<'_> {
@@ -43,10 +65,20 @@ impl DocumentView<'_> {
         limits: ImportLimits,
         cancel: &Cancellation,
     ) -> AssetResult<Option<SkinLayout>> {
-        let document = self.document();
-        if document.morphs().is_some() {
+        if self.document().morphs().is_some() {
             return Ok(None);
         }
+        self.skin_layout_without_morphs(limits, cancel)
+    }
+
+    /// ADR-0087: the same layout also for a model with morph targets; its
+    /// positions are the source ones (the morphs' offsets are not in it).
+    pub fn skin_layout_without_morphs(
+        &self,
+        limits: ImportLimits,
+        cancel: &Cancellation,
+    ) -> AssetResult<Option<SkinLayout>> {
+        let document = self.document();
         let nodes = self.nodes();
         let edits = self.node_edits();
         let rig = self.rig();
@@ -139,6 +171,7 @@ impl DocumentView<'_> {
             matrices: base,
             nodes: nodes.len(),
             skins,
+            palette_starts: palette_start,
         }))
     }
 

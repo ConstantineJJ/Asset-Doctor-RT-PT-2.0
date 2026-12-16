@@ -230,4 +230,75 @@ mod tests {
             println!("   unmapped: {un:?}");
         }
     }
+
+    /// Motion check calibration on the owner's models (not run by default).
+    #[test]
+    #[ignore]
+    fn motion_calibration() {
+        let Ok(list) = std::env::var("AD_CALIBRATION_LIST") else {
+            return;
+        };
+        let profile = ad_analysis::bones::Profile::humanoid().unwrap();
+        let settings = ad_analysis::motion::Settings::bundled().unwrap();
+        let cancel = ad_document::Cancellation::default();
+        for path in std::fs::read_to_string(list)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+        {
+            let Ok(asset) = crate::imports::prepare(&crate::worker::Request {
+                ticket: 1,
+                input: std::path::PathBuf::from(path.trim()),
+                cancel: cancel.clone(),
+            }) else {
+                continue;
+            };
+            if asset.document().animation_clips().is_empty() {
+                continue;
+            }
+            let skeleton = ad_analysis::bones::Skeleton::of(asset.document(), &cancel).unwrap();
+            let map = ad_analysis::bones::map(&skeleton, profile);
+            let report =
+                ad_analysis::motion::check(asset.document(), &skeleton, &map, settings, &cancel)
+                    .unwrap();
+            let name = std::path::Path::new(path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            println!(
+                "{name}: clips={} height={:.3} ms={} findings={} uncertainty={:?}",
+                report.clips.len(),
+                report.height,
+                report.millis,
+                report.findings.len(),
+                report.uncertainty
+            );
+            let mut counts = std::collections::BTreeMap::new();
+            for f in &report.findings {
+                *counts
+                    .entry((f.code.code(), format!("{:?}", f.severity)))
+                    .or_insert(0) += 1;
+            }
+            println!("   by code: {counts:?}");
+            for f in report.findings.iter().take(
+                std::env::var("AD_CALIBRATION_TOP")
+                    .ok()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(6),
+            ) {
+                println!(
+                    "   {} {:?} «{}» {:.2}-{:.2}s side={:?} joints={:?} — {}",
+                    f.code.code(),
+                    f.severity,
+                    f.clip_name,
+                    f.start,
+                    f.end,
+                    f.side,
+                    f.joints,
+                    f.note
+                );
+            }
+        }
+    }
 }
