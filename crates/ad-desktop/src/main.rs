@@ -25,6 +25,7 @@ mod edits;
 mod finding_focus;
 mod flyout;
 mod gizmo_paint;
+mod handoff;
 mod helpers;
 mod hint;
 mod history;
@@ -221,6 +222,8 @@ struct App {
     /// The last (document, revision) announced as `document/changed`.
     agent_seen: Option<(u64, u64)>,
     agent_preview_seq: u64,
+    /// The Surgeon handoff being written for an agent.
+    agent_handoff: Option<agent_edits::HandoffJob>,
     smoke_select: bool,
     /// --camera-view: applied once a model is shown.
     initial_view: Option<camera::View>,
@@ -4485,7 +4488,7 @@ impl App {
                 channel: true,
                 scan: true,
                 edit: true,
-                ..Default::default()
+                handoff: true,
             };
         }
         match (self.ui.agents.channel, self.agent.is_some()) {
@@ -4544,6 +4547,7 @@ impl App {
         }
         self.agent_finished_scans();
         self.advance_agent_edits();
+        self.advance_agent_handoff();
         self.announce_document_change();
         self.advance_agent_smoke();
     }
@@ -4592,6 +4596,10 @@ impl App {
         };
         // Dropping the channel stops its thread and closes the pipe.
         drop(channel);
+        if let Some(job) = self.agent_handoff.take() {
+            // The job stops at its next check; nobody waits for its folder.
+            job.cancel();
+        }
         if let Some(path) = self.agent_endpoint.take() {
             agent::remove_endpoint(&path);
         }
@@ -4630,6 +4638,9 @@ impl App {
         }
         if call.kind == ad_agent::tools::Kind::Edit {
             return self.agent_edit_call(conn, id, call);
+        }
+        if call.tool == "surgeon_handoff" {
+            return Some(self.agent_handoff_start(conn, &call));
         }
         let models = self.agent_models();
         let (path, dirty, read_only) = if self.parked.is_none() {
@@ -8360,7 +8371,7 @@ fn agent_smoke_client(name: &str) -> Result<String, String> {
             .map_or(0, Vec::len);
     let edits = agent_smoke_edits(&mut client)?;
     let ok = init["result"]["protocol"] == "ad.agent/1"
-        && tools >= 13
+        && tools >= 14
         && triangles > 0
         && revision.is_some()
         && card
@@ -8469,6 +8480,41 @@ fn agent_smoke_edits(client: &mut Client) -> Result<String, String> {
         return Err(format!("queue: {queue} {finished}"));
     }
     passed.push("queue");
+    let handoff = client.ask(
+        "tools/call",
+        call(
+            "surgeon_handoff",
+            json!({"note": "smoke: what AD cannot repair", "pictures": 2}),
+        ),
+    )?;
+    let task = handoff["result"]["content"]["task"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let ready = client.notification("handoff/ready")?;
+    let manifest = ready["params"]["manifest"].as_str().unwrap_or("");
+    let manifest: Value = std::fs::read(manifest)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| format!("no manifest: {ready}"))?;
+    let folder = std::path::PathBuf::from(ready["params"]["folder"].as_str().unwrap_or(""));
+    let model = folder.join(manifest["model"]["file"].as_str().unwrap_or("-"));
+    if task.is_empty()
+        || manifest["schema"] != "ad.handoff/1"
+        || manifest["model"]["exported"] != true
+        || !model.exists()
+        || !folder.join("cards.jsonl").exists()
+        || ready["params"]["pictures"].as_u64().unwrap_or(0) == 0
+    {
+        return Err(format!("handoff: {handoff} {ready}"));
+    }
+    eprintln!(
+        "handoff_smoke findings={} pictures={} model_bytes={}",
+        ready["params"]["findings"],
+        ready["params"]["pictures"],
+        std::fs::metadata(&model).map_or(0, |m| m.len())
+    );
+    passed.push("handoff");
     if !client
         .notifications
         .iter()
@@ -9107,6 +9153,7 @@ fn run() -> GpuResult<()> {
         agent_queue: None,
         agent_seen: None,
         agent_preview_seq: 0,
+        agent_handoff: None,
         smoke_select,
         initial_view,
         smoke_input,

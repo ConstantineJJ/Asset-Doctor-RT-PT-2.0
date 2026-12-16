@@ -568,6 +568,239 @@ impl App {
     }
 }
 
+/// A Surgeon handoff being written in the background.
+pub struct HandoffJob {
+    conn: u64,
+    task: String,
+    thread: std::thread::JoinHandle<ad_document::AssetResult<crate::handoff::Handed>>,
+    cancel: ad_document::Cancellation,
+}
+impl HandoffJob {
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl App {
+    /// `surgeon_handoff`: starts writing the handoff folder; the answer is
+    /// the task, `handoff/ready` and `task/finished` follow.
+    pub(crate) fn agent_handoff_start(&mut self, conn: u64, call: &Call) -> Result<Value, Error> {
+        use crate::handoff;
+        if self.agent_handoff.is_some() {
+            return Err(Error::new(
+                Code::Busy,
+                "a handoff is being written; wait for handoff/ready",
+            ));
+        }
+        let Some(asset) = self.current.as_ref() else {
+            return Err(Error::new(Code::UnknownDocument, "AD shows no model"));
+        };
+        let document = asset.document();
+        if let Some(expected) = call.expected_revision
+            && expected != document.revision()
+        {
+            return Err(Error::new(
+                Code::StaleRevision,
+                format!(
+                    "the model is at revision {}, not {expected}",
+                    document.revision()
+                ),
+            )
+            .with("revision", json!(document.revision())));
+        }
+        let report = match asset.diagnostics() {
+            Ok(report) if report.matches(document) => report,
+            _ => {
+                return Err(Error::new(
+                    Code::NotScanned,
+                    "the analysis of this revision is not ready",
+                ));
+            }
+        };
+        let mut warnings = call.warnings.clone();
+        let findings = match call.arguments.get("findings").and_then(Value::as_array) {
+            None => None,
+            Some(list) => {
+                let mut keys = Vec::new();
+                for item in list {
+                    let Some(index) = item.as_u64() else {
+                        return Err(Error::new(
+                            Code::InvalidParams,
+                            "findings must be finding indices",
+                        )
+                        .with("argument", json!("findings")));
+                    };
+                    let Some(finding) = report.findings.get(index as usize) else {
+                        return Err(Error::new(
+                            Code::NotFound,
+                            format!(
+                                "no finding {index}; this revision has {}",
+                                report.findings.len()
+                            ),
+                        ));
+                    };
+                    if handoff::repairable(finding, document) {
+                        warnings.push(format!("finding {index} can be repaired in AD (repair_preview); it is handed over as asked"));
+                    }
+                    keys.push(crate::scan::FindingKey::of(finding));
+                }
+                Some(keys)
+            }
+        };
+        let mut note = call
+            .arguments
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if note.chars().count() > handoff::NOTE {
+            note = note.chars().take(handoff::NOTE).collect();
+            warnings.push(format!("note cut to {} characters", handoff::NOTE));
+        }
+        let pictures = call
+            .arguments
+            .get("pictures")
+            .and_then(Value::as_u64)
+            .unwrap_or(handoff::PICTURES) as usize;
+        let Some(root) = crate::data_dir::root() else {
+            return Err(Error::new(
+                Code::Internal,
+                "AD has no data folder to write the handoff to",
+            ));
+        };
+        self.agent_task_seq += 1;
+        let id = format!("{}-{}", crate::history::now(), self.agent_task_seq);
+        let task = format!("handoff-{}", self.agent_task_seq);
+        let folder = root.join("agent").join("handoff").join(&id);
+        let (source_path, unsaved) = if self.parked.is_none() {
+            (self.working_path.clone(), self.is_dirty())
+        } else {
+            (
+                self.compare
+                    .shown
+                    .and_then(|s| self.compare.slots.get(s)?.as_ref()?.path.clone()),
+                false,
+            )
+        };
+        let input = handoff::Input {
+            session: asset.session.clone(),
+            scene: asset.snapshot().clone(),
+            findings,
+            note,
+            agent: self.agent_actor().key(),
+            id: id.clone(),
+            folder: folder.clone(),
+            source_path,
+            unsaved,
+            pictures,
+            color: self.ui.focus_color,
+            run: u64::from(std::process::id()),
+        };
+        let cancel = ad_document::Cancellation::default();
+        let job_cancel = cancel.clone();
+        let thread = std::thread::Builder::new()
+            .name("ad-handoff".into())
+            .spawn(move || handoff::run(&input, &job_cancel))
+            .map_err(|e| Error::new(Code::Internal, format!("the handoff did not start: {e}")))?;
+        self.agent_handoff = Some(HandoffJob {
+            conn,
+            task: task.clone(),
+            thread,
+            cancel,
+        });
+        eprintln!("agent_handoff_started task={task} id={id}");
+        Ok(envelope(
+            json!({"task": task, "id": id, "folder": folder.display().to_string(), "started": true}),
+            self.agent_snapshot(),
+            &warnings,
+            &[],
+        ))
+    }
+
+    /// `handoff/ready` and `task/finished` once the folder is written.
+    pub(crate) fn advance_agent_handoff(&mut self) {
+        if !self
+            .agent_handoff
+            .as_ref()
+            .is_some_and(|j| j.thread.is_finished())
+        {
+            return;
+        }
+        let Some(job) = self.agent_handoff.take() else {
+            return;
+        };
+        let result = job.thread.join().unwrap_or_else(|_| {
+            Err(ad_document::AssetError::new(
+                ad_document::ErrorCode::Io,
+                "the handoff job panicked",
+            ))
+        });
+        let messages = match result {
+            Ok(handed) => {
+                eprintln!(
+                    "agent_handoff_ready id={} findings={} pictures={} exported={} ms={}",
+                    handed.id, handed.findings, handed.pictures, handed.exported, handed.millis
+                );
+                self.ui.set_status(
+                    format!(
+                        "Агент передал Хирургу находок: {} · {}",
+                        handed.findings,
+                        handed.folder.display()
+                    ),
+                    false,
+                );
+                let ready = json!({
+                    "id": handed.id,
+                    "to": "surgeon",
+                    "folder": handed.folder.display().to_string(),
+                    "manifest": handed.manifest.display().to_string(),
+                    "findings": handed.findings,
+                    "pictures": handed.pictures,
+                    "model": handed.model,
+                    "exported": handed.exported,
+                });
+                vec![
+                    ad_agent::rpc::notification("handoff/ready", ready.clone()),
+                    ad_agent::rpc::notification(
+                        "task/finished",
+                        json!({"task": job.task, "ok": true, "handoff": ready}),
+                    ),
+                ]
+            }
+            Err(error) => {
+                eprintln!("agent_handoff_failed task={} error={error}", job.task);
+                vec![ad_agent::rpc::notification(
+                    "task/finished",
+                    json!({"task": job.task, "ok": false, "reason": error.to_string()}),
+                )]
+            }
+        };
+        if let Some(channel) = self.agent.as_ref() {
+            for message in messages {
+                channel.send(job.conn, message);
+            }
+        }
+    }
+}
+
+/// The Surgeon handoff tool (kind Handoff: «Передача Хирургу»).
+pub fn handoff_tool() -> ad_agent::tools::Tool {
+    ad_agent::tools::Tool {
+        name: "surgeon_handoff".into(),
+        title: "Передача Хирургу".into(),
+        description: "Hands what AD cannot repair to the Surgeon (Blender): writes data\\agent\\handoff\\<id>\\ with manifest.json (ad.handoff/1), the ad.card/1 cards and their text, pictures of where each finding is, and the model as AD shows it (a verified copy; the owner's file is not touched). Answers at once with a task; handoff/ready (for ConHub to route) and task/finished follow.".into(),
+        kind: ad_agent::tools::Kind::Handoff,
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "findings": {"type": "array", "items": {"type": "integer", "minimum": 0}, "description": "Finding indices from findings_list; default: every finding AD cannot repair."},
+                "note": {"type": "string", "description": "The agent's description of the problem for the Surgeon."},
+                "pictures": {"type": "integer", "minimum": 0, "maximum": crate::handoff::MAX_PICTURES, "default": crate::handoff::PICTURES}
+            }
+        }),
+    }
+}
+
 /// The edit tools for the registry (kind Edit: the owner's «Правки»).
 pub fn tools() -> Vec<ad_agent::tools::Tool> {
     use ad_agent::tools::{Kind, Tool};
