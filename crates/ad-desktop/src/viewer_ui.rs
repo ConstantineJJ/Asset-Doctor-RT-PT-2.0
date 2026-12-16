@@ -769,6 +769,8 @@ pub struct ViewerUi {
     verdict: String,
     /// ADR-0083: the current scan's cards, and the level running now.
     pub scan: Option<std::sync::Arc<crate::scan::Scan>>,
+    /// ADR-0087: the bone map of the shown model (None: no skin).
+    pub bone_map: Option<std::sync::Arc<crate::bone_map_ui::BoneMapView>>,
     pub scanning: Option<crate::scan::Level>,
     /// ADR-0078: the cards are being written.
     pub exporting: bool,
@@ -1016,6 +1018,7 @@ impl Default for ViewerUi {
             #[cfg(test)]
             verdict: String::new(),
             scan: None,
+            bone_map: None,
             scanning: None,
             exporting: false,
             #[cfg(test)]

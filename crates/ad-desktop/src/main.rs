@@ -15,6 +15,7 @@ mod accent;
 mod agent;
 mod agent_edits;
 mod agent_pipe;
+mod bone_map_ui;
 mod camera;
 mod card_export;
 mod compare;
@@ -224,6 +225,8 @@ struct App {
     agent_preview_seq: u64,
     /// The Surgeon handoff being written for an agent.
     agent_handoff: Option<agent_edits::HandoffJob>,
+    /// ADR-0087: the (document, revision) the bone map was computed for.
+    bone_map_key: Option<(ad_document::DocumentId, u64)>,
     smoke_select: bool,
     /// --camera-view: applied once a model is shown.
     initial_view: Option<camera::View>,
@@ -4653,6 +4656,7 @@ impl App {
             (path, false, true)
         };
         let ctx = agent::Context {
+            bone_map: self.ui.bone_map.as_deref(),
             asset: self.current.as_ref(),
             path,
             dirty,
@@ -5904,6 +5908,15 @@ impl App {
         }
         self.ui.scan = self.scan.clone();
         self.ui.scanning = self.scan_running;
+        // ADR-0087: the bone map, once per shown revision.
+        let shown = self
+            .current
+            .as_ref()
+            .map(|a| (a.document().id(), a.document().revision()));
+        if self.bone_map_key != shown {
+            self.bone_map_key = shown;
+            self.ui.bone_map = self.current.as_ref().and_then(bone_map_ui::compute);
+        }
     }
     /// ADR-0082 (review A): every element of a finding on the model; the
     /// camera only turns to it.
@@ -8371,7 +8384,7 @@ fn agent_smoke_client(name: &str) -> Result<String, String> {
             .map_or(0, Vec::len);
     let edits = agent_smoke_edits(&mut client)?;
     let ok = init["result"]["protocol"] == "ad.agent/1"
-        && tools >= 14
+        && tools >= 15
         && triangles > 0
         && revision.is_some()
         && card
@@ -9154,6 +9167,7 @@ fn run() -> GpuResult<()> {
         agent_seen: None,
         agent_preview_seq: 0,
         agent_handoff: None,
+        bone_map_key: None,
         smoke_select,
         initial_view,
         smoke_input,

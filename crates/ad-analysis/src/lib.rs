@@ -1,4 +1,5 @@
 //! Bounded read-only diagnostics over immutable source primitives, never GPU data.
+pub mod bones;
 mod components;
 mod coverage;
 mod edges;

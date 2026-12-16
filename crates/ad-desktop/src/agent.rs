@@ -128,6 +128,13 @@ pub fn registry() -> Registry {
             }),
         ),
         tool(
+            "bone_map",
+            "Таблица костей",
+            Kind::Read,
+            "Which joint of the shown model is the hips, each foot, each hand… (humanoid profile, ADR-0087): every mapped bone with how it was found (name, chain, position, helper, topology), the extra spine, helper and unmapped joints, the required bones not found, and notes (facing, collapsed skeleton, quadruped shape).",
+            json!({"type": "object", "properties": {}}),
+        ),
+        tool(
             "scan_run",
             "Сканирование",
             Kind::Analyse,
@@ -203,6 +210,8 @@ pub struct ModelEntry {
 /// What the read tools see.
 pub struct Context<'a> {
     pub asset: Option<&'a PreparedAsset>,
+    /// ADR-0087: the bone map of the shown revision.
+    pub bone_map: Option<&'a crate::bone_map_ui::BoneMapView>,
     pub path: Option<&'a Path>,
     pub dirty: bool,
     pub read_only: bool,
@@ -242,6 +251,7 @@ pub fn answer(call: &Call, ctx: &Context) -> Result<Value, Error> {
         "finding_card" => finding_card(&call.arguments, ctx, &mut uncertainty)?,
         "scan_cards" => scan_cards(ctx, &mut uncertainty)?,
         "history_list" => history_list(&call.arguments, ctx, &mut uncertainty)?,
+        "bone_map" => bone_map(ctx, &mut uncertainty)?,
         other => {
             return Err(Error::new(
                 Code::UnknownTool,
@@ -577,6 +587,35 @@ fn scan_cards(ctx: &Context, uncertainty: &mut Vec<String>) -> Result<Value, Err
     }))
 }
 
+fn bone_map(ctx: &Context, uncertainty: &mut Vec<String>) -> Result<Value, Error> {
+    let document = ctx.asset.ok_or_else(no_model)?.document();
+    let view = ctx
+        .bone_map
+        .ok_or_else(|| not_found("the shown model has no skinned skeleton"))?;
+    if view.document != document.id() || view.revision != document.revision() {
+        uncertainty.push(format!(
+            "the table is of revision {}, the model is at {}: it is rebuilt next frame",
+            view.revision,
+            document.revision()
+        ));
+    }
+    for m in view.map.mapped.iter().filter(|m| {
+        matches!(
+            m.confidence,
+            ad_analysis::bones::Confidence::Topology | ad_analysis::bones::Confidence::Helper
+        )
+    }) {
+        uncertainty.push(format!(
+            "{} ({}) = {} was found by {}, not by name",
+            m.bone,
+            m.side.key(),
+            m.name,
+            m.confidence.key()
+        ));
+    }
+    Ok(crate::bone_map_ui::to_json(view))
+}
+
 fn history_list(
     args: &Map<String, Value>,
     ctx: &Context,
@@ -630,6 +669,7 @@ mod tests {
     }
     fn context(asset: Option<&PreparedAsset>) -> Context<'_> {
         Context {
+            bone_map: None,
             asset,
             path: None,
             dirty: false,
@@ -645,7 +685,7 @@ mod tests {
     #[test]
     fn every_tool_is_registered_with_its_kind() {
         let registry = registry();
-        assert_eq!(registry.len(), 14);
+        assert_eq!(registry.len(), 15);
         assert_eq!(registry.get("scan_run").unwrap().kind, Kind::Analyse);
         let off = Switches {
             channel: true,

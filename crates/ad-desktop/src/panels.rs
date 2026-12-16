@@ -1710,6 +1710,8 @@ impl ViewerUi {
                 )
                 .hint("Размер гизмо сустава");
                 ui.weak("Те же переключатели есть в нижней панели Rig; значения сохраняются между запусками.");
+                Self::heading(ui, "Таблица костей");
+                crate::bone_map_ui::section(ui, self.bone_map.as_deref());
             }
             Mode::Animation => {
                 Self::heading(ui, "Открытие модели");
