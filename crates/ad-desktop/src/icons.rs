@@ -65,9 +65,23 @@ pub enum Icon {
     /// Owner 2026-12-09: «авто-Compare» switch (refresh.png from the
     /// Crimson_Minimal_Style set).
     AutoCompare,
+    /// Owner 13.12: the lamp's switch in the Basic bar (26_studio_light.png
+    /// from the Crimson_Minimal_Style set).
+    StudioLight,
+    /// Owner 14.12: the back of a finding card and the details of a repair
+    /// preview (info_2.png from the Crimson_Minimal_Style set).
+    Details,
+    /// Owner 14.12: the mini icon of «Объём проверок» (service_log.png from
+    /// the Crimson_Minimal_Neon set).
+    ServiceLog,
+    /// Owner 14.12: findings of every part / of the selected part only
+    /// (diagnose_all_parts.png, diagnose_selected_part.png from the
+    /// Crimson_Minimal_Style set).
+    AllParts,
+    SelectedPart,
 }
 
-const ALL: [(Icon, &str, &[u8]); 36] = [
+const ALL: [(Icon, &str, &[u8]); 41] = [
     (
         Icon::Basic,
         "basic",
@@ -247,6 +261,31 @@ const ALL: [(Icon, &str, &[u8]); 36] = [
         Icon::AutoCompare,
         "refresh",
         include_bytes!("../../../assets/icons/refresh.png"),
+    ),
+    (
+        Icon::StudioLight,
+        "studio-light",
+        include_bytes!("../../../assets/icons/studio-light.png"),
+    ),
+    (
+        Icon::Details,
+        "details",
+        include_bytes!("../../../assets/icons/details.png"),
+    ),
+    (
+        Icon::ServiceLog,
+        "service-log",
+        include_bytes!("../../../assets/icons/service-log.png"),
+    ),
+    (
+        Icon::AllParts,
+        "all-parts",
+        include_bytes!("../../../assets/icons/all-parts.png"),
+    ),
+    (
+        Icon::SelectedPart,
+        "selected-part",
+        include_bytes!("../../../assets/icons/selected-part.png"),
     ),
 ];
 

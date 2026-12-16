@@ -20,11 +20,13 @@ fn measure(
     set: u32,
     values: &[[f32; 2]],
     faces: &[[u32; 3]],
+    cap: usize,
     mut check: impl FnMut() -> AssetResult<()>,
 ) -> AssetResult<(Channel, usize)> {
     let mut stats = Channel {
         set,
-        ..Default::default()
+        zero: Tally::with_cap(cap),
+        outside: Tally::with_cap(cap),
     };
     for (vertex, value) in values.iter().enumerate() {
         if vertex % 1024 == 0 {
@@ -63,9 +65,7 @@ fn group(channels: &mut [Channel], code: Code, mesh: MeshId) -> AssetResult<Vec<
             (&mut channel.outside, Element::Vertex, Severity::Information)
         };
         if tally.count > 0 {
-            let mut indices = Vec::new();
-            indices.try_reserve_exact(tally.len).map_err(|_| budget())?;
-            indices.extend_from_slice(&tally.samples[..tally.len]);
+            let indices = tally.sorted()?;
             rows.push(Finding {
                 code,
                 mesh,
@@ -76,6 +76,7 @@ fn group(channels: &mut [Channel], code: Code, mesh: MeshId) -> AssetResult<Vec<
                     element,
                     indices,
                 },
+                set: tally.set,
             });
         }
     }
@@ -90,6 +91,9 @@ pub(crate) fn analyze(
 ) -> AssetResult<()> {
     for (id, mesh) in view.primitives().iter().enumerate() {
         cancel.check()?;
+        if limits.only.is_some_and(|only| only.0 != id) {
+            continue;
+        }
         let mesh_id = MeshId(id);
         report.retain(
             Code::MissingUv0,
@@ -103,6 +107,7 @@ pub(crate) fn analyze(
                     count: 1,
                     severity: Severity::Information,
                     samples: Samples::MissingUv { set: 0 },
+                    set: crate::SetDigest::default(),
                 })
             },
         );
@@ -120,6 +125,7 @@ pub(crate) fn analyze(
                 source.set,
                 &source.values,
                 view.indices(mesh_id).as_chunks::<3>().0,
+                limits.samples,
                 || cancel.check(),
             )?;
             *stats = result;
@@ -159,7 +165,7 @@ mod tests {
             let faces = vec![[0, 1, 2]; faces];
             let cancel = Cancellation::default();
             let mut probes = 0;
-            let result = measure(2, &values, &faces, || {
+            let result = measure(2, &values, &faces, 16, || {
                 probes += 1;
                 if probes == stop {
                     cancel.cancel();

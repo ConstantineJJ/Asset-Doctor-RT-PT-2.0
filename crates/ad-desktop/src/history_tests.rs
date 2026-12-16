@@ -35,6 +35,7 @@ fn record(n: u64) -> Record {
         left: Some(0),
         complete: true,
         revision: n,
+        actor: Actor::Owner,
     }
 }
 
@@ -95,4 +96,52 @@ fn utc_time_is_formatted_without_a_calendar_dependency() {
     assert_eq!(format_utc(0), "1970-01-01 00:00 UTC");
     assert_eq!(format_utc(1_763_530_620), "2025-11-19 05:37 UTC");
     assert_eq!(format_utc(951_782_400), "2000-02-29 00:00 UTC");
+}
+
+/// ADR-0080 (А3): the actor round-trips; a line written before А3 (no
+/// `actor`) reads as the owner's; an unknown or malformed actor makes the
+/// line corrupt, not the owner's.
+#[test]
+fn the_actor_round_trips_and_old_lines_read_as_the_owners() {
+    let d = dir();
+    let history = History::at(d.join("h.jsonl"), 7);
+    let mut by_agent = record(2);
+    by_agent.actor = Actor::agent("surgeon-1.v2").unwrap();
+    history.append(&record(1)).unwrap();
+    history.append(&by_agent).unwrap();
+    let written = fs::read_to_string(d.join("h.jsonl")).unwrap();
+    assert!(written.contains("\"actor\":\"owner\""));
+    assert!(written.contains("\"actor\":\"agent:surgeon-1.v2\""));
+    // A P9-era line: the same record without the field.
+    let mut old: serde_json::Value = serde_json::from_str(written.lines().next().unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("actor");
+    old["revision"] = serde_json::json!(3);
+    let mut bad = old.clone();
+    bad["revision"] = serde_json::json!(4);
+    bad["actor"] = serde_json::json!("robot");
+    let mut empty = old.clone();
+    empty["actor"] = serde_json::json!("agent:");
+    let mut spaced = old.clone();
+    spaced["actor"] = serde_json::json!("agent:a b");
+    let mut text = written;
+    for line in [&old, &bad, &empty, &spaced] {
+        text.push_str(&line.to_string());
+        text.push('\n');
+    }
+    fs::write(d.join("h.jsonl"), text).unwrap();
+    let (records, corrupt) = history.load().unwrap();
+    assert_eq!(corrupt, 3);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0].actor, Actor::Owner);
+    assert_eq!(records[1], by_agent);
+    assert_eq!((records[2].revision, &records[2].actor), (3, &Actor::Owner));
+    // Names: ASCII letters, digits, '-', '_', '.', 1–64 long.
+    assert!(Actor::agent("").is_none());
+    assert!(Actor::agent(&"a".repeat(65)).is_none());
+    assert!(Actor::agent("агент").is_none());
+    assert_eq!(Actor::from_key("owner"), Some(Actor::Owner));
+    assert_eq!(
+        Actor::from_key("agent:x").map(|a| a.key()),
+        Some("agent:x".into())
+    );
 }

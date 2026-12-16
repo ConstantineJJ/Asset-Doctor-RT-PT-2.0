@@ -440,3 +440,21 @@ fn optional_texture_transform_opens_and_a_missing_required_extension_is_named() 
         "{error}"
     );
 }
+
+/// ADR-0081 (А4): each AD primitive knows its glTF mesh and primitive.
+#[test]
+fn primitives_carry_their_gltf_mesh_and_primitive_index() {
+    let (mut json, bin) = quad(&[]);
+    let p = json["meshes"][0]["primitives"][0].clone();
+    json["meshes"] = json!([{"primitives": [p.clone(), p.clone()]}, {"primitives": [p]}]);
+    json["nodes"] = json!([{"mesh": 0}, {"mesh": 1}]);
+    json["scenes"] = json!([{"nodes": [0, 1]}]);
+    let doc = open(glb(json, bin)).unwrap();
+    let addresses: Vec<(u32, u32)> = (0..doc.primitives().len())
+        .map(|i| {
+            let a = doc.file_primitive(ad_document::MeshId(i)).unwrap();
+            (a.mesh, a.primitive)
+        })
+        .collect();
+    assert_eq!(addresses, [(0, 0), (0, 1), (1, 0)]);
+}

@@ -818,6 +818,8 @@ mod tests {
         });
         let draw = |color, mr| DrawRange {
             node: ad_document::NodeId(0),
+            mesh: ad_document::MeshId(0),
+            vertex_start: 0,
             index_start: 0,
             index_count: 3,
             base_color: [1.; 4],

@@ -222,6 +222,32 @@ impl ViewerUi {
 impl ViewerUi {
     /// RIG-05: a line from each joint to its suggested position; selected
     /// suggestions in green, the others grey.
+    /// ADR-0082: the shown finding over the model — edges and points in a
+    /// bright colour with a dark outline, clipped to the viewport.
+    pub(super) fn focus_ui(&self, root: &egui::Ui) {
+        let Some((segments, points)) = &self.focus_uv else {
+            return;
+        };
+        let scene = self.scene;
+        let at = |p: [f32; 2]| {
+            egui::pos2(
+                scene.min.x + p[0] * scene.width(),
+                scene.min.y + p[1] * scene.height(),
+            )
+        };
+        let painter = root.painter().with_clip_rect(scene);
+        let [r, g, b] = self.focus_color;
+        let color = Color32::from_rgb(r, g, b);
+        for (a, b) in segments {
+            let (a, b) = (at(*a), at(*b));
+            painter.line_segment([a, b], Stroke::new(3., OUTLINE));
+            painter.line_segment([a, b], Stroke::new(1.6, color));
+        }
+        let r = if points.len() > 2000 { 2. } else { 3.5 };
+        for p in points {
+            painter.circle(at(*p), r, color, Stroke::new(1., OUTLINE));
+        }
+    }
     pub(super) fn fit_ui(&self, root: &egui::Ui) {
         let scene = self.scene;
         let at = |p: [f32; 2]| {

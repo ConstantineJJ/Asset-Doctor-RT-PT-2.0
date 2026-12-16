@@ -59,7 +59,8 @@ pub enum TopMenu {
     View,
     Shading,
     Grid,
-    Lamp,
+    // Owner 13.12: «Лампа» left the top bar (the lamp button in the Basic
+    // bar opens its settings on a right click).
     Exposure,
     Scene,
     Sky,
@@ -237,6 +238,16 @@ pub struct Actions {
     pub cancel: bool,
     /// Start a read-only repair preview for this source primitive.
     pub preview: Option<(ad_document::MeshId, ad_heal::RepairKind)>,
+    /// ADR-0082: show this finding on the model.
+    pub show_finding: Option<crate::scan::FindingKey>,
+    /// ADR-0083: scan the model at this level.
+    pub scan: Option<crate::scan::Level>,
+    /// ADR-0078: export the cards of the open model.
+    pub export_cards: bool,
+    /// Plan step 4: save the open card's picture as PNG.
+    pub save_picture: bool,
+    /// ADR-0082: stop showing it.
+    pub clear_focus: bool,
     pub apply: bool,
     pub discard_preview: bool,
     pub undo: bool,
@@ -357,6 +368,18 @@ pub struct HistoryUi {
     pub only_session: bool,
     pub confirm_clear: bool,
 }
+/// ADR-0082: the default colour of a finding shown on the model.
+pub const FOCUS_COLOR: [u8; 3] = [255, 214, 64];
+
+/// ADR-0082: the shown finding, for the «Здоровье» tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusInfo {
+    pub title: String,
+    pub count: usize,
+    pub fetched: usize,
+    pub instances: usize,
+}
+
 /// One history record as a single readable line.
 pub fn history_line(r: &crate::history::Record) -> String {
     let mesh = r
@@ -393,6 +416,10 @@ pub fn history_line(r: &crate::history::Record) -> String {
         });
     }
     line.push_str(&format!(" · ревизия {}", r.revision));
+    // ADR-0080 (А3): the owner's steps are the default and stay unmarked.
+    if let crate::history::Actor::Agent(name) = &r.actor {
+        line.push_str(&format!(" · агент {name}"));
+    }
     line
 }
 /// Repair-queue state shown by the UI (ADR-0038).
@@ -460,6 +487,9 @@ pub struct ViewerUi {
     slot_rects: Vec<egui::Rect>,
     #[cfg(test)]
     compare_button_rect: egui::Rect,
+    /// Owner 14.12: «Compare» and the lamp switch at the bottom-left (the
+    /// bottom bars keep clear of them).
+    bottom_left_rect: egui::Rect,
     #[cfg(test)]
     arrangement_rects: Vec<(crate::compare::Arrangement, egui::Rect)>,
     #[cfg(test)]
@@ -632,6 +662,18 @@ pub struct ViewerUi {
     pub fit: crate::joint_fit::FitState,
     #[allow(clippy::type_complexity)]
     pub fit_uv: Vec<(Option<[f32; 2]>, Option<[f32; 2]>, bool)>,
+    /// ADR-0082: the shown finding — segments and points (0..1, y down).
+    #[allow(clippy::type_complexity)]
+    pub focus_uv: Option<(Vec<([f32; 2], [f32; 2])>, Vec<[f32; 2]>)>,
+    pub focus_info: Option<FocusInfo>,
+    /// ADR-0082 (owner 13.12): the colour of a finding shown on the model,
+    /// chosen in «Параметры» (Basic).
+    pub focus_color: [u8; 3],
+    /// Owner 14.12: Rig, Animation and Compare show «Параметры» of their
+    /// mode in place of their block while this is on.
+    pub mode_params: bool,
+    #[cfg(test)]
+    mode_params_rect: egui::Rect,
     /// ANIM-05: root motion card state and its projected path (points,
     /// the point at the current time).
     pub root_path: crate::root_motion::PathState,
@@ -662,6 +704,8 @@ pub struct ViewerUi {
     #[cfg(test)]
     basic_gizmo_rects: [egui::Rect; 2],
     #[cfg(test)]
+    lamp_button_rect: egui::Rect,
+    #[cfg(test)]
     basic_place_rects: [egui::Rect; 2],
     #[cfg(test)]
     reset_view_rect: egui::Rect,
@@ -691,7 +735,38 @@ pub struct ViewerUi {
     /// ADR-0075: the mode outside Multi Compare (never `Mode::Compare`).
     pub work: Mode,
     health_page: HealthPage,
-    carousel: crate::diagnostic_ui::Carousel,
+    /// ADR-0083: the three card ribbons (Deep/Full, Fast/Balanced, System).
+    carousels: [crate::diagnostic_ui::Carousel; 3],
+    /// Owner 14.12: findings of every part or of the selected one.
+    parts: crate::diagnostic_ui::PartFilter,
+    /// Plan step 4: the picture on an open card's back.
+    pub picture: crate::snapshot::CardPicture,
+    /// Plan step 4 («Параметры» о модели): the open model's materials
+    /// (read once per revision) and its history lines, newest first (filled
+    /// by the application; Err when the history cannot be read).
+    materials: Option<(ad_document::DocumentTag, Vec<crate::model_info::Material>)>,
+    pub model_history: Result<Vec<String>, String>,
+    /// «Материалы PBR» and «История модели»: headers and open sections.
+    #[cfg(test)]
+    about: Vec<(egui::Rect, Option<egui::Rect>)>,
+    #[cfg(test)]
+    verdict: String,
+    /// ADR-0083: the current scan's cards, and the level running now.
+    pub scan: Option<std::sync::Arc<crate::scan::Scan>>,
+    pub scanning: Option<crate::scan::Level>,
+    /// ADR-0078: the cards are being written.
+    pub exporting: bool,
+    #[cfg(test)]
+    export_rect: egui::Rect,
+    /// Owner 14.12: the card a repair preview was asked from (its height
+    /// and colour), and the right panel's left edge this frame (None when
+    /// the panel is hidden): the preview slides out from there.
+    preview_anchor: Option<crate::diagnostic_ui::PreviewAnchor>,
+    side_edge: Option<f32>,
+    /// A preview was out last frame (its anchor is dropped once it closes).
+    preview_out: bool,
+    #[cfg(test)]
+    preview_section: Option<egui::Rect>,
     /// Lamp part under the pointer or held in the last frame.
     lamp_hot: Option<LampPart>,
     help: bool,
@@ -725,9 +800,8 @@ pub struct ViewerUi {
     save_rect: egui::Rect,
     #[cfg(test)]
     overwrite_rect: egui::Rect,
-    show_queue: bool,
     #[cfg(test)]
-    queue_rect: egui::Rect,
+    queue_top_rect: egui::Rect,
     #[cfg(test)]
     queue_start_rect: egui::Rect,
     #[cfg(test)]
@@ -801,6 +875,7 @@ impl Default for ViewerUi {
             slot_rects: Vec::new(),
             #[cfg(test)]
             compare_button_rect: egui::Rect::NOTHING,
+            bottom_left_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             arrangement_rects: Vec::new(),
             #[cfg(test)]
@@ -910,7 +985,25 @@ impl Default for ViewerUi {
             work: Mode::Basic,
             playback: crate::rig_playback::Controls::default(),
             health_page: HealthPage::Analysis,
-            carousel: Default::default(),
+            carousels: Default::default(),
+            parts: Default::default(),
+            picture: Default::default(),
+            materials: None,
+            model_history: Ok(Vec::new()),
+            #[cfg(test)]
+            about: Vec::new(),
+            #[cfg(test)]
+            verdict: String::new(),
+            scan: None,
+            scanning: None,
+            exporting: false,
+            #[cfg(test)]
+            export_rect: egui::Rect::NOTHING,
+            preview_anchor: None,
+            side_edge: None,
+            preview_out: false,
+            #[cfg(test)]
+            preview_section: None,
             lamp_hot: None,
             help: false,
             tree: SceneTree::default(),
@@ -938,6 +1031,8 @@ impl Default for ViewerUi {
             #[cfg(test)]
             basic_gizmo_rects: [egui::Rect::NOTHING; 2],
             #[cfg(test)]
+            lamp_button_rect: egui::Rect::NOTHING,
+            #[cfg(test)]
             basic_place_rects: [egui::Rect::NOTHING; 2],
             #[cfg(test)]
             reset_view_rect: egui::Rect::NOTHING,
@@ -957,6 +1052,12 @@ impl Default for ViewerUi {
             auto_compare_rect: egui::Rect::NOTHING,
             fit: Default::default(),
             fit_uv: Vec::new(),
+            focus_uv: None,
+            focus_info: None,
+            focus_color: FOCUS_COLOR,
+            mode_params: false,
+            #[cfg(test)]
+            mode_params_rect: egui::Rect::NOTHING,
             morph_preview: None,
             can_clear: false,
             confirm_clear: false,
@@ -981,9 +1082,8 @@ impl Default for ViewerUi {
             save_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             overwrite_rect: egui::Rect::NOTHING,
-            show_queue: false,
             #[cfg(test)]
-            queue_rect: egui::Rect::NOTHING,
+            queue_top_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             queue_start_rect: egui::Rect::NOTHING,
             #[cfg(test)]
@@ -1232,12 +1332,16 @@ impl ViewerUi {
                 ),
             );
             ui.horizontal(|ui| {
-                if ui.button("Заменить").clicked() {
+                if crate::accent::decision(ui, crate::accent::Decision::Confirm, true, "Заменить")
+                    .clicked()
+                {
                     let _ = self.bindings.assign(action, slot, chord, true);
                     self.bindings_changed = true;
                     self.input_conflict = None;
                 }
-                if ui.button("Отмена").clicked() {
+                if crate::accent::decision(ui, crate::accent::Decision::Cancel, true, "Отмена")
+                    .clicked()
+                {
                     self.input_conflict = None;
                 }
             });
@@ -2003,6 +2107,190 @@ impl ViewerUi {
             actions,
         )
     }
+    /// Owner 14.12: the repair preview slides out beside the card it was
+    /// asked from, a strip of the card's colour under its title. The face
+    /// holds the change, the check and the decision; «i» opens the rest.
+    fn repair_preview(&mut self, context: &egui::Context, loading: bool, actions: &mut Actions) {
+        let id = egui::Id::new("repair_preview");
+        let Some(info) = self.edit.preview.clone() else {
+            // Folded, so the next preview slides out again.
+            crate::flyout::progress(context, id, false);
+            // The anchor waits for the preview it was asked for and goes
+            // when that preview closes.
+            if std::mem::take(&mut self.preview_out) {
+                self.preview_anchor = None;
+            }
+            #[cfg(test)]
+            {
+                self.preview_section = None;
+            }
+            return;
+        };
+        self.preview_out = true;
+        let ready = !loading && self.edit.busy.is_none();
+        let code = crate::edits::repair_label(info.kind);
+        let screen = context.content_rect();
+        let anchor = self.preview_anchor;
+        let place = crate::flyout::Place {
+            edge: self.side_edge.unwrap_or(screen.right() - 8.),
+            top: anchor.map_or(screen.top() + 120., |a| a.top),
+            side: crate::flyout::Side::Left,
+        };
+        let accent = anchor
+            .and_then(|a| a.accent)
+            .or(Some(Color32::from_rgb(128, 134, 139)));
+        let mut open = true;
+        let section = crate::flyout::slide(
+            context,
+            id,
+            place,
+            &mut open,
+            &format!("Ремонт {code} · предпросмотр"),
+            accent,
+            |ui| {
+                let vertices = matches!(
+                    info.kind,
+                    ad_heal::RepairKind::UnusedVertices | ad_heal::RepairKind::DuplicateVertices
+                );
+                let normals = matches!(
+                    info.kind,
+                    ad_heal::RepairKind::MissingNormals | ad_heal::RepairKind::ZeroNormals
+                );
+                let big = |text: String| {
+                    egui::RichText::new(text)
+                        .size(18.)
+                        .strong()
+                        .color(crate::accent::VALUE)
+                };
+                if normals {
+                    ui.label(big(format!(
+                        "Нормали: {} из {} вершин",
+                        info.changed_normals, info.vertices_before
+                    )));
+                    ui.weak("Позиции, треугольники и остальные данные не меняются.");
+                } else if vertices {
+                    ui.label(big(format!(
+                        "Вершины: было {}, станет {}",
+                        info.vertices_before, info.vertices_after
+                    )));
+                    ui.weak(format!(
+                        "удаляется {} · треугольники не меняются: {}",
+                        info.vertices_before - info.vertices_after,
+                        info.before
+                    ));
+                    if let Some((before, after)) = info.boundary_edges {
+                        ui.label(format!(
+                            "Граничные рёбра (G006): было {before}, станет {after}"
+                        ));
+                    }
+                } else {
+                    ui.label(big(format!(
+                        "Треугольники: было {}, станет {}",
+                        info.before, info.after
+                    )));
+                    ui.weak(format!("удаляется {}", info.before - info.after));
+                }
+                ui.add_space(2.);
+                match (info.complete, info.target_left) {
+                    (true, Some(0)) => ui.colored_label(
+                        crate::accent::pastel::MINT,
+                        format!("Проверено полным анализом: {code} в этом примитиве не останется."),
+                    ),
+                    (true, Some(n)) => ui.colored_label(
+                        Color32::from_rgb(255, 190, 120),
+                        format!("Проверено полным анализом: {code} останется: {n}."),
+                    ),
+                    _ => ui.colored_label(
+                        Color32::from_rgb(255, 190, 120),
+                        format!("Проверка результата неполная: отсутствие {code} не доказано."),
+                    ),
+                };
+                // «i»: everything else, unshortened.
+                let details_id = ui.id().with("details");
+                let mut details = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    details_id,
+                    false,
+                );
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    let shown = details.is_open();
+                    let turn = match self.icons.image(crate::icons::Icon::Details, 24.) {
+                        Some(image) => {
+                            ui.add(egui::Button::image(image).frame(false).selected(shown))
+                        }
+                        None => ui.add(egui::Button::selectable(shown, "i")),
+                    }
+                    .hint(if shown {
+                        "Свернуть подробности"
+                    } else {
+                        "Подробности: что именно меняется, сохранение, память"
+                    });
+                    if turn.clicked() {
+                        details.toggle(ui);
+                    }
+                    let apply = crate::accent::decision(
+                        ui,
+                        crate::accent::Decision::Confirm,
+                        ready,
+                        "Применить",
+                    )
+                    .hint("Опубликовать правку целиком: индексы, история, анализ и сцена. Отменяется через «Отменить правку».");
+                    let discard = crate::accent::decision(
+                        ui,
+                        crate::accent::Decision::Cancel,
+                        true,
+                        "Отмена",
+                    )
+                    .hint("Закрыть предпросмотр; модель не изменится.");
+                    #[cfg(test)]
+                    {
+                        self.apply_rect = apply.rect;
+                        self.discard_rect = discard.rect;
+                    }
+                    actions.apply |= apply.clicked();
+                    actions.discard_preview |= discard.clicked();
+                });
+                details.show_body_unindented(ui, |ui| {
+                    ui.separator();
+                    ui.label(format!(
+                        "Исходный примитив #{} · ссылок из узлов: {} (включая неактивные; это не число видимых копий).",
+                        info.mesh.0, info.references
+                    ));
+                    ui.label(if vertices {
+                        "Правка меняет общий примитив: все узлы, которые его используют, получат одинаковые вершины и индексы."
+                    } else {
+                        "Правка меняет общий примитив: все узлы, которые его используют, получат одинаковые индексы."
+                    });
+                    ui.weak(match info.kind {
+                        ad_heal::RepairKind::DuplicateTriangles=>"Удаляются только точные повторы с тем же обходом; первый экземпляр, порядок и все атрибуты сохраняются.",
+                        ad_heal::RepairKind::DegenerateTriangles=>"Удаляются только треугольники точно нулевой площади (повторяющийся индекс или три вершины на одной прямой); остальные треугольники, их порядок, вершины и атрибуты сохраняются. Освободившиеся вершины остаются (G003). У детали со скином или морф-целями удаляются только треугольники с повтором вершины: три разные вершины на прямой в покое могут раскрыться в позе анимации.",
+                        ad_heal::RepairKind::UnusedVertices=>"Удаляются только вершины, на которые не ссылается ни один треугольник этого примитива. Порядок и все атрибуты оставшихся вершин сохраняются, индексы перенумеровываются. Другие примитивы с общим буфером вершин продолжают использовать прежние данные.",
+                        ad_heal::RepairKind::MissingNormals=>"Нормали вычисляются по граням с учётом их площади, по индексам вершин: разрезанные швы остаются острыми. В копии GLB появится новый атрибут NORMAL.",
+                        ad_heal::RepairKind::ZeroNormals=>"Заменяются только нулевые нормали; авторские нормали сохраняются без изменений. Новые значения вычисляются по граням с учётом их площади.",
+                        ad_heal::RepairKind::DuplicateVertices=>"Объединяются только вершины, у которых совпадают все данные: позиция, нормаль, касательная, цвет и все UV. Треугольники переходят на первую такую вершину; швы с разными UV или нормалями остаются. Ремонт отклоняется, если топология примитива ухудшится.",
+                    });
+                    ui.label("Сохранение: результат совместим с проверенным экспортом копии GLB.");
+                    ui.weak(format!(
+                        "Копия GLB станет больше примерно на {:.1} КиБ: новые данные пишутся в конец файла, исходные данные остаются.",
+                        info.appended_bytes as f64 / 1024.
+                    ));
+                    ui.weak(format!(
+                        "Новая сцена на GPU: {:.1} МиБ геометрии; текстуры загружаются заново. Новые G006 после удаления треугольников — не обязательно новые дыры.",
+                        info.geometry_bytes as f64 / 1048576.
+                    ));
+                });
+            },
+        );
+        #[cfg(test)]
+        {
+            self.preview_section = section;
+        }
+        let _ = section;
+        // «×» closes the preview like «Отмена».
+        actions.discard_preview |= !open;
+    }
+
     fn layout(
         &mut self,
         mut raw: egui::RawInput,
@@ -2011,6 +2299,8 @@ impl ViewerUi {
     ) -> (egui::FullOutput, egui::Rect, Actions) {
         let context = self.context.clone();
         self.pointer_on_gizmo = false;
+        self.side_edge = None;
+        self.picture.want = None;
         // Tab is the outline switch and Space plays / pauses the animation:
         // egui must not use them to move focus or press a focused button,
         // except inside a text field.
@@ -2123,6 +2413,9 @@ impl ViewerUi {
                 if mode==Mode::Rig && asset.is_some() && !self.fit_uv.is_empty() {
                     self.fit_ui(root);
                 }
+                if mode==Mode::Basic && asset.is_some() && self.focus_uv.is_some() {
+                    self.focus_ui(root);
+                }
                 if mode==Mode::Animation && asset.is_some() && let Some(path)=self.root_path_uv.take() {
                     self.root_path_ui(root,&path);
                     self.root_path_uv=Some(path);
@@ -2204,89 +2497,7 @@ impl ViewerUi {
             if mode==Mode::Basic {
                 self.context_menu_ui(&context,asset,&mut actions);
             }
-            if let Some(info)=self.edit.preview.clone() {
-                let ready=!loading && self.edit.busy.is_none();
-                let code=crate::edits::repair_label(info.kind);
-                egui::Window::new(format!("Ремонт {code} · предпросмотр")).id(egui::Id::new("repair_preview")).collapsible(false).resizable(false).default_width(420.).show(&context,|ui| {
-                    ui.strong(format!("Исходный примитив #{}",info.mesh.0));
-                    ui.label(format!("Ссылок из узлов: {} (включая неактивные; это не число видимых копий).",info.references));
-                    let vertices=matches!(info.kind,ad_heal::RepairKind::UnusedVertices|ad_heal::RepairKind::DuplicateVertices);
-                    ui.label(if vertices {"Правка меняет общий примитив: все узлы, которые его используют, получат одинаковые вершины и индексы."} else {"Правка меняет общий примитив: все узлы, которые его используют, получат одинаковые индексы."});
-                    ui.separator();
-                    let normals=matches!(info.kind,ad_heal::RepairKind::MissingNormals|ad_heal::RepairKind::ZeroNormals);
-                    if normals {
-                        ui.label(format!("Нормали: вычисляется {} из {} вершин. Позиции, треугольники и остальные данные не меняются.",info.changed_normals,info.vertices_before));
-                    } else if vertices {
-                        ui.label(format!("Вершины: было {}, станет {} (удаляется {}). Треугольники не меняются: {}.",info.vertices_before,info.vertices_after,info.vertices_before-info.vertices_after,info.before));
-                        if let Some((before,after))=info.boundary_edges {ui.label(format!("Граничные рёбра (G006): было {before}, станет {after}."));}
-                    } else {
-                        ui.label(format!("Треугольники: было {}, станет {} (удаляется {}).",info.before,info.after,info.before-info.after));
-                    }
-                    ui.weak(match info.kind {
-                        ad_heal::RepairKind::DuplicateTriangles=>"Удаляются только точные повторы с тем же обходом; первый экземпляр, порядок и все атрибуты сохраняются.",
-                        ad_heal::RepairKind::DegenerateTriangles=>"Удаляются только треугольники точно нулевой площади (повторяющийся индекс или три вершины на одной прямой); остальные треугольники, их порядок, вершины и атрибуты сохраняются. Освободившиеся вершины остаются (G003). У детали со скином или морф-целями удаляются только треугольники с повтором вершины: три разные вершины на прямой в покое могут раскрыться в позе анимации.",
-                        ad_heal::RepairKind::UnusedVertices=>"Удаляются только вершины, на которые не ссылается ни один треугольник этого примитива. Порядок и все атрибуты оставшихся вершин сохраняются, индексы перенумеровываются. Другие примитивы с общим буфером вершин продолжают использовать прежние данные.",
-                        ad_heal::RepairKind::MissingNormals=>"Нормали вычисляются по граням с учётом их площади, по индексам вершин: разрезанные швы остаются острыми. В копии GLB появится новый атрибут NORMAL.",
-                        ad_heal::RepairKind::ZeroNormals=>"Заменяются только нулевые нормали; авторские нормали сохраняются без изменений. Новые значения вычисляются по граням с учётом их площади.",
-                        ad_heal::RepairKind::DuplicateVertices=>"Объединяются только вершины, у которых совпадают все данные: позиция, нормаль, касательная, цвет и все UV. Треугольники переходят на первую такую вершину; швы с разными UV или нормалями остаются. Ремонт отклоняется, если топология примитива ухудшится.",
-                    });
-                    match (info.complete,info.target_left) {
-                        (true,Some(0))=>ui.label(format!("Проверка результата: полный анализ, {code} в этом примитиве не останется.")),
-                        (true,Some(n))=>ui.colored_label(Color32::from_rgb(255,190,120),format!("Проверка результата: полный анализ, {code} останется: {n}.")),
-                        _=>ui.colored_label(Color32::from_rgb(255,190,120),format!("Проверка результата неполная: отсутствие {code} не доказано.")),
-                    };
-                    ui.label("Сохранение: результат совместим с проверенным экспортом копии GLB.");
-                    ui.weak(format!("Копия GLB станет больше примерно на {:.1} КиБ: новые данные пишутся в конец файла, исходные данные остаются.",info.appended_bytes as f64/1024.));
-                    ui.weak(format!("Новая сцена на GPU: {:.1} МиБ геометрии; текстуры загружаются заново. Новые G006 после удаления треугольников — не обязательно новые дыры.",info.geometry_bytes as f64/1048576.));
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        let apply=ui.add_enabled(ready,egui::Button::new("Применить")).hint("Опубликовать правку целиком: индексы, история, анализ и сцена. Отменяется через «Отменить правку».");
-                        let discard=ui.button("Отмена").hint("Закрыть предпросмотр; модель не изменится.");
-                        #[cfg(test)]
-                        {self.apply_rect=apply.rect;self.discard_rect=discard.rect;}
-                        actions.apply|=apply.clicked();
-                        actions.discard_preview|=discard.clicked();
-                    });
-                });
-            }
-            if self.show_queue {
-                let mut open=true;
-                let ready=!loading && self.edit.busy.is_none();
-                egui::Window::new("Очередь ремонтов").id(egui::Id::new("repair_queue")).open(&mut open).collapsible(false).resizable(false).default_width(460.).show(&context,|ui| {
-                    match &self.edit.queue {
-                        Some(q) if q.running => {
-                            ui.label(format!("Выполнено: {} · пропущено: {}",q.done.len(),q.skipped.len()));
-                            if let Some(current)=&q.current {ui.label(format!("Сейчас: {current}"));}
-                            actions.queue_stop|=ui.button("Остановить").hint("Текущий шаг отменяется; уже применённые ремонты остаются и отменяются через «Отменить правку».").clicked();
-                        }
-                        _ => {
-                            if let Some(q)=&self.edit.queue {
-                                ui.strong(format!("Итог: выполнено {}, пропущено {}",q.done.len(),q.skipped.len()));
-                                for step in &q.done {ui.label(format!("выполнено: {step}"));}
-                                for step in &q.skipped {ui.colored_label(Color32::from_rgb(255,190,120),format!("пропущено: {step}"));}
-                                if let Some(reason)=&q.stop {ui.colored_label(Color32::from_rgb(255,190,120),format!("Остановлена: {reason}"));}
-                                ui.separator();
-                            }
-                            let planned=asset.and_then(|a|a.diagnostics().as_ref().ok()).map(crate::queue::candidates).unwrap_or_default();
-                            if planned.is_empty() {
-                                ui.label("Ремонтируемых замечаний нет.");
-                            } else {
-                                ui.label("Первый проход (после каждого шага анализ повторяется и список пересчитывается):");
-                                for (mesh,kind) in planned.iter().take(12) {ui.label(crate::queue::step_name(*mesh,*kind));}
-                                if planned.len()>12 {ui.weak(format!("… и ещё {}",planned.len()-12));}
-                            }
-                            ui.weak("Каждый шаг — обычный проверенный ремонт и отдельная запись истории (Undo по шагам). Отказы пропускаются с причиной; регрессия или сбой останавливают очередь. Файл не сохраняется.");
-                            let start=ui.add_enabled(ready && !planned.is_empty(),egui::Button::new("Запустить очередь"));
-                            #[cfg(test)]
-                            {self.queue_start_rect=start.rect;}
-                            actions.queue_start|=start.clicked();
-                        }
-                    }
-                    ui.separator();
-                    actions.history_open|=ui.button("История ремонта…").hint("Прошлые ремонты и сохранения из всех запусков программы. Это не проверка текущей модели.").clicked();
-                });
-                self.show_queue&=open;
-            }
+            self.repair_preview(&context,loading,&mut actions);
             if self.history.open {
                 let mut open=true;
                 egui::Window::new("История ремонта").id(egui::Id::new("repair_history")).open(&mut open).resizable(true).default_size([620.,360.]).show(&context,|ui| {
@@ -2308,8 +2519,8 @@ impl ViewerUi {
                     if self.history.confirm_clear {
                         ui.horizontal(|ui| {
                             ui.label("Удалить всю историю ремонта?");
-                            if ui.button("Да, очистить").clicked() {actions.history_clear=true;self.history.confirm_clear=false;}
-                            if ui.button("Нет").clicked() {self.history.confirm_clear=false;}
+                            if crate::accent::decision(ui, crate::accent::Decision::Confirm, true, "Да, очистить").clicked() {actions.history_clear=true;self.history.confirm_clear=false;}
+                            if crate::accent::decision(ui, crate::accent::Decision::Cancel, true, "Нет").clicked() {self.history.confirm_clear=false;}
                         });
                     } else if ui.add_enabled(!self.history.lines.is_empty(),egui::Button::new("Очистить историю…")).clicked() {
                         self.history.confirm_clear=true;
@@ -2873,7 +3084,6 @@ mod tests {
                 TopMenu::View,
                 TopMenu::Shading,
                 TopMenu::Grid,
-                TopMenu::Lamp,
                 TopMenu::Exposure,
                 TopMenu::Scene,
                 TopMenu::Sky,
@@ -2896,9 +3106,9 @@ mod tests {
         click(&mut ui, None, view, size);
         assert_eq!(ui.menu, Some(TopMenu::View));
         // Another menu button switches menus.
-        let lamp = rect_of(TopMenu::Lamp);
-        click(&mut ui, None, lamp, size);
-        assert_eq!(ui.menu, Some(TopMenu::Lamp));
+        let exposure = rect_of(TopMenu::Exposure);
+        click(&mut ui, None, exposure, size);
+        assert_eq!(ui.menu, Some(TopMenu::Exposure));
         // A press in the viewport closes the menu.
         let (out, rect, _) = ui.layout(raw(size.0, size.1), None, false);
         out.drop_without_applying_deltas();
@@ -3149,7 +3359,6 @@ FORMAT=32-bit_rle_rgbe
                 TopMenu::Settings,
                 TopMenu::View,
                 TopMenu::Grid,
-                TopMenu::Lamp,
                 TopMenu::Exposure,
                 TopMenu::Scene,
                 TopMenu::Sky,
@@ -3321,6 +3530,14 @@ FORMAT=32-bit_rle_rgbe
             })
             .collect()
     }
+    /// ADR-0083: the cards main gives the UI (Fast from the report).
+    fn with_scan(ui: &mut ViewerUi, asset: &PreparedAsset) {
+        let report = asset.diagnostics().as_ref().unwrap();
+        ui.scan = Some(std::sync::Arc::new(crate::scan::fast(
+            asset.document(),
+            report,
+        )));
+    }
     fn warm(ui: &mut ViewerUi, asset: Option<&PreparedAsset>, size: (f32, f32)) {
         for _ in 0..3 {
             let (out, _, _) = ui.layout(raw(size.0, size.1), asset, false);
@@ -3343,20 +3560,21 @@ FORMAT=32-bit_rle_rgbe
         let count = asset.diagnostics().as_ref().unwrap().findings.len();
         assert!(count >= 3, "{count}");
         let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
         let size = (1300., 1000.);
         warm(&mut ui, Some(&asset), size);
-        assert_eq!(ui.carousel.index, 0);
-        let next = ui.carousel.next_rect;
+        assert_eq!(ui.carousels[1].index, 0);
+        let next = ui.carousels[1].next_rect;
         click(&mut ui, Some(&asset), next, size);
-        assert_eq!(ui.carousel.index, 1);
-        let prev = ui.carousel.prev_rect;
+        assert_eq!(ui.carousels[1].index, 1);
+        let prev = ui.carousels[1].prev_rect;
         // egui hit-tests with the last frame: hover once over the button that
         // has just become enabled, as a real pointer does.
         warm(&mut ui, Some(&asset), size);
         click(&mut ui, Some(&asset), prev, size);
-        assert_eq!(ui.carousel.index, 0);
+        assert_eq!(ui.carousels[1].index, 0);
         // Right arrow with the pointer over the panel.
-        let card = ui.carousel.card_rect;
+        let card = ui.carousels[1].card_rect;
         assert!(card.is_positive());
         for key in [
             egui::Key::ArrowRight,
@@ -3377,9 +3595,9 @@ FORMAT=32-bit_rle_rgbe
             let (out, _, _) = ui.layout(input, Some(&asset), false);
             out.drop_without_applying_deltas();
         }
-        assert_eq!(ui.carousel.index, 1);
+        assert_eq!(ui.carousels[1].index, 1);
         // Swipe left on the card: next card; swipe right: back.
-        let card = ui.carousel.card_rect;
+        let card = ui.carousels[1].card_rect;
         drag(
             &mut ui,
             Some(&asset),
@@ -3387,8 +3605,8 @@ FORMAT=32-bit_rle_rgbe
             egui::vec2(-120., 0.),
             size,
         );
-        assert_eq!(ui.carousel.index, 2);
-        let card = ui.carousel.card_rect;
+        assert_eq!(ui.carousels[1].index, 2);
+        let card = ui.carousels[1].card_rect;
         drag(
             &mut ui,
             Some(&asset),
@@ -3396,7 +3614,443 @@ FORMAT=32-bit_rle_rgbe
             egui::vec2(120., 0.),
             size,
         );
-        assert_eq!(ui.carousel.index, 1);
+        assert_eq!(ui.carousels[1].index, 1);
+    }
+    /// Owner 13.12: the lamp button in the Basic bar shows or hides the
+    /// lamp's icon; a right click opens every lamp setting.
+    #[test]
+    fn the_lamp_button_toggles_the_icon_and_opens_its_settings() {
+        let asset = fixture("Pbr_Factors.glb");
+        let mut ui = ViewerUi::default();
+        let size = (1600., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let button = ui.lamp_button_rect;
+        assert!(button.is_positive());
+        // Owner 14.12: beside «Compare», at the bottom-left.
+        let compare = ui.compare_button_rect;
+        assert!(button.left() >= compare.right() && button.left() - compare.right() < 20.);
+        assert!((button.center().y - compare.center().y).abs() < 4.);
+        let shown = ui.lamp_icon;
+        click(&mut ui, Some(&asset), button, size);
+        assert_eq!(ui.lamp_icon, !shown);
+        warm(&mut ui, Some(&asset), size);
+        click(&mut ui, Some(&asset), button, size);
+        assert_eq!(ui.lamp_icon, shown);
+        // Right click: the settings menu (its first line is the lamp switch).
+        for pressed in [true, false] {
+            let mut input = raw(size.0, size.1);
+            input.events = vec![
+                egui::Event::PointerMoved(button.center()),
+                egui::Event::PointerButton {
+                    pos: button.center(),
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ];
+            let (out, _, _) = ui.layout(input, Some(&asset), false);
+            out.drop_without_applying_deltas();
+        }
+        let (out, _, _) = ui.layout(raw(size.0, size.1), Some(&asset), false);
+        let text = format!("{:?}", out.shapes);
+        out.drop_without_applying_deltas();
+        assert!(
+            text.contains("Лампа включена"),
+            "the lamp settings are open"
+        );
+    }
+    /// Owner 14.12: the repair button at the top-right opens «Здоровье» →
+    /// «Ремонт», where the queue is.
+    #[test]
+    fn the_top_repair_button_opens_the_repair_page() {
+        let asset = fixture("Geometry_Findings.glb");
+        let mut ui = ViewerUi {
+            tab: Tab::Info,
+            ..Default::default()
+        };
+        let size = (1900., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let button = ui.queue_top_rect;
+        assert!(button.is_positive());
+        click(&mut ui, Some(&asset), button, size);
+        warm(&mut ui, Some(&asset), size);
+        assert_eq!((ui.tab, ui.health_page), (Tab::Health, HealthPage::Repair));
+        assert!(ui.queue_start_rect.is_positive());
+    }
+    /// ADR-0078: «Экспорт карточек…» asks for the export when the analysis
+    /// is of the current revision, and waits while one runs.
+    #[test]
+    fn the_card_export_button_asks_for_an_export() {
+        let asset = fixture("Geometry_Findings.glb");
+        let mut ui = ViewerUi::default();
+        let size = (1900., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let button = ui.export_rect;
+        assert!(button.is_positive());
+        let actions = click(&mut ui, Some(&asset), button, size);
+        assert!(actions.export_cards);
+        ui.exporting = true;
+        warm(&mut ui, Some(&asset), size);
+        let again = ui.export_rect;
+        let actions = click(&mut ui, Some(&asset), again, size);
+        assert!(!actions.export_cards, "no second export while one runs");
+    }
+    /// Owner 14.12: Rig and Animation have «Параметры» too — a button in
+    /// their right block's header opens and closes them.
+    #[test]
+    fn rig_and_animation_open_their_parameters() {
+        let asset = fixture("Geometry_Findings.glb");
+        for mode in [Mode::Rig, Mode::Animation] {
+            let mut ui = ViewerUi {
+                work: mode,
+                ..Default::default()
+            };
+            let size = (1900., 1000.);
+            warm(&mut ui, Some(&asset), size);
+            let button = ui.mode_params_rect;
+            assert!(button.is_positive(), "{mode:?}");
+            click(&mut ui, Some(&asset), button, size);
+            warm(&mut ui, Some(&asset), size);
+            assert!(ui.mode_params, "{mode:?}");
+            let again = ui.mode_params_rect;
+            click(&mut ui, Some(&asset), again, size);
+            warm(&mut ui, Some(&asset), size);
+            assert!(!ui.mode_params, "{mode:?}");
+        }
+    }
+    /// Owner 14.12: the right panel stays its own width with the scan
+    /// buttons and a Full scan's cards — nothing reaches past the window or
+    /// over the viewport.
+    #[test]
+    fn the_right_panel_keeps_its_width_with_a_full_scan() {
+        let asset = fixture("Edge_Topology.glb");
+        let mut ui = ViewerUi::default();
+        let scan = crate::scan::run(
+            asset.document(),
+            asset.snapshot(),
+            crate::scan::Level::Full,
+            &ad_document::Cancellation::default(),
+        )
+        .unwrap();
+        ui.scan = Some(std::sync::Arc::new(scan));
+        let size = (1600., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let (out, _, _) = ui.layout(raw(size.0, size.1), Some(&asset), false);
+        let mut widest: f32 = 0.;
+        for shape in &out.shapes {
+            let rect = shape.shape.visual_bounding_rect();
+            if rect.is_finite() {
+                widest = widest.max(rect.right().min(shape.clip_rect.right()));
+            }
+        }
+        out.drop_without_applying_deltas();
+        assert!(widest <= size.0 + 0.5, "drawn to x = {widest}");
+        // The panel keeps its default width (390): the viewport ends there.
+        assert!(
+            (ui.scene.right() - (size.0 - 390.)).abs() < 1.,
+            "the panel widened: scene {:?}",
+            ui.scene
+        );
+    }
+    /// Owner 13.12: a typed card number goes straight to that card (Enter
+    /// or «»»); a number past the end goes to the last card.
+    #[test]
+    fn a_typed_card_number_goes_straight_to_that_card() {
+        let asset = fixture("Geometry_Findings.glb");
+        let count = asset.diagnostics().as_ref().unwrap().findings.len();
+        assert!(count >= 3, "{count}");
+        let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let type_number = |ui: &mut ViewerUi, text: &str, enter: bool| {
+            let field = ui.carousels[1].jump_rect;
+            click(ui, Some(&asset), field, size);
+            let mut input = raw(size.0, size.1);
+            input.events = vec![key(egui::Key::End)];
+            input
+                .events
+                .extend(std::iter::repeat_n(key(egui::Key::Backspace), 8));
+            input.events.push(egui::Event::Text(text.into()));
+            if enter {
+                input.events.push(key(egui::Key::Enter));
+            }
+            let (out, _, _) = ui.layout(input, Some(&asset), false);
+            out.drop_without_applying_deltas();
+            warm(ui, Some(&asset), size);
+        };
+        type_number(&mut ui, "3", true);
+        assert_eq!(ui.carousels[1].index, 2);
+        type_number(&mut ui, "9999", true);
+        assert_eq!(ui.carousels[1].index, count - 1);
+        // Typed without Enter, then «»».
+        type_number(&mut ui, "2", false);
+        assert_eq!(ui.carousels[1].index, count - 1);
+        let go = ui.carousels[1].go_rect;
+        click(&mut ui, Some(&asset), go, size);
+        assert_eq!(ui.carousels[1].index, 1);
+    }
+    /// Plan step 4 (owner 30.11): «Параметры» in Basic tells about the open
+    /// model — the conclusion right there, the PBR materials and the
+    /// model's history beside the panel.
+    #[test]
+    fn the_parameters_tell_about_the_model() {
+        let asset = fixture("Geometry_Findings.glb");
+        let mut ui = ViewerUi {
+            tab: Tab::Params,
+            model_history: Ok(vec!["14.12.2026 06:00 · ремонт G002 · владелец".into()]),
+            ..Default::default()
+        };
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        assert!(ui.verdict.starts_with("Замечаний "), "{}", ui.verdict);
+        assert_eq!(ui.about.len(), 2, "materials and history");
+        let count = ui.materials.as_ref().unwrap().1.len();
+        assert!(count > 0);
+        for k in 0..2 {
+            let header = ui.about[k].0;
+            assert!(header.is_positive() && ui.about[k].1.is_none());
+            click(&mut ui, Some(&asset), header, size);
+            warm(&mut ui, Some(&asset), size);
+            let section = ui.about[k].1.expect("opens beside the panel");
+            assert!(section.right() <= ui.side_edge.unwrap(), "{section:?}");
+            click(&mut ui, Some(&asset), header, size);
+            warm(&mut ui, Some(&asset), size);
+        }
+    }
+    /// Plan step 4: an open card back asks for its finding's picture; once
+    /// drawn it shows there with «Сохранить снимок…».
+    #[test]
+    fn an_open_card_back_shows_its_picture() {
+        let asset = fixture("Geometry_Findings.glb");
+        let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        assert!(
+            ui.picture.want.is_none(),
+            "nothing asked while the back is closed"
+        );
+        let turn = ui.carousels[1].back_rect;
+        let mut hover = raw(size.0, size.1);
+        hover.events = vec![egui::Event::PointerMoved(turn.center())];
+        let (out, _, _) = ui.layout(hover, Some(&asset), false);
+        out.drop_without_applying_deltas();
+        click(&mut ui, Some(&asset), turn, size);
+        warm(&mut ui, Some(&asset), size);
+        let report = asset.diagnostics().as_ref().unwrap();
+        let first = crate::scan::ribbons(ui.scan.as_ref().unwrap())[1][0]
+            .finding
+            .unwrap();
+        assert_eq!(ui.picture.want, Some(first));
+        assert!(ui.picture.save_rect.is_none(), "no picture yet");
+        // The picture the worker draws.
+        let finding = first.find(report).unwrap().1;
+        let focus = crate::finding_focus::build(&asset, finding, &Default::default()).unwrap();
+        let shot = crate::snapshot::render(
+            asset.snapshot(),
+            &focus,
+            ui.focus_color,
+            crate::snapshot::WIDTH,
+            crate::snapshot::HEIGHT,
+            &Default::default(),
+        )
+        .unwrap();
+        let texture = ui.context.load_texture(
+            "card_picture",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [shot.width as usize, shot.height as usize],
+                &shot.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+        ui.picture.shown = Some((first, asset.document().revision(), texture));
+        warm(&mut ui, Some(&asset), size);
+        let save = ui.picture.save_rect.expect("the picture and its button");
+        let back = ui.carousels[1].back_section.unwrap();
+        assert!(back.contains_rect(save), "{save:?} {back:?}");
+        let mut hover = raw(size.0, size.1);
+        hover.events = vec![egui::Event::PointerMoved(save.center())];
+        let (out, _, _) = ui.layout(hover, Some(&asset), false);
+        out.drop_without_applying_deltas();
+        assert!(click(&mut ui, Some(&asset), save, size).save_picture);
+    }
+    /// Owner 14.12: with a part selected, «Выбранная деталь» keeps only
+    /// its findings in the ribbons; «Все детали» brings the rest back. With
+    /// nothing selected the switch is off.
+    #[test]
+    fn the_cards_can_be_limited_to_the_selected_part() {
+        let asset = fixture("Geometry_Findings.glb");
+        let report = asset.diagnostics().as_ref().unwrap();
+        let meshes: std::collections::BTreeSet<usize> =
+            report.findings.iter().map(|f| f.mesh.0).collect();
+        assert!(meshes.len() >= 2, "findings on several parts: {meshes:?}");
+        let mesh = *meshes.first().unwrap();
+        let node = asset
+            .document()
+            .nodes()
+            .iter()
+            .position(|n| n.meshes.iter().any(|m| m.0 == mesh))
+            .expect("a node draws the part");
+        let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let shown = |ui: &ViewerUi| -> Vec<usize> {
+            crate::scan::ribbons(ui.scan.as_ref().unwrap())[1]
+                .iter()
+                .filter_map(|c| c.finding)
+                .filter(|k| ui.parts.active().is_none_or(|set| set.contains(&k.mesh.0)))
+                .map(|k| k.mesh.0)
+                .collect()
+        };
+        assert!(ui.parts.selected.is_none());
+        let rect = ui.parts.selected_rect;
+        click(&mut ui, Some(&asset), rect, size);
+        assert!(ui.parts.active().is_none(), "nothing selected: no filter");
+        ui.tree.select_only(Some(ad_document::NodeId(node)));
+        warm(&mut ui, Some(&asset), size);
+        let rect = ui.parts.selected_rect;
+        click(&mut ui, Some(&asset), rect, size);
+        warm(&mut ui, Some(&asset), size);
+        let only = shown(&ui);
+        assert!(
+            !only.is_empty() && only.iter().all(|m| *m == mesh),
+            "{only:?}"
+        );
+        assert!(only.len() < report.findings.len());
+        let on_part = report.findings.iter().filter(|f| f.mesh.0 == mesh).count();
+        assert_eq!(
+            ui.carousels[1].count, on_part,
+            "the ribbon shows the part's cards"
+        );
+        // The ribbon turns through the part's cards only.
+        let card = ui
+            .scan
+            .as_ref()
+            .unwrap()
+            .cards
+            .iter()
+            .position(|c| c.finding.is_some_and(|k| k.mesh.0 == mesh));
+        assert!(card.is_some());
+        assert_eq!(ui.carousels[1].index, 0);
+        let rect = ui.parts.all_rect;
+        click(&mut ui, Some(&asset), rect, size);
+        warm(&mut ui, Some(&asset), size);
+        assert!(ui.parts.active().is_none());
+        assert_eq!(shown(&ui).len(), report.findings.len());
+        assert_eq!(ui.carousels[1].count, report.findings.len());
+    }
+    /// Owner 14.12: «i» at the bottom left of a card turns it over — the
+    /// back slides out left of the panel at the card's height; another click
+    /// folds it. A repair preview asked from a card comes out at the same
+    /// height, beside the panel, instead of the back.
+    #[test]
+    fn a_card_turns_over_and_its_repair_preview_slides_out_beside_it() {
+        let asset = fixture("Geometry_Findings.glb");
+        let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let hover = |ui: &mut ViewerUi, at: egui::Pos2| {
+            let mut input = raw(size.0, size.1);
+            input.events = vec![egui::Event::PointerMoved(at)];
+            let (out, _, _) = ui.layout(input, Some(&asset), false);
+            out.drop_without_applying_deltas();
+        };
+        let turn = ui.carousels[1].back_rect;
+        assert!(turn.is_positive());
+        let card = ui.carousels[1].card_rect;
+        assert!(
+            turn.left() - card.left() < 20.,
+            "bottom left: {turn:?} {card:?}"
+        );
+        assert!(
+            card.bottom() - turn.bottom() < 20.,
+            "bottom left: {turn:?} {card:?}"
+        );
+        assert!(ui.carousels[1].back_section.is_none());
+        hover(&mut ui, turn.center());
+        click(&mut ui, Some(&asset), turn, size);
+        warm(&mut ui, Some(&asset), size);
+        let edge = ui.side_edge.expect("the right panel is shown");
+        let back = ui.carousels[1].back_section.expect("the back is out");
+        assert!(back.right() <= edge, "{back:?} {edge}");
+        assert!(
+            (back.top() - (card.top() - 6.)).abs() < 12.,
+            "{back:?} {card:?}"
+        );
+        hover(&mut ui, turn.center());
+        click(&mut ui, Some(&asset), turn, size);
+        warm(&mut ui, Some(&asset), size);
+        assert!(ui.carousels[1].back_section.is_none(), "folded back");
+        // A preview asked from the card: its height and colour.
+        let (_, button) = *ui.preview_rects.first().expect("a card with a repair");
+        hover(&mut ui, button.center());
+        let actions = click(&mut ui, Some(&asset), button, size);
+        assert!(actions.preview.is_some());
+        let anchor = ui.preview_anchor.expect("asked from a card");
+        let [r, g, b] = ui.scan.as_ref().unwrap().cards[0].level.color();
+        assert_eq!(anchor.accent, Some(Color32::from_rgb(r, g, b)));
+        ui.edit.preview = Some(preview_info());
+        warm(&mut ui, Some(&asset), size);
+        let section = ui.preview_section.expect("the preview is out");
+        assert!(section.right() <= ui.side_edge.unwrap(), "{section:?}");
+        assert!(
+            (section.top() - anchor.top).abs() < 1.,
+            "{section:?} {anchor:?}"
+        );
+        // Apply and Cancel are inside it; «×» closes it like Cancel.
+        assert!(section.contains_rect(ui.apply_rect) && section.contains_rect(ui.discard_rect));
+        ui.edit.preview = None;
+        warm(&mut ui, Some(&asset), size);
+        assert!(ui.preview_section.is_none() && ui.preview_anchor.is_none());
+    }
+    /// ADR-0082 (owner 13.12): a click on the middle of «Показать на модели»
+    /// (and on its corners) shows the finding; the card's swipe area must not
+    /// take it.
+    #[test]
+    fn the_show_on_model_button_takes_clicks_on_itself() {
+        let asset = fixture("Geometry_Findings.glb");
+        let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let button = ui.carousels[1].show_rect;
+        assert!(button.is_positive());
+        for at in [
+            button.right_bottom() - egui::vec2(3., 3.),
+            button.center(),
+            button.left_top() + egui::vec2(3., 3.),
+            button.right_top() + egui::vec2(-3., 3.),
+            button.left_bottom() + egui::vec2(3., -3.),
+        ] {
+            // The pointer comes to the spot first, then presses (a jump
+            // while pressed would be a swipe).
+            let mut hover = raw(size.0, size.1);
+            hover.events = vec![egui::Event::PointerMoved(at)];
+            let (out, _, _) = ui.layout(hover, Some(&asset), false);
+            out.drop_without_applying_deltas();
+            let at = egui::Rect::from_center_size(at, egui::vec2(1., 1.));
+            let actions = click(&mut ui, Some(&asset), at, size);
+            let first =
+                crate::scan::FindingKey::of(&asset.diagnostics().as_ref().unwrap().findings[0]);
+            assert_eq!(
+                actions.show_finding,
+                Some(first),
+                "click at {:?}",
+                at.center()
+            );
+            assert_eq!(ui.carousels[1].index, 0);
+            warm(&mut ui, Some(&asset), size);
+        }
     }
     #[test]
     fn lamp_handles_turn_only_azimuth_or_only_elevation() {
@@ -4533,6 +5187,10 @@ FORMAT=32-bit_rle_rgbe
                 ui.scene
             );
             assert!(!bar.intersects(corner), "{w}: {bar:?} clear of {corner:?}");
+            // Owner 14.12: and clear of «Compare» and the lamp switch.
+            let left = ui.bottom_left_rect;
+            assert!(left.is_positive(), "{w}");
+            assert!(!bar.intersects(left), "{w}: {bar:?} clear of {left:?}");
         }
         // The model gizmo on, then off.
         let [model, object] = ui.basic_gizmo_rects;
@@ -4858,6 +5516,7 @@ FORMAT=32-bit_rle_rgbe
             left: Some(0),
             complete: true,
             revision: 1,
+            actor: crate::history::Actor::Owner,
         };
         assert_eq!(
             history_line(&record),
@@ -4870,6 +5529,13 @@ FORMAT=32-bit_rle_rgbe
             ..record
         };
         assert!(history_line(&save).contains("Сохранить · ревизия 1"));
+        // ADR-0080 (А3): an agent's step names the agent; the owner's do not.
+        let by_agent = crate::history::Record {
+            actor: crate::history::Actor::agent("surgeon").unwrap(),
+            ..save.clone()
+        };
+        assert!(history_line(&by_agent).ends_with("ревизия 1 · агент surgeon"));
+        assert!(!history_line(&save).contains("агент"));
     }
     #[test]
     fn repair_queue_window_lists_planned_steps_and_starts() {
@@ -4889,14 +5555,8 @@ FORMAT=32-bit_rle_rgbe
             let (out, _, _) = ui.layout(raw(1300., 900.), Some(&asset), false);
             out.drop_without_applying_deltas();
         }
-        let rect = ui.queue_rect;
-        assert!(rect.is_positive());
-        click(&mut ui, Some(&asset), rect, (1300., 900.));
-        for _ in 0..3 {
-            let (out, _, _) = ui.layout(raw(1300., 900.), Some(&asset), false);
-            out.drop_without_applying_deltas();
-        }
-        assert!(ui.show_queue && ui.queue_start_rect.is_positive());
+        // Owner 14.12: the queue is part of «Ремонт», no window to open.
+        assert!(ui.queue_start_rect.is_positive());
         let rect = ui.queue_start_rect;
         assert!(click(&mut ui, Some(&asset), rect, (1300., 900.)).queue_start);
         // While running, the window offers Stop instead of Start.
@@ -4928,13 +5588,10 @@ FORMAT=32-bit_rle_rgbe
             let (out, _, _) = ui.layout(raw(1300., 900.), Some(&asset), false);
             out.drop_without_applying_deltas();
         }
-        let rect = ui.queue_rect;
-        click(&mut ui, Some(&asset), rect, (1300., 900.));
-        for _ in 0..3 {
-            let (out, _, _) = ui.layout(raw(1300., 900.), Some(&asset), false);
-            out.drop_without_applying_deltas();
-        }
-        assert!(ui.show_queue, "the queue button is enabled");
+        assert!(
+            ui.queue_start_rect.is_positive(),
+            "the queue is in «Ремонт»"
+        );
         let rect = ui.queue_start_rect;
         assert!(click(&mut ui, Some(&asset), rect, (1300., 900.)).queue_start);
     }

@@ -975,7 +975,9 @@ fn fit_card(
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Ищу положения суставов…");
-                actions.fit_cancel |= ui.button("Отмена").clicked();
+                actions.fit_cancel |=
+                    crate::accent::decision(ui, crate::accent::Decision::Cancel, true, "Отмена")
+                        .clicked();
             });
             return;
         }
@@ -1032,11 +1034,12 @@ fn fit_card(
                     item.selected = false;
                 }
             }
-            if ui
-                .add_enabled(
-                    !chosen.is_empty(),
-                    egui::Button::new(format!("Применить ({})", chosen.len())),
-                )
+            if crate::accent::decision(
+                ui,
+                crate::accent::Decision::Confirm,
+                !chosen.is_empty(),
+                format!("Применить ({})", chosen.len()),
+            )
                 .hint("Выбранные суставы встанут в предложенные точки одной правкой; меш в позе покоя остаётся на месте. Undo отменит.")
                 .clicked()
             {
@@ -1269,8 +1272,7 @@ fn joint_card(ui: &mut egui::Ui, document: &AssetDocument, actions: &mut Actions
                         accent::wheel_value(ui, &response, &mut draft.bone, 0.01, 0.0001..=10_000.);
                     });
                     let can = length > 1e-6 && (draft.bone - length).abs() > 1e-6;
-                    if ui
-                        .add_enabled(can, egui::Button::new("Применить"))
+                    if crate::accent::decision(ui, crate::accent::Decision::Confirm, can, "Применить")
                         .hint("Сустав сдвигается вдоль кости, меш в позе покоя остаётся на месте (перепривязка). Undo отменит.")
                         .clicked()
                     {
@@ -1294,11 +1296,12 @@ fn joint_card(ui: &mut egui::Ui, document: &AssetDocument, actions: &mut Actions
                             accent::wheel_value(ui, &response, value, 0.01, -1e6..=1e6);
                         });
                     }
-                    if ui
-                        .add_enabled(
-                            draft.position != rest.translation,
-                            egui::Button::new("Применить"),
-                        )
+                    if crate::accent::decision(
+                        ui,
+                        crate::accent::Decision::Confirm,
+                        draft.position != rest.translation,
+                        "Применить",
+                    )
                         .hint("Положение сустава в позе покоя, в осях родителя; меш остаётся на месте. Undo отменит.")
                         .clicked()
                     {
@@ -1709,9 +1712,13 @@ fn clip_properties(
             });
             let can_retime =
                 active.duration > 0. && draft.duration > 0. && draft.duration != active.duration;
-            if ui
-                .add_enabled(can_retime, egui::Button::new("Применить"))
-                .clicked()
+            if crate::accent::decision(
+                ui,
+                crate::accent::Decision::Confirm,
+                can_retime,
+                "Применить",
+            )
+            .clicked()
             {
                 actions.clip_edit = Some(ClipEdit::Retime {
                     clip,

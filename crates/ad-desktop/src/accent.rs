@@ -135,6 +135,40 @@ pub fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(Color32::from_rgb(178, 186, 202)));
 }
 
+/// Owner 14.12: what a button of a decision does — goes ahead
+/// («Применить», «Очистить», «Заменить») or backs out («Отмена», «Нет»).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Confirm,
+    Cancel,
+}
+
+/// Owner 14.12: a decision button on a lightly tinted background (pastel
+/// green to go ahead, red to back out), its words one point larger than
+/// other buttons.
+pub fn decision(
+    ui: &mut egui::Ui,
+    decision: Decision,
+    enabled: bool,
+    text: impl Into<String>,
+) -> egui::Response {
+    let (fill, words) = match decision {
+        Decision::Confirm => (
+            Color32::from_rgb(46, 88, 58),
+            Color32::from_rgb(200, 242, 206),
+        ),
+        Decision::Cancel => (
+            Color32::from_rgb(106, 40, 46),
+            Color32::from_rgb(255, 208, 208),
+        ),
+    };
+    let size = egui::TextStyle::Button.resolve(ui.style()).size + 1.;
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(text).size(size).color(words)).fill(fill),
+    )
+}
+
 /// Pastel colours for the numbers in Info.
 pub mod pastel {
     use egui::Color32;

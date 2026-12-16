@@ -32,19 +32,26 @@ enum Icon {
 /// ADR-0075: where a mode's bottom block sits (centre of its bottom edge):
 /// centred left of the corner buttons when it fits beside them (by last
 /// frame's `width`), otherwise centred above them.
-fn bar_anchor(scene: Rect, corner: Rect, width: f32) -> Pos2 {
+/// Owner 14.12: also right of the «Compare» and lamp buttons (`left`, last
+/// frame's place; NOTHING when not shown).
+fn bar_anchor(scene: Rect, corner: Rect, left: Rect, width: f32) -> Pos2 {
     let half = (width / 2.).max(200.);
+    let start = if left.is_positive() {
+        left.right().max(scene.left())
+    } else {
+        scene.left()
+    };
     let beside = if corner.is_positive() {
         corner.left() - MARGIN
     } else {
         scene.right() - MARGIN
     };
-    if beside - scene.left() - MARGIN >= 2. * half {
+    if beside - start - MARGIN >= 2. * half {
         let x = scene
             .center()
             .x
             .min(beside - half)
-            .max(scene.left() + MARGIN + half);
+            .max(start + MARGIN + half);
         return pos2(x, scene.bottom() - 10.);
     }
     let top = if corner.is_positive() {
@@ -74,7 +81,12 @@ impl ViewerUi {
             self.basic_bar_rect = Rect::NOTHING;
             return;
         }
-        let anchor = bar_anchor(scene, self.corner_rect, self.basic_bar_rect.width());
+        let anchor = bar_anchor(
+            scene,
+            self.corner_rect,
+            self.bottom_left_rect,
+            self.basic_bar_rect.width(),
+        );
         let document = asset.document();
         let motions = document.motions();
         let selected: Vec<_> = self
@@ -89,6 +101,10 @@ impl ViewerUi {
             .collect();
         let bounds = asset.snapshot().bounds;
         let idle = self.edit.busy.is_none();
+        // Owner 13.12: with the lamp button the bar is wider; in a narrow
+        // viewport the buttons take short names (the hints keep the rest).
+        let compact = scene.width() < 680.;
+        let name = |long: &'static str, short: &'static str| if compact { short } else { long };
         let area = egui::Area::new(egui::Id::new("basic_bar"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
@@ -106,7 +122,7 @@ impl ViewerUi {
                         ui.horizontal(|ui| {
                             let model = self.model_gizmo_on && self.object_gizmo.is_none();
                             let model_button = ui
-                                .add(egui::Button::new("Гизмо модели").selected(model))
+                                .add(egui::Button::new(name("Гизмо модели", "Модель")).selected(model))
                                 .hint("Стрелки, кольца и квадрат двигают, поворачивают и масштабируют всю модель от нижней точки центра · каждое отпускание — одна правка");
                             if model_button.clicked() {
                                 self.object_gizmo = None;
@@ -116,7 +132,7 @@ impl ViewerUi {
                             let object_button = ui
                                 .add_enabled(
                                     object || !selected.is_empty(),
-                                    egui::Button::new("Гизмо объекта").selected(object),
+                                    egui::Button::new(name("Гизмо объекта", "Объект")).selected(object),
                                 )
                                 .hint("Гизмо на выбранных объектах (выберите их щелчком или в Work-Tree); персонаж со скелетом двигается за корень скелета");
                             if object_button.clicked() {
@@ -135,13 +151,13 @@ impl ViewerUi {
                             ui.separator();
                             ui.add_enabled_ui(idle, |ui| {
                                 let floor = ui
-                                    .button("На пол")
+                                    .button(name("На пол", "Пол"))
                                     .hint("Поставить нижнюю точку модели на Y = 0 · одна правка");
                                 if floor.clicked() {
                                     actions.place =
                                         Some(crate::model_gizmo::on_floor(self.placement, bounds));
                                 }
-                                let centre = ui.button("В центр").hint(
+                                let centre = ui.button(name("В центр", "Центр")).hint(
                                     "Нижнюю точку центра модели — над началом координат (X = Z = 0) · одна правка",
                                 );
                                 if centre.clicked() {
@@ -155,7 +171,7 @@ impl ViewerUi {
                                 if ui
                                     .add_enabled(
                                         !self.placement.is_identity(),
-                                        egui::Button::new("Сбросить положение"),
+                                        egui::Button::new(name("Сбросить положение", "Сброс")),
                                     )
                                     .hint("Вернуть модели исходное положение")
                                     .clicked()
@@ -181,7 +197,12 @@ impl ViewerUi {
             self.rig_bar_rect = Rect::NOTHING;
             return;
         }
-        let anchor = bar_anchor(scene, self.corner_rect, self.rig_bar_rect.width());
+        let anchor = bar_anchor(
+            scene,
+            self.corner_rect,
+            Rect::NOTHING,
+            self.rig_bar_rect.width(),
+        );
         let hold_id = rig_ui::hold_id(document);
         let mut hold = context
             .data(|d| d.get_temp::<bool>(hold_id))

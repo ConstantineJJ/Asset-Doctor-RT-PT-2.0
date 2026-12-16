@@ -8,7 +8,9 @@ mod material;
 mod morph;
 mod node_edits;
 mod normals;
+mod origin;
 mod placement;
+pub mod sha256;
 mod skin;
 mod skin_animation;
 mod skin_gpu;
@@ -43,6 +45,7 @@ mod vertex_tests;
 mod view_tests;
 pub use color::*;
 pub use file_facts::FileFacts;
+pub use origin::{FilePrimitive, TriangleOrigin, VertexOrigin};
 use std::{
     fmt,
     sync::{
@@ -208,6 +211,10 @@ pub struct AssetDocument {
     morphs: Option<Arc<morph::Morphs>>,
     /// ADR-0077 (F5): the file's accessors, extensions, alpha modes, morphs.
     file_facts: Option<Arc<file_facts::FileFacts>>,
+    /// ADR-0081 (А4): the file's mesh/primitive of each primitive.
+    file_primitives: Option<Arc<[origin::FilePrimitive]>>,
+    /// ADR-0081 (А4): a digest of each primitive's triangle list as loaded.
+    file_index_digests: Arc<[u64]>,
     /// ADR-0070 3b: per primitive, the source vertex pairs [removed, kept]
     /// merged by G012 so far (RIG-06 checks the file's influences of each).
     merged: Vec<Option<Arc<[[u32; 2]]>>>,
@@ -221,6 +228,10 @@ pub struct Bounds {
 pub struct DrawRange {
     /// Scene node this instance belongs to (Work-Tree, picking).
     pub node: NodeId,
+    /// ADR-0082: the primitive drawn, and where its first vertex sits in
+    /// the snapshot (vertex `v` of the primitive is `vertex_start + v`).
+    pub mesh: MeshId,
+    pub vertex_start: u32,
     pub index_start: u32,
     pub index_count: u32,
     pub base_color: [f32; 4],
@@ -433,7 +444,14 @@ impl AssetDocument {
         vertex_maps.resize_with(parts.meshes.len(), || None);
         let normals_changed = vec![false; parts.meshes.len()];
         let merged = vec![None; parts.meshes.len()];
+        let mut file_index_digests = Vec::with_capacity(parts.meshes.len());
+        for mesh in &parts.meshes {
+            cancel.check()?;
+            file_index_digests.push(origin::index_digest(&mesh.indices));
+        }
         Ok(Self {
+            file_primitives: None,
+            file_index_digests: Arc::from(file_index_digests),
             normals_changed,
             merged,
             placement: Placement::IDENTITY,
@@ -787,6 +805,8 @@ impl DocumentView<'_> {
             }
             result.draws.push(DrawRange {
                 node: node_id,
+                mesh: mesh_id,
+                vertex_start: offset,
                 index_start: result.indices.len() as u32,
                 index_count: self.indices(mesh_id).len() as u32,
                 base_color: mesh.base_color,

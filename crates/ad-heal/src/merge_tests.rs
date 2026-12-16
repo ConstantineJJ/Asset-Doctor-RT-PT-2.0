@@ -127,3 +127,52 @@ fn merge_postcheck_refuses_wrong_twins_ranks_and_values() {
     assert!(check(&[0, 1, 2], &|c| c.indices[3] = 1).is_err());
     assert!(check(&[0, 1, 2], &|c| c.positions[0][0] += 1.).is_err());
 }
+
+/// ADR-0081 (А4): file addresses and origins. Edge_Topology is read in the
+/// file's order (one AD primitive per glTF primitive); a G012 merge makes a
+/// kept vertex name both file vertices; Undo brings the file's own back.
+#[test]
+fn origins_follow_a_merge_and_come_back_after_undo() {
+    use ad_document::{TriangleOrigin, VertexOrigin};
+    let mut s = session();
+    let c = Cancellation::default();
+    let mesh = split_mesh(&s);
+    // Every primitive has its glTF address, in file order.
+    let d = s.document();
+    let addresses: Vec<_> = (0..d.primitives().len())
+        .map(|i| d.file_primitive(MeshId(i)).unwrap())
+        .collect();
+    let mut sorted = addresses.clone();
+    sorted.sort_by_key(|a| (a.mesh, a.primitive));
+    assert_eq!(addresses, sorted, "MeshId order is the file's order");
+    let view = d.view();
+    assert_eq!(view.vertex_origin(mesh, 4), VertexOrigin::File(4));
+    assert_eq!(view.triangle_origin(mesh, 1), TriangleOrigin::File(1));
+    assert!(view.triangles_from_file(mesh));
+    assert_eq!(view.vertex_origin(mesh, 99), VertexOrigin::Unknown);
+    // The merge: 3, 4, 5 go into 0, 1, 2 (also on this static primitive).
+    let command = plan(&s, mesh)
+        .unwrap()
+        .prepare(&s, VerificationLimits::default(), &c)
+        .unwrap();
+    s.commit(command, &c).unwrap();
+    let view = s.document().view();
+    assert_eq!(
+        view.vertex_origin(mesh, 0),
+        VertexOrigin::FileMany(vec![0, 3])
+    );
+    assert_eq!(
+        view.vertex_origin(mesh, 2),
+        VertexOrigin::FileMany(vec![2, 5])
+    );
+    // The triangles were renumbered: no file ordinal is claimed.
+    assert!(!view.triangles_from_file(mesh));
+    assert_eq!(view.triangle_origin(mesh, 1), TriangleOrigin::Unknown);
+    // Other primitives are untouched.
+    let other = MeshId(usize::from(mesh.0 == 0));
+    assert!(view.triangles_from_file(other));
+    s.undo(s.document().tag(), &c).unwrap();
+    let view = s.document().view();
+    assert_eq!(view.vertex_origin(mesh, 3), VertexOrigin::File(3));
+    assert_eq!(view.triangle_origin(mesh, 1), TriangleOrigin::File(1));
+}

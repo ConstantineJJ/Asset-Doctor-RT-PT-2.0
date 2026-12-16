@@ -102,10 +102,16 @@ pub fn import_glb(
     // Material textures whose UV set the primitive does not have (an export
     // slip): left out of that primitive, with a note.
     let mut textures_without_uv = 0usize;
+    // ADR-0081 (А4): the file's mesh/primitive of each AD primitive.
+    let mut file_primitives = Vec::new();
     for mesh in doc.meshes() {
         let mut ids = Vec::new();
         for primitive in mesh.primitives() {
             cancel.check()?;
+            file_primitives.push(ad_document::FilePrimitive {
+                mesh: mesh.index() as u32,
+                primitive: primitive.index() as u32,
+            });
             if primitive.mode() != gltf::mesh::Mode::Triangles {
                 return Err(unsupported("This build supports triangle primitives"));
             }
@@ -564,7 +570,8 @@ pub fn import_glb(
         },
         cancel,
     )?
-    .with_file_facts(facts);
+    .with_file_facts(facts)
+    .with_file_primitives(file_primitives)?;
     if skins.is_empty() {
         Ok(document)
     } else {

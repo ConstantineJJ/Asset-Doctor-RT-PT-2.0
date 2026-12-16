@@ -2,6 +2,7 @@
 mod components;
 mod coverage;
 mod edges;
+mod identity;
 mod uv;
 mod vertices;
 use ad_document::{
@@ -9,6 +10,7 @@ use ad_document::{
     MeshId,
 };
 pub use coverage::{Coverage, LimitReason};
+pub use identity::{SetDigest, detail, fingerprint};
 pub use vertices::{StreamGap, VertexStreams};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +60,7 @@ pub enum Element {
     Triangle,
 }
 /// Edge evidence uses vertex pairs and cannot be confused with scalar offsets.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Samples {
     Indices {
         element: Element,
@@ -81,13 +83,16 @@ pub struct ComponentSample {
     pub vertices: u32,
     pub triangles: u32,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
     pub code: Code,
     pub severity: Severity,
     pub mesh: MeshId,
     pub count: usize,
     pub samples: Samples,
+    /// ADR-0079 (А2): the digest of the full element set (all `count`
+    /// elements, not only the samples).
+    pub set: SetDigest,
 }
 pub struct Report {
     pub document_id: DocumentId,
@@ -110,6 +115,11 @@ pub struct Limits {
     pub triangles: usize,
     pub scratch_bytes: usize,
     pub findings: usize,
+    /// Samples kept per finding: the lowest 16 by default; above 16 (ADR-0082,
+    /// point diagnostics) the first `samples` observed, sorted.
+    pub samples: usize,
+    /// Only this primitive (ADR-0082): the rest are not checked.
+    pub only: Option<MeshId>,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -117,6 +127,8 @@ impl Default for Limits {
             triangles: 16_000_000,
             scratch_bytes: 512 << 20,
             findings: 4096,
+            samples: 16,
+            only: None,
         }
     }
 }
@@ -131,27 +143,54 @@ fn eligible_triangle(face: &[u32; 3]) -> bool {
     face[0] != face[1] && face[0] != face[2] && face[1] != face[2]
 }
 
-#[derive(Default)]
 struct Tally {
     count: usize,
-    samples: [u32; 16],
-    len: usize,
+    samples: Vec<u32>,
+    cap: usize,
+    set: SetDigest,
+}
+impl Default for Tally {
+    fn default() -> Self {
+        Self::with_cap(16)
+    }
 }
 impl Tally {
-    fn observe(&mut self, index: u32) {
-        self.count += 1;
-        let position = self.samples[..self.len].partition_point(|&v| v < index);
-        if position < 16 {
-            let end = self.len.min(15);
-            self.samples.copy_within(position..end, position + 1);
-            self.samples[position] = index;
-            self.len = (self.len + 1).min(16);
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            count: 0,
+            samples: Vec::new(),
+            cap,
+            set: SetDigest::default(),
         }
     }
-    fn finding(self, mesh: MeshId, code: Code, element: Element) -> AssetResult<Finding> {
+    fn observe(&mut self, index: u32) {
+        self.count += 1;
+        self.set.add(u64::from(index));
+        if self.cap <= 16 {
+            // The lowest `cap` ordinals, kept sorted.
+            let position = self.samples.partition_point(|&v| v < index);
+            if position < self.cap {
+                if self.samples.len() == self.cap {
+                    self.samples.pop();
+                }
+                self.samples.insert(position, index);
+            }
+        } else if self.samples.len() < self.cap {
+            self.samples.push(index);
+        }
+    }
+    /// The kept samples, ascending.
+    fn sorted(&self) -> AssetResult<Vec<u32>> {
         let mut samples = Vec::new();
-        samples.try_reserve_exact(self.len).map_err(|_| budget())?;
-        samples.extend_from_slice(&self.samples[..self.len]);
+        samples
+            .try_reserve_exact(self.samples.len())
+            .map_err(|_| budget())?;
+        samples.extend_from_slice(&self.samples);
+        samples.sort_unstable();
+        Ok(samples)
+    }
+    fn finding(self, mesh: MeshId, code: Code, element: Element) -> AssetResult<Finding> {
+        let samples = self.sorted()?;
         Ok(Finding {
             code,
             mesh,
@@ -160,6 +199,7 @@ impl Tally {
                 element,
                 indices: samples,
             },
+            set: self.set,
             severity: if code == Code::MissingNormals {
                 Severity::Information
             } else {
@@ -226,6 +266,9 @@ pub fn analyze_view(
     };
     for (mesh_id, mesh) in view.primitives().iter().enumerate() {
         cancel.check()?;
+        if limits.only.is_some_and(|only| only.0 != mesh_id) {
+            continue;
+        }
         let mesh_indices = view.indices(MeshId(mesh_id));
         let mut referenced = Vec::new();
         referenced
@@ -237,11 +280,11 @@ pub fn analyze_view(
             .try_reserve_exact(mesh_indices.len() / 3)
             .map_err(|_| budget())?;
         let (mut zero, mut duplicate, mut unused, mut missing, mut zero_normal) = (
-            Tally::default(),
-            Tally::default(),
-            Tally::default(),
-            Tally::default(),
-            Tally::default(),
+            Tally::with_cap(limits.samples),
+            Tally::with_cap(limits.samples),
+            Tally::with_cap(limits.samples),
+            Tally::with_cap(limits.samples),
+            Tally::with_cap(limits.samples),
         );
         for (index, face) in mesh_indices.as_chunks::<3>().0.iter().enumerate() {
             if index % 1024 == 0 {

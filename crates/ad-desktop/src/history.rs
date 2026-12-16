@@ -12,6 +12,38 @@ use std::{
 pub const MAX_LINES: usize = 1000;
 pub const KEEP_LINES: usize = 500;
 
+/// ADR-0080 (А3): who made the step — the owner in the program, or an
+/// agent by name (`agent:<name>`, step 6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Actor {
+    #[default]
+    Owner,
+    Agent(String),
+}
+impl Actor {
+    /// An agent's name: 1–64 ASCII letters, digits, `-`, `_`, `.`.
+    pub fn agent(name: &str) -> Option<Self> {
+        (!name.is_empty()
+            && name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        .then(|| Self::Agent(name.to_owned()))
+    }
+    pub fn key(&self) -> String {
+        match self {
+            Self::Owner => "owner".into(),
+            Self::Agent(name) => format!("agent:{name}"),
+        }
+    }
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "owner" => Some(Self::Owner),
+            _ => Self::agent(key.strip_prefix("agent:")?),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     /// Seconds since the Unix epoch, UTC.
@@ -32,6 +64,9 @@ pub struct Record {
     pub left: Option<usize>,
     pub complete: bool,
     pub revision: u64,
+    /// ADR-0080 (А3): who made the step; lines written before А3 have no
+    /// `actor` and read as the owner.
+    pub actor: Actor,
 }
 impl Record {
     fn to_json(&self) -> Value {
@@ -41,6 +76,7 @@ impl Record {
             "mesh": self.mesh, "triangles": [self.triangles.0, self.triangles.1],
             "vertices": [self.vertices.0, self.vertices.1], "normals": self.normals,
             "left": self.left, "complete": self.complete, "revision": self.revision,
+            "actor": self.actor.key(),
         })
     }
     /// Strict: every field present with its type, otherwise None.
@@ -70,6 +106,10 @@ impl Record {
             left: optional("left")?,
             complete: v.get("complete")?.as_bool()?,
             revision: u("revision")?,
+            actor: match v.get("actor") {
+                None => Actor::Owner,
+                Some(key) => Actor::from_key(key.as_str()?)?,
+            },
         })
     }
 }

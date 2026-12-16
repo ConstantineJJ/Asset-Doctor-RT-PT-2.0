@@ -914,30 +914,61 @@ impl ViewerUi {
     pub(super) fn compare_button(&mut self, context: &egui::Context, actions: &mut Actions) {
         let scene = self.scene;
         if scene.width() < 200. || scene.height() < 120. {
+            self.bottom_left_rect = egui::Rect::NOTHING;
             return;
         }
-        egui::Area::new(egui::Id::new("compare_button"))
+        let area = egui::Area::new(egui::Id::new("compare_button"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::LEFT_BOTTOM)
             .fixed_pos(scene.left_bottom() + egui::vec2(10., -10.))
             .show(context, |ui| {
-                let response = ui
-                    .add(
-                        self.icons
-                            .button(Icon::Compare, 22., RichText::new("Compare").size(14.))
-                            .corner_radius(14.)
-                            .min_size(egui::vec2(0., 34.)),
-                    )
-                    .hint("Multi Compare: сравнение до 10 моделей · Enter. Перетащите в окно ещё модели — они добавятся сюда.");
-                #[cfg(test)]
-                {
-                    self.compare_button_rect = response.rect;
-                }
-                actions.compare_toggle |= response.clicked();
-                if response.hovered() {
-                    self.pointer_on_gizmo = true;
-                }
+                ui.horizontal(|ui| {
+                    let response = ui
+                        .add(
+                            self.icons
+                                .button(Icon::Compare, 22., RichText::new("Compare").size(14.))
+                                .corner_radius(14.)
+                                .min_size(egui::vec2(0., 34.)),
+                        )
+                        .hint("Multi Compare: сравнение до 10 моделей · Enter. Перетащите в окно ещё модели — они добавятся сюда.");
+                    #[cfg(test)]
+                    {
+                        self.compare_button_rect = response.rect;
+                    }
+                    actions.compare_toggle |= response.clicked();
+                    // Owner 14.12: the lamp's switch beside «Compare», just
+                    // the studio light, half again as large — a click shows
+                    // or hides the lamp's icon in the viewport, a right click
+                    // opens every lamp setting.
+                    let lamp = match self.icons.image(Icon::StudioLight, 33.) {
+                        Some(image) => egui::Button::image(image),
+                        None => egui::Button::new("Лампа"),
+                    }
+                    .corner_radius(14.)
+                    .min_size(egui::vec2(34., 34.))
+                    .selected(self.lamp_icon);
+                    let lamp = ui.add(lamp).hint(if self.lamp_icon {
+                        "Значок лампы во вьюпорте показан · щелчок — скрыть · правый щелчок — все настройки лампы"
+                    } else {
+                        "Значок лампы во вьюпорте скрыт · щелчок — показать · правый щелчок — все настройки лампы"
+                    });
+                    if lamp.clicked() {
+                        self.lamp_icon = !self.lamp_icon;
+                    }
+                    lamp.context_menu(|ui| {
+                        ui.set_min_width(300.);
+                        self.lamp_menu(ui, actions);
+                    });
+                    #[cfg(test)]
+                    {
+                        self.lamp_button_rect = lamp.rect;
+                    }
+                    if response.hovered() || lamp.hovered() {
+                        self.pointer_on_gizmo = true;
+                    }
+                });
             });
+        self.bottom_left_rect = area.response.rect;
     }
 }
 

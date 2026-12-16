@@ -5,7 +5,7 @@
 ; uninstaller removes them only when the owner says so.
 ;
 ; Build (CI, after "Package program folder"):
-;   ISCC /DAppVersion=2.20.0 /DSourceDir=..\dist\AssetDoctorRTPT /DOutputDir=..\release installer\AssetDoctorRTPT.iss
+;   ISCC /DAppVersion=2.21.0 /DSourceDir=..\dist\AssetDoctorRTPT /DOutputDir=..\release installer\AssetDoctorRTPT.iss
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"

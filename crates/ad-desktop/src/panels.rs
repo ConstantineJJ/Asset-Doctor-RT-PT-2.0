@@ -59,7 +59,7 @@ pub(crate) const OUTLINE_COLORS: [[u8; 3]; 18] = [
 ];
 /// View menus of the top bar, left to right (ADR-0045 amendment).
 /// Owner 2026-11-29: «Освещение» lives inside «Окружение».
-const VIEW_MENUS: [(TopMenu, &str, &str); 8] = [
+const VIEW_MENUS: [(TopMenu, &str, &str); 7] = [
     (TopMenu::View, "Вид", "Вид"),
     (
         TopMenu::Shading,
@@ -67,7 +67,6 @@ const VIEW_MENUS: [(TopMenu, &str, &str); 8] = [
         "Шейдинг",
     ),
     (TopMenu::Grid, "Сетка и помощники", "Сетка"),
-    (TopMenu::Lamp, "Лампа", "Лампа"),
     (TopMenu::Exposure, "Экспозиция и сила света", "Экспозиция"),
     (TopMenu::Scene, "Сцена", "Сцена"),
     (TopMenu::Sky, "Окружение и освещение", "Окружение"),
@@ -81,7 +80,6 @@ fn menu_icon(menu: TopMenu) -> Option<Icon> {
         TopMenu::View => Icon::View,
         TopMenu::Shading => Icon::Shading,
         TopMenu::Grid => Icon::Retopology,
-        TopMenu::Lamp => Icon::Lighting,
         TopMenu::Exposure => Icon::Exposure,
         TopMenu::Scene => Icon::GridFloor,
         TopMenu::Sky => Icon::Environment,
@@ -199,21 +197,27 @@ impl ViewerUi {
                             .hint("Есть правки, которых нет ни в исходном файле, ни в последней проверенной копии.");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if width >= 1400.
-                            && basic
-                            && ui
+                        if width >= 1400. && basic {
+                            let repair = ui
                                 .add_enabled(
                                     !loading,
                                     match self.icons.image(Icon::Queue, ICON) {
                                         Some(image) => egui::Button::image(image)
                                             .min_size(egui::vec2(TOP_BUTTON, TOP_BUTTON)),
-                                        None => egui::Button::new("Очередь ремонтов…"),
+                                        None => egui::Button::new("Ремонт"),
                                     },
                                 )
-                                .hint("Очередь ремонтов — выполнить все доступные ремонты по очереди с проверкой после каждого шага.")
-                                .clicked()
-                        {
-                            self.show_queue = true;
+                                .hint("Ремонт: список ремонтов и их очередь во вкладке «Здоровье» → «Ремонт».");
+                            #[cfg(test)]
+                            {
+                                self.queue_top_rect = repair.rect;
+                            }
+                            if repair.clicked() {
+                                // Owner 14.12: opens the «Ремонт» page.
+                                self.tab = Tab::Health;
+                                self.health_page = HealthPage::Repair;
+                                self.show_summary = true;
+                            }
                         }
                         if width >= 560. {
                             // ADR-0067: below 1600 points «Шейдинг» lives at
@@ -522,7 +526,6 @@ impl ViewerUi {
                             TopMenu::View => self.view_menu(ui),
                             TopMenu::Shading => self.shading_menu(ui),
                             TopMenu::Grid => self.grid_menu(ui),
-                            TopMenu::Lamp => self.lamp_menu(ui, actions),
                             TopMenu::Exposure => self.exposure_menu(ui),
                             TopMenu::Scene => self.scene_menu(ui),
                             TopMenu::Sky => {
@@ -575,7 +578,7 @@ impl ViewerUi {
                 ui.weak("Файлы на диске не меняются. Если у модели Basic есть несохранённые правки, программа спросит, что с ними делать.");
                 ui.add_space(8.);
                 ui.horizontal(|ui| {
-                    let clear = ui.button("Очистить");
+                    let clear = crate::accent::decision(ui, crate::accent::Decision::Confirm, true, "Очистить");
                     #[cfg(test)]
                     {
                         self.clear_confirm_rect = clear.rect;
@@ -584,7 +587,7 @@ impl ViewerUi {
                         actions.clear_scene = true;
                         self.confirm_clear = false;
                     }
-                    if ui.button("Отмена").clicked() {
+                    if crate::accent::decision(ui, crate::accent::Decision::Cancel, true, "Отмена").clicked() {
                         self.confirm_clear = false;
                     }
                 });
@@ -924,8 +927,8 @@ impl ViewerUi {
                     ui.weak(format!("Автосохранено {} · ревизия {}", offer.saved, offer.revision));
                     ui.label("«Восстановить» откроет модель с этими правками как несохранённую (исходный файл не меняется; сохраните её через «Сохранить копию…»). «Удалить» сотрёт автосохранение.");
                     ui.horizontal(|ui| {
-                        let recover = ui.button("Восстановить");
-                        let discard = ui.button("Удалить");
+                        let recover = crate::accent::decision(ui, crate::accent::Decision::Confirm, true, "Восстановить");
+                        let discard = crate::accent::decision(ui, crate::accent::Decision::Cancel, true, "Удалить");
                         #[cfg(test)]
                         {
                             self.recover_rect = recover.rect;
@@ -973,7 +976,7 @@ impl ViewerUi {
             .show(context, |ui| {
                 ui.label("Свет, пол, небо, затенение, панели, окно, графика и строка состояния вернутся к значениям по умолчанию. Модель и правки не меняются; клавиши остаются.");
                 ui.horizontal(|ui| {
-                    let reset = ui.button("Сбросить");
+                    let reset = crate::accent::decision(ui, crate::accent::Decision::Confirm, true, "Сбросить");
                     #[cfg(test)]
                     {
                         self.reset_view_rect = reset.rect;
@@ -982,7 +985,7 @@ impl ViewerUi {
                         actions.reset_view_settings = true;
                         self.confirm_reset_view = false;
                     }
-                    if ui.button("Отмена").clicked() {
+                    if crate::accent::decision(ui, crate::accent::Decision::Cancel, true, "Отмена").clicked() {
                         self.confirm_reset_view = false;
                     }
                 });
@@ -1206,7 +1209,7 @@ impl ViewerUi {
         }
     }
 
-    fn lamp_menu(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
+    pub(super) fn lamp_menu(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
         ui.checkbox(&mut self.lighting.enabled, "Лампа включена")
             .hint("Выключенная лампа не светит; остаются заполнение и свет окружения.");
         let kelvin = ui
@@ -1514,7 +1517,7 @@ impl ViewerUi {
         loading: bool,
         actions: &mut Actions,
     ) {
-        egui::Panel::right("side")
+        let panel = egui::Panel::right("side")
             .default_size(390.)
             .min_size(330.)
             .max_size(570.)
@@ -1551,8 +1554,34 @@ impl ViewerUi {
                             }
                         }
                     } else {
-                        // ADR-0075: Rig and Animation have one block each.
-                        ui.label(RichText::new(mode.label()).size(15.).strong());
+                        // ADR-0075: Rig and Animation have one block each;
+                        // owner 14.12: plus their «Параметры».
+                        let open = self.mode_params;
+                        if ui
+                            .selectable_label(!open, RichText::new(mode.label()).size(15.).strong())
+                            .hint(format!("Блок режима {}", mode.label()))
+                            .clicked()
+                        {
+                            self.mode_params = false;
+                        }
+                        let button = match self.icons.image(Icon::CommandTerminal, TAB_ICON) {
+                            Some(image) if open => egui::Button::image_and_text(
+                                image,
+                                RichText::new("Параметры").size(15.),
+                            ),
+                            Some(image) => egui::Button::image(image),
+                            None => egui::Button::new(RichText::new("Параметры").size(15.)),
+                        };
+                        let response = ui
+                            .add(button.selected(open).min_size(egui::vec2(0., 30.)))
+                            .hint(format!("Параметры режима {}", mode.label()));
+                        #[cfg(test)]
+                        {
+                            self.mode_params_rect = response.rect;
+                        }
+                        if response.clicked() {
+                            self.mode_params = !open;
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1565,7 +1594,11 @@ impl ViewerUi {
                     });
                 });
                 ui.separator();
-                if matches!(mode, Mode::Rig | Mode::Animation) {
+                if matches!(mode, Mode::Rig | Mode::Animation) && self.mode_params {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.params_tab(ui, asset, actions));
+                } else if matches!(mode, Mode::Rig | Mode::Animation) {
                     let part = if mode == Mode::Rig {
                         super::rig_ui::Part::Rig
                     } else {
@@ -1592,16 +1625,353 @@ impl ViewerUi {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match self.tab {
                             Tab::Health => self.health_tab(ui, asset, loading, actions),
-                            Tab::Params => {
-                                ui.strong("Параметры");
-                                ui.weak(
-                                    "Вкладка добавлена; её содержимое появится в следующих шагах.",
-                                );
-                            }
+                            Tab::Params => self.params_tab(ui, asset, actions),
                             Tab::Info => self.info_tab(ui, asset),
                         });
                 }
             });
+        // Owner 14.12: repair previews slide out from this edge.
+        self.side_edge = Some(panel.response.rect.left());
+    }
+
+    /// «Параметры» (owner 11.12/13.12/14.12): the settings of the open mode.
+    /// Basic: the colour of a finding shown on the model (ADR-0082) and how
+    /// a second model opens; Rig: the skeleton and the joint gizmo;
+    /// Animation: the first clip at opening and the root path.
+    fn params_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        asset: Option<&PreparedAsset>,
+        actions: &mut Actions,
+    ) {
+        let mode = self.mode();
+        ui.strong(format!("Параметры · {}", mode.label()));
+        ui.add_space(6.);
+        match mode {
+            Mode::Rig => {
+                Self::heading(ui, "Скелет");
+                ui.checkbox(&mut self.skeleton_on, "Показывать скелет")
+                    .hint("Кости, суставы и гизмо выбранного сустава · Z");
+                Self::heading(ui, "Гизмо сустава");
+                ui.checkbox(&mut self.joint_local_axes, "Локальные оси")
+                    .hint("Стрелки гизмо по осям сустава; выключено — по осям сцены");
+                ui.add(
+                    egui::Slider::new(&mut self.joint_gizmo_size, 0.5..=2.)
+                        .text("Размер")
+                        .fixed_decimals(1),
+                )
+                .hint("Размер гизмо сустава");
+                ui.weak("Те же переключатели есть в нижней панели Rig; значения сохраняются между запусками.");
+            }
+            Mode::Animation => {
+                Self::heading(ui, "Открытие модели");
+                ui.checkbox(
+                    &mut self.autoplay,
+                    "Запускать первый клип при открытии модели",
+                )
+                .hint("Модель с анимацией сразу проигрывает свой первый клип; Пробел — пауза.");
+                Self::heading(ui, "Движение корня");
+                ui.checkbox(
+                    &mut self.root_path.show,
+                    "Показывать путь корня во вьюпорте",
+                )
+                .hint("Линия, по которой корень скелета (или выбранный сустав) проходит за клип.");
+            }
+            _ => {
+                self.basic_params(ui, actions);
+                if let Some(asset) = asset {
+                    self.about_model(ui, asset);
+                }
+            }
+        }
+    }
+
+    /// «Параметры» · Basic.
+    fn basic_params(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
+        Self::heading(ui, "Сравнение");
+        if ui
+            .checkbox(
+                &mut self.auto_compare,
+                "Вторая модель открывается в Multi Compare",
+            )
+            .hint("Включено: модель, открытая при уже открытой, идёт в сравнение рядом. Выключено: заменяет открытую. Тот же переключатель — у кнопки Compare.")
+            .changed()
+        {
+            actions.auto_compare_changed = true;
+        }
+        Self::heading(ui, "Находка на модели");
+        ui.horizontal(|ui| {
+            ui.label("Цвет подсветки");
+            ui.color_edit_button_srgb(&mut self.focus_color)
+                .hint("Цвет рёбер и точек находки, показанной кнопкой «Показать на модели» во вкладке «Здоровье».");
+            if ui
+                .add_enabled(
+                    self.focus_color != super::FOCUS_COLOR,
+                    egui::Button::new("Сбросить"),
+                )
+                .clicked()
+            {
+                self.focus_color = super::FOCUS_COLOR;
+            }
+        });
+        ui.horizontal(|ui| {
+            for (name, color) in [
+                ("Жёлтый", super::FOCUS_COLOR),
+                ("Бирюзовый", [64, 224, 255]),
+                ("Пурпурный", [255, 80, 220]),
+                ("Зелёный", [96, 240, 120]),
+                ("Белый", [255, 255, 255]),
+            ] {
+                let [r, g, b] = color;
+                let swatch = egui::Button::new("")
+                    .fill(Color32::from_rgb(r, g, b))
+                    .min_size(egui::vec2(22., 22.))
+                    .selected(self.focus_color == color);
+                if ui.add(swatch).hint(name).clicked() {
+                    self.focus_color = color;
+                }
+            }
+        });
+        ui.weak(
+            "Видна на светлых и тёмных материалах по-разному: выберите заметный для своих моделей.",
+        );
+    }
+
+    /// Plan step 4 (owner 30.11): about the open model — the conclusion and
+    /// recommendations from the analysis, its PBR materials and its history.
+    fn about_model(&mut self, ui: &mut egui::Ui, asset: &PreparedAsset) {
+        use crate::model_info;
+        let document = asset.document();
+        ui.add_space(8.);
+        ui.separator();
+        Self::heading(ui, "О модели");
+        // Conclusion and recommendations.
+        match asset.diagnostics() {
+            Ok(report) if report.matches(document) => {
+                let level = self
+                    .scan
+                    .as_deref()
+                    .filter(|s| s.document == document.id() && s.revision == document.revision())
+                    .map(|s| s.level);
+                let c = model_info::conclusion(document, report, level);
+                #[cfg(test)]
+                {
+                    self.verdict = c.verdict.clone();
+                }
+                let verdict = RichText::new(&c.verdict).strong().size(15.);
+                ui.add(
+                    egui::Label::new(if c.warning {
+                        verdict.color(Color32::from_rgb(255, 190, 120))
+                    } else {
+                        verdict.color(crate::accent::pastel::MINT)
+                    })
+                    .wrap(),
+                );
+                ui.add_space(2.);
+                for line in &c.recommendations {
+                    ui.add(egui::Label::new(format!("— {line}")).wrap());
+                }
+            }
+            Ok(_) => {
+                ui.weak("Заключение появится после анализа этой правки.");
+            }
+            Err(error) => {
+                ui.colored_label(
+                    Color32::from_rgb(255, 190, 120),
+                    format!("Анализ не завершён: {}", error.message),
+                );
+            }
+        }
+        ui.add_space(6.);
+        // PBR materials (read from the file once per revision).
+        if self
+            .materials
+            .as_ref()
+            .is_none_or(|(tag, _)| *tag != document.tag())
+        {
+            self.materials = Some((document.tag(), model_info::materials(document)));
+        }
+        #[cfg(test)]
+        self.about.clear();
+        let materials = self
+            .materials
+            .as_ref()
+            .map_or(&[][..], |(_, m)| m.as_slice());
+        let icon = self.icons.image(Icon::ServiceLog, crate::flyout::MINI_ICON);
+        let shown = crate::flyout::show(
+            ui,
+            "materials",
+            &format!("Материалы PBR · {}", materials.len()),
+            crate::flyout::Side::Left,
+            icon,
+            |ui| {
+                if !materials.iter().any(model_info::Material::is_pbr) {
+                    ui.weak("PBR-данных нет: у материалов только базовые цвета.");
+                    ui.add_space(4.);
+                }
+                for (k, m) in materials.iter().enumerate() {
+                    if k > 0 {
+                        ui.separator();
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let c = m.base_color;
+                        let srgb = |v: f32| {
+                            let v = v.clamp(0., 1.);
+                            let v = if v <= 0.003_130_8 {
+                                v * 12.92
+                            } else {
+                                1.055 * v.powf(1. / 2.4) - 0.055
+                            };
+                            (v * 255.).round() as u8
+                        };
+                        let (swatch, _) =
+                            ui.allocate_exact_size(egui::vec2(18., 18.), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            swatch,
+                            3.,
+                            Color32::from_rgb(srgb(c[0]), srgb(c[1]), srgb(c[2])),
+                        );
+                        ui.strong(&m.name);
+                        ui.weak(format!(
+                            "{} · деталей {}",
+                            m.index.map_or("материала нет".into(), |i| format!(
+                                "glTF materials[{i}]"
+                            )),
+                            m.primitives.len()
+                        ));
+                    });
+                    let c = m.base_color;
+                    ui.label(format!(
+                        "Базовый цвет ({:.2}, {:.2}, {:.2}) · альфа {:.2} · металл {:.2} · шероховатость {:.2}",
+                        c[0], c[1], c[2], c[3], m.metallic, m.roughness
+                    ));
+                    if m.textures.is_empty() {
+                        ui.weak("Текстур нет.");
+                    } else {
+                        ui.label(format!(
+                            "Текстуры: {}",
+                            m.textures
+                                .iter()
+                                .map(|(slot, w, h)| format!("{slot} {w}×{h}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    let mut extra = Vec::new();
+                    if m.textures.iter().any(|t| t.0 == "нормали") {
+                        extra.push(format!("сила нормалей {:.2}", m.normal_scale));
+                    }
+                    if m.textures.iter().any(|t| t.0 == "затенение (AO)") {
+                        extra.push(format!("сила AO {:.2}", m.occlusion));
+                    }
+                    if m.emissive != [0.; 3] {
+                        let e = m.emissive;
+                        extra.push(format!("излучение ({:.2}, {:.2}, {:.2})", e[0], e[1], e[2]));
+                    }
+                    extra.push(format!("прозрачность {}", m.alpha));
+                    extra.push(
+                        if m.double_sided {
+                            "двусторонний"
+                        } else {
+                            "односторонний"
+                        }
+                        .into(),
+                    );
+                    ui.weak(extra.join(" · "));
+                    if !m.extensions.is_empty() {
+                        ui.weak(format!("Расширения: {}", m.extensions.join(", ")));
+                    }
+                    ui.weak(format!(
+                        "Детали AD: {}",
+                        m.primitives
+                            .iter()
+                            .map(|p| format!("#{p}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            },
+        );
+        #[cfg(test)]
+        self.about.push((shown.header.rect, shown.section));
+        let _ = shown;
+        // History of this model (from the repair history file).
+        let (title, lines) = match &self.model_history {
+            Ok(lines) => (format!("История модели · {}", lines.len()), Some(lines)),
+            Err(_) => ("История модели".to_owned(), None),
+        };
+        let icon = self.icons.image(Icon::ServiceLog, crate::flyout::MINI_ICON);
+        let error = self.model_history.as_ref().err().cloned();
+        let shown = crate::flyout::show(
+            ui,
+            "model_history",
+            &title,
+            crate::flyout::Side::Left,
+            icon,
+            |ui| match (lines, error) {
+                (Some(lines), _) if lines.is_empty() => {
+                    ui.weak("Правок и сохранений этой модели ещё не было.");
+                }
+                (Some(lines), _) => {
+                    ui.weak(
+                        "Новые сверху; все модели — «Здоровье» → «Ремонт» → «История ремонта…».",
+                    );
+                    for line in lines {
+                        ui.add(egui::Label::new(line).wrap());
+                    }
+                }
+                (None, Some(error)) => {
+                    ui.colored_label(Color32::from_rgb(255, 190, 120), error);
+                }
+                (None, None) => {}
+            },
+        );
+        #[cfg(test)]
+        self.about.push((shown.header.rect, shown.section));
+        let _ = shown;
+    }
+
+    /// Owner 14.12: the repair queue lives in «Ремонт» (it was a window):
+    /// what it will do, start and stop, and the last run's result.
+    #[rustfmt::skip]
+    fn queue_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        asset: Option<&PreparedAsset>,
+        loading: bool,
+        actions: &mut Actions,
+    ) {
+        let ready = !loading && self.edit.busy.is_none();
+
+                    match &self.edit.queue {
+                        Some(q) if q.running => {
+                            ui.label(format!("Выполнено: {} · пропущено: {}",q.done.len(),q.skipped.len()));
+                            if let Some(current)=&q.current {ui.label(format!("Сейчас: {current}"));}
+                            actions.queue_stop|=ui.button("Остановить").hint("Текущий шаг отменяется; уже применённые ремонты остаются и отменяются через «Отменить правку».").clicked();
+                        }
+                        _ => {
+                            if let Some(q)=&self.edit.queue {
+                                ui.strong(format!("Итог: выполнено {}, пропущено {}",q.done.len(),q.skipped.len()));
+                                for step in &q.done {ui.label(format!("выполнено: {step}"));}
+                                for step in &q.skipped {ui.colored_label(Color32::from_rgb(255,190,120),format!("пропущено: {step}"));}
+                                if let Some(reason)=&q.stop {ui.colored_label(Color32::from_rgb(255,190,120),format!("Остановлена: {reason}"));}
+                                ui.separator();
+                            }
+                            let planned=asset.and_then(|a|a.diagnostics().as_ref().ok()).map(crate::queue::candidates).unwrap_or_default();
+                            if planned.is_empty() {
+                                ui.label("Ремонтируемых замечаний нет.");
+                            } else {
+                                ui.label("Первый проход (после каждого шага анализ повторяется и список пересчитывается):");
+                                for (mesh,kind) in planned.iter().take(12) {ui.label(crate::queue::step_name(*mesh,*kind));}
+                                if planned.len()>12 {ui.weak(format!("… и ещё {}",planned.len()-12));}
+                            }
+                            ui.weak("Каждый шаг — обычный проверенный ремонт и отдельная запись истории (Undo по шагам). Отказы пропускаются с причиной; регрессия или сбой останавливают очередь. Файл не сохраняется.");
+                            let start=ui.add_enabled(ready && !planned.is_empty(),egui::Button::new("Запустить очередь"));
+                            #[cfg(test)]
+                            {self.queue_start_rect=start.rect;}
+                            actions.queue_start|=start.clicked();
+                        }
+                    }
     }
 
     fn health_tab(
@@ -1643,27 +2013,86 @@ impl ViewerUi {
         let can_preview = !loading && self.edit.busy.is_none();
         let mut buttons = Vec::new();
         let preview = match self.health_page {
-            HealthPage::Analysis => crate::diagnostic_ui::analysis(
-                ui,
-                asset,
-                &self.icons,
-                &mut self.carousel,
-                can_preview,
-                &mut buttons,
-            ),
+            HealthPage::Analysis => {
+                self.parts.selected = asset.and_then(|a| {
+                    crate::diagnostic_ui::selected_parts(a.document(), &self.tree.all_selected())
+                });
+                let preview = crate::diagnostic_ui::analysis(
+                    ui,
+                    asset,
+                    &self.icons,
+                    &mut self.carousels,
+                    can_preview,
+                    &mut buttons,
+                    &mut actions.show_finding,
+                    self.scan.as_deref(),
+                    self.scanning,
+                    &mut actions.scan,
+                    &mut self.preview_anchor,
+                    &mut self.parts,
+                    &mut self.picture,
+                );
+                actions.save_picture |= std::mem::take(&mut self.picture.save);
+                // ADR-0078: the cards as files for a person or an agent.
+                let ready = asset.is_some_and(|a| {
+                    a.diagnostics()
+                        .as_ref()
+                        .is_ok_and(|r| r.matches(a.document()))
+                });
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    let response = ui
+                        .add_enabled(
+                            ready && !self.exporting && !loading,
+                            egui::Button::new("Экспорт карточек…"),
+                        )
+                        .hint("Все находки этой правки модели — файл .cards.jsonl (карточка ad.card/1 на строку: адрес в glTF, элементы, отпечаток) и рядом .cards.txt с их текстом. Модель не изменяется.");
+                    #[cfg(test)]
+                    {
+                        self.export_rect = response.rect;
+                    }
+                    if response.clicked() {
+                        actions.export_cards = true;
+                    }
+                    if self.exporting {
+                        ui.spinner();
+                    }
+                });
+                // ADR-0082: what is shown on the model, and a way back.
+                if let Some(info) = &self.focus_info {
+                    ui.add_space(4.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "На модели: {} · элементов {}{} · экземпляров {}",
+                            info.title,
+                            info.count,
+                            if info.fetched < info.count {
+                                format!(" (показано {})", info.fetched)
+                            } else {
+                                String::new()
+                            },
+                            info.instances
+                        ));
+                        if ui.small_button("Убрать").clicked() {
+                            actions.clear_focus = true;
+                        }
+                    });
+                }
+                preview
+            }
             HealthPage::Repair => {
-                let preview = crate::diagnostic_ui::repairs(ui, asset, can_preview, &mut buttons);
+                let preview = crate::diagnostic_ui::repairs(
+                    ui,
+                    asset,
+                    can_preview,
+                    &mut buttons,
+                    &mut self.preview_anchor,
+                );
                 ui.separator();
-                let queue = ui
-                    .add_enabled(!loading, egui::Button::new("Очередь ремонтов…"))
-                    .hint("Выполнить все доступные ремонты по очереди с проверкой после каждого шага.");
-                #[cfg(test)]
-                {
-                    self.queue_rect = queue.rect;
-                }
-                if queue.clicked() {
-                    self.show_queue = true;
-                }
+                // Owner 14.12: the queue right here, not in a window.
+                Self::heading(ui, "Очередь ремонтов");
+                self.queue_section(ui, asset, loading, actions);
+                ui.separator();
                 actions.history_open |= ui
                     .button("История ремонта…")
                     .hint("Прошлые ремонты и сохранения из всех запусков программы. Это не проверка текущей модели.")
@@ -1816,24 +2245,44 @@ impl ViewerUi {
                 "",
                 pastel::PEACH,
             );
-            ui.collapsing("Исходная локальная матрица", |ui| {
-                for r in 0..4 {
-                    ui.monospace(format!(
-                        "{:.3}  {:.3}  {:.3}  {:.3}",
-                        node.local[0][r], node.local[1][r], node.local[2][r], node.local[3][r]
-                    ));
-                }
-            });
+            crate::flyout::show(
+                ui,
+                "node_matrix",
+                "Исходная локальная матрица",
+                crate::flyout::Side::Left,
+                self.icons.image(Icon::ServiceLog, crate::flyout::MINI_ICON),
+                |ui| {
+                    for r in 0..4 {
+                        ui.monospace(format!(
+                            "{:.3}  {:.3}  {:.3}  {:.3}",
+                            node.local[0][r], node.local[1][r], node.local[2][r], node.local[3][r]
+                        ));
+                    }
+                },
+            );
         }
         // ADR-0077 (F5): what the file holds.
-        egui::CollapsingHeader::new("Состав файла glTF")
-            .default_open(true)
-            .show(ui, |ui| file_facts(ui, asset.document()));
-        ui.collapsing("Ограничения просмотра", |ui| {
-            for note in asset.document().notes() {
-                ui.weak(note);
-            }
-        });
+        // Owner 13.12: extra sections open beside the panel.
+        crate::flyout::show(
+            ui,
+            "file_facts",
+            "Состав файла glTF",
+            crate::flyout::Side::Left,
+            self.icons.image(Icon::ServiceLog, crate::flyout::MINI_ICON),
+            |ui| file_facts(ui, asset.document()),
+        );
+        crate::flyout::show(
+            ui,
+            "notes",
+            "Ограничения просмотра",
+            crate::flyout::Side::Left,
+            self.icons.image(Icon::ServiceLog, crate::flyout::MINI_ICON),
+            |ui| {
+                for note in asset.document().notes() {
+                    ui.weak(note);
+                }
+            },
+        );
         ui.add_space(16.);
         ui.separator();
         ui.weak("Металл и шероховатость: параметры × карты. Заполнение приблизительное. Свет окружения от панорамы (IBL) — в меню «Освещение» при показанном скайбоксе.");

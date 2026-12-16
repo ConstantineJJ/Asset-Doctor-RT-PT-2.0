@@ -13,11 +13,14 @@ macro_rules! eprintln {
 
 mod accent;
 mod camera;
+mod card_export;
 mod compare;
 mod crash;
 mod data_dir;
 mod diagnostic_ui;
 mod edits;
+mod finding_focus;
+mod flyout;
 mod gizmo_paint;
 mod helpers;
 mod hint;
@@ -31,6 +34,7 @@ mod lamp;
 mod log;
 mod measure;
 mod model_gizmo;
+mod model_info;
 mod native;
 mod picking;
 mod queue;
@@ -38,8 +42,10 @@ mod recovery;
 mod rig_playback;
 mod root_motion;
 mod saving;
+mod scan;
 mod skybox;
 mod skybox_library;
+mod snapshot;
 mod ui_model;
 mod updates;
 mod viewer_ui;
@@ -213,6 +219,10 @@ struct App {
     last_view: (u32, u32),
     /// ADR-0041 gizmo drag preview, kept until its placement edit finishes.
     model_preview: Option<model_gizmo::Delta>,
+    /// ADR-0082 (review A): the finding shown on the model.
+    focus: Option<finding_focus::Focus>,
+    /// ADR-0082 smoke: 0 off, 1 show the first finding, 2 shown, 3 logged.
+    smoke_focus: u8,
     model_pending: bool,
     /// Ring being turned (its knob follows the preview).
     model_turning: Option<usize>,
@@ -349,6 +359,29 @@ struct App {
     /// folder (None: not kept, e.g. smoke runs), the state last written,
     /// when the current unsaved state was first seen and the last attempt.
     autosaves: recovery::Autosaves,
+    /// ADR-0083: the scan shown in «Здоровье» (Fast from the report until a
+    /// deeper one is run), and the worker running a deeper one.
+    scan: Option<std::sync::Arc<scan::Scan>>,
+    scans: scan::Scans,
+    scan_running: Option<scan::Level>,
+    /// ADR-0083 smoke: 0 off, 1 start a Full scan, 2 waiting, 3 done.
+    smoke_scan: u8,
+    /// ADR-0078: the card export worker and whether it is running.
+    exports: card_export::Exports,
+    exporting: bool,
+    /// ADR-0078 smoke: 0 off, 1 export when the report is ready, 2 waiting,
+    /// 3 the first finding's picture is being drawn, 4 done.
+    smoke_cards: u8,
+    /// Plan step 4: pictures of findings drawn without a window, and the
+    /// one asked last (finding, revision, colour).
+    pictures: snapshot::Pictures,
+    picture_asked: Option<(scan::FindingKey, u64, [u8; 3])>,
+    /// The picture shown on the card back (kept for «Сохранить снимок…»).
+    picture_last: Option<snapshot::Picture>,
+    /// Plan step 4: records appended this run, and the model revision and
+    /// count the model's history in «Параметры» was read for.
+    history_appended: u64,
+    model_history_for: Option<(ad_document::DocumentTag, u64)>,
     autosave_folder: Option<PathBuf>,
     autosaved: Option<ad_document::DocumentStamp>,
     autosave_seen: Option<(ad_document::DocumentTag, Instant)>,
@@ -540,6 +573,8 @@ impl App {
                     || (self.smoke_gpu_fault.is_some() && !self.gpu_fault_preserved)
                     || (self.smoke_edit && !self.edit_smoke_done)
                     || (self.smoke_queue && !self.queue_smoke_done)
+                    || matches!(self.smoke_scan, 1 | 2)
+                    || matches!(self.smoke_cards, 1..=3)
                     || !matches!(self.smoke_guard, 0 | 3)
                     || mesh_frames < 15
                     || (pbr_required && pbr_frames < 15)
@@ -2918,6 +2953,7 @@ impl App {
                     left: rule.and_then(|k| report.map(|r| edits::findings_in_mesh(r, mesh, k))),
                     complete: report.is_some_and(|r| r.is_complete()),
                     revision: tag.revision,
+                    actor: history::Actor::Owner,
                 };
                 if let Some(q) = self.queue.as_mut().filter(|q| q.current.is_some()) {
                     q.completed();
@@ -3184,10 +3220,13 @@ impl App {
         };
         record.session = history.session;
         match history.append(&record) {
-            Ok(()) => eprintln!(
-                "history_append action={} rule={} ok=true",
-                record.action, record.rule
-            ),
+            Ok(()) => {
+                self.history_appended += 1;
+                eprintln!(
+                    "history_append action={} rule={} ok=true",
+                    record.action, record.rule
+                );
+            }
             Err(error) => {
                 eprintln!("history_append action={} ok=false", record.action);
                 self.ui.set_status(error, true);
@@ -3606,6 +3645,7 @@ impl App {
                     left: None,
                     complete: true,
                     revision: tag.revision,
+                    actor: history::Actor::Owner,
                 };
                 self.record_history(saved);
                 if outcome.replaced && self.overwrite_smoke == Some(3) {
@@ -4995,6 +5035,440 @@ impl App {
             .and_then(|p| self.camera.project(p, width, height));
         Some((points, now))
     }
+    /// ADR-0083: runs a scan at `level` in the background (Fast is the
+    /// report the program already has).
+    fn start_scan(&mut self, level: scan::Level) {
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        self.scan_running = Some(level);
+        self.scans.request(scan::ScanInput {
+            session: asset.session.clone(),
+            snapshot: asset.snapshot().clone(),
+            level,
+        });
+        eprintln!("scan_started level={}", level.number());
+        self.ui
+            .set_status(format!("Сканирование «{}»…", level.label()), false);
+    }
+    /// ADR-0078: asks where to write the cards of the open model.
+    fn choose_card_export(&mut self) {
+        let (Some(asset), Some(window)) = (self.current.as_ref(), self.window.as_ref()) else {
+            return;
+        };
+        if self.exporting {
+            return;
+        }
+        match card_export::choose_path(window, &card_export::suggested(asset.document().name())) {
+            Ok(Some(path)) => self.start_card_export(path),
+            Ok(None) => self.ui.set_status("Экспорт карточек отменён", false),
+            Err(error) => native::show_error(&error),
+        }
+    }
+    /// ADR-0078: writes the cards in the background.
+    fn start_card_export(&mut self, path: PathBuf) {
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        self.exporting = true;
+        self.exports.request(card_export::ExportInput {
+            session: asset.session.clone(),
+            path,
+            run: u64::from(std::process::id()),
+        });
+        eprintln!("cards_started");
+        self.ui.set_status("Экспорт карточек…", false);
+    }
+    /// ADR-0078: the export's result (and the smoke's start).
+    fn advance_card_export(&mut self) {
+        if let Some(done) = self.exports.poll()
+            && done.ticket == self.exports.ticket()
+        {
+            self.exporting = false;
+            match done.result {
+                Ok(exported) => {
+                    eprintln!(
+                        "cards_done cards={} ms={} jsonl={} text={}",
+                        exported.cards,
+                        exported.millis,
+                        exported.jsonl.display(),
+                        exported.text.display()
+                    );
+                    self.ui.set_status(
+                        format!(
+                            "Карточек записано: {} · {} и .txt рядом",
+                            exported.cards,
+                            exported.jsonl.display()
+                        ),
+                        false,
+                    );
+                    if self.smoke_cards == 2 {
+                        self.smoke_cards = 3;
+                        // Then the first finding's picture, the way an open
+                        // card back asks for it.
+                        self.ui.picture.want = self.current.as_ref().and_then(|a| {
+                            a.diagnostics()
+                                .as_ref()
+                                .ok()
+                                .and_then(|r| r.findings.first())
+                                .map(scan::FindingKey::of)
+                        });
+                        self.advance_picture();
+                        let lines = std::fs::read_to_string(&exported.jsonl)
+                            .map(|t| t.lines().count())
+                            .unwrap_or(0);
+                        let text = std::fs::metadata(&exported.text).map_or(0, |m| m.len());
+                        eprintln!(
+                            "cards_smoke cards={} lines={lines} text_bytes={text}",
+                            exported.cards
+                        );
+                        let _ = std::fs::remove_file(&exported.jsonl);
+                        let _ = std::fs::remove_file(&exported.text);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("cards_failed {}", error.message);
+                    self.ui
+                        .set_status(format!("Карточки не записаны: {}", error.message), true);
+                    if self.smoke_cards == 2 {
+                        self.smoke_cards = 4;
+                    }
+                }
+            }
+        }
+        if self.smoke_cards == 1
+            && self.current.as_ref().is_some_and(|a| {
+                a.diagnostics()
+                    .as_ref()
+                    .is_ok_and(|r| r.matches(a.document()))
+            })
+        {
+            self.smoke_cards = 2;
+            let path =
+                std::env::temp_dir().join(format!("ad-smoke-{}.cards.jsonl", std::process::id()));
+            self.start_card_export(path);
+        }
+        self.ui.exporting = self.exporting;
+    }
+    /// Plan step 4: the open model's own history for «Параметры», read again
+    /// after an edit or a new record.
+    fn refresh_model_history(&mut self) {
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        let key = (asset.document().tag(), self.history_appended);
+        if self.model_history_for == Some(key) {
+            return;
+        }
+        self.model_history_for = Some(key);
+        let name = asset.document().name();
+        self.ui.model_history = match self.history.as_ref() {
+            None => Err("История ремонта отключена в этом запуске".into()),
+            Some(history) => history.load().map(|(records, _)| {
+                records
+                    .iter()
+                    .rev()
+                    .filter(|r| r.model == name)
+                    .map(model_info::history_line)
+                    .collect()
+            }),
+        };
+    }
+    /// Plan step 4: writes the picture on the open card back as PNG.
+    fn save_picture(&mut self) {
+        let (Some(asset), Some(window), Some(picture)) = (
+            self.current.as_ref(),
+            self.window.as_ref(),
+            self.picture_last.as_ref(),
+        ) else {
+            return;
+        };
+        if picture.revision != asset.document().revision() {
+            self.ui
+                .set_status("Снимок устарел: модель изменилась", true);
+            return;
+        }
+        let name = asset.document().name();
+        let stem = name
+            .strip_suffix(".glb")
+            .or_else(|| name.strip_suffix(".GLB"))
+            .unwrap_or(name);
+        let rule = diagnostic_ui::card_code(picture.key.code);
+        let suggested = format!("{stem}-{rule}-AD{}.png", picture.key.mesh.0);
+        let path = match card_export::choose_save(
+            window,
+            &suggested,
+            "Снимок PNG (*.png)\0*.png\0\0",
+            "Сохранить снимок находки",
+            "png",
+        ) {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(error) => {
+                native::show_error(&error);
+                return;
+            }
+        };
+        let written = snapshot::png(&picture.shot)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| card_export::write(&path, bytes).map_err(|e| e.message));
+        match written {
+            Ok(()) => {
+                eprintln!("picture_saved {}", path.display());
+                self.ui
+                    .set_status(format!("Снимок записан: {}", path.display()), false);
+            }
+            Err(error) => self
+                .ui
+                .set_status(format!("Снимок не записан: {error}"), true),
+        }
+    }
+    /// Plan step 4: draws the picture an open card back asks for, in the
+    /// background, and hands the finished one to the UI.
+    fn advance_picture(&mut self) {
+        if let Some(done) = self.pictures.poll()
+            && done.ticket == self.pictures.ticket()
+        {
+            match done.result {
+                Ok(picture) => {
+                    eprintln!(
+                        "picture_done width={} height={} model={} highlighted={} ms={}",
+                        picture.shot.width,
+                        picture.shot.height,
+                        picture.shot.model,
+                        picture.shot.highlighted,
+                        picture.millis
+                    );
+                    if self.smoke_cards == 3 {
+                        self.smoke_cards = 4;
+                        eprintln!(
+                            "picture_smoke width={} height={} model={} highlighted={}",
+                            picture.shot.width,
+                            picture.shot.height,
+                            picture.shot.model,
+                            picture.shot.highlighted
+                        );
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [picture.shot.width as usize, picture.shot.height as usize],
+                        &picture.shot.rgba,
+                    );
+                    let texture = self.ui.context.load_texture(
+                        "card_picture",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.ui.picture.shown = Some((picture.key, picture.revision, texture));
+                    self.picture_last = Some(picture);
+                }
+                Err(error) => {
+                    eprintln!("picture_failed {}", error.message);
+                    if self.smoke_cards == 3 {
+                        self.smoke_cards = 4;
+                    }
+                }
+            }
+        }
+        let Some(key) = self.ui.picture.want else {
+            return;
+        };
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        let revision = asset.document().revision();
+        let color = self.ui.focus_color;
+        if self.picture_asked == Some((key, revision, color)) {
+            return;
+        }
+        let finding = match asset.diagnostics() {
+            Ok(report) if report.matches(asset.document()) => {
+                key.find(report).map(|(_, f)| f.clone())
+            }
+            _ => None,
+        };
+        let Some(finding) = finding else {
+            return;
+        };
+        self.picture_asked = Some((key, revision, color));
+        self.pictures.request(snapshot::PictureInput {
+            session: asset.session.clone(),
+            scene: asset.snapshot().clone(),
+            finding,
+            key,
+            color,
+        });
+    }
+    /// ADR-0083: the current model's scan — a finished deeper scan of this
+    /// revision, else Fast from its report; a stale running scan is dropped.
+    fn advance_scan(&mut self) {
+        if let Some(done) = self.scans.poll()
+            && done.ticket == self.scans.ticket()
+        {
+            let level = self.scan_running.take();
+            match done.result {
+                Ok(scan) => {
+                    let fresh = self.current.as_ref().is_some_and(|a| {
+                        a.document().id() == scan.document
+                            && a.document().revision() == scan.revision
+                    });
+                    eprintln!(
+                        "scan_done level={} cards={} ms={} fresh={fresh}",
+                        scan.level.number(),
+                        scan.cards.len(),
+                        scan.millis
+                    );
+                    if fresh {
+                        self.ui.set_status(
+                            format!(
+                                "Сканирование «{}» готово: карточек {} · {}",
+                                scan.level.label(),
+                                scan.cards.len(),
+                                scan.took()
+                            ),
+                            false,
+                        );
+                        if self.smoke_scan == 2 {
+                            self.smoke_scan = 3;
+                            let [top, middle, bottom] = scan::ribbons(&scan);
+                            eprintln!(
+                                "scan_smoke level={} top={} middle={} bottom={} not_run={} check={}",
+                                scan.level.number(),
+                                top.len(),
+                                middle.len(),
+                                bottom.len(),
+                                scan.cards
+                                    .iter()
+                                    .filter(|c| c.code == "НЕ ВЫПОЛНЕНО")
+                                    .count(),
+                                scan.cards
+                                    .iter()
+                                    .find(|c| c.code == "СВЕРКА")
+                                    .map_or("-", |c| c.headline.as_str())
+                            );
+                        }
+                        self.scan = Some(std::sync::Arc::new(scan));
+                    }
+                }
+                Err(error) => {
+                    eprintln!("scan_failed level={level:?} {}", error.message);
+                    self.ui.set_status(
+                        format!("Сканирование не завершено: {}", error.message),
+                        true,
+                    );
+                }
+            }
+        }
+        if self.smoke_scan == 1
+            && self.current.as_ref().is_some_and(|a| {
+                a.diagnostics()
+                    .as_ref()
+                    .is_ok_and(|r| r.matches(a.document()))
+            })
+        {
+            self.smoke_scan = 2;
+            self.start_scan(scan::Level::Full);
+        }
+        match self.current.as_ref() {
+            Some(asset) => {
+                let (id, revision) = (asset.document().id(), asset.document().revision());
+                if self
+                    .scan
+                    .as_ref()
+                    .is_none_or(|s| (s.document, s.revision) != (id, revision))
+                {
+                    self.scan = match asset.diagnostics() {
+                        Ok(report) if report.matches(asset.document()) => {
+                            Some(std::sync::Arc::new(scan::fast(asset.document(), report)))
+                        }
+                        _ => None,
+                    };
+                }
+            }
+            None => self.scan = None,
+        }
+        self.ui.scan = self.scan.clone();
+        self.ui.scanning = self.scan_running;
+    }
+    /// ADR-0082 (review A): every element of a finding on the model; the
+    /// camera only turns to it.
+    fn show_finding(&mut self, key: scan::FindingKey) {
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        let finding = match asset.diagnostics() {
+            Ok(report) if report.matches(asset.document()) => key.find(report).map(|(_, f)| f),
+            _ => None,
+        };
+        let Some(finding) = finding else {
+            self.ui
+                .set_status("Анализ обновляется; покажите находку ещё раз", true);
+            return;
+        };
+        let started = Instant::now();
+        match finding_focus::build(asset, finding, &ad_document::Cancellation::default()) {
+            Ok(focus) => {
+                // Owner 13.12: the camera keeps its place and distance; it
+                // only turns so the finding faces it.
+                if let Some(b) = focus.bounds {
+                    self.camera
+                        .face(std::array::from_fn(|i| (b.min[i] + b.max[i]) * 0.5));
+                }
+                eprintln!(
+                    "finding_focus code={} mesh={} count={} fetched={} drawn={} instances={} ms={}",
+                    &focus.title[..4],
+                    focus.mesh.0,
+                    focus.count,
+                    focus.fetched,
+                    focus.drawn,
+                    focus.instances,
+                    started.elapsed().as_millis()
+                );
+                self.ui.set_status(
+                    format!("На модели: {} · элементов {}", focus.title, focus.count),
+                    false,
+                );
+                self.focus = Some(focus);
+            }
+            Err(error) => {
+                self.focus = None;
+                self.ui.set_status(error.message, true);
+            }
+        }
+    }
+    /// ADR-0082: the shown finding projected on the viewport (Basic only);
+    /// dropped once the model changes.
+    fn focus_overlay(&mut self, width: u32, height: u32) {
+        if self
+            .focus
+            .as_ref()
+            .is_some_and(|f| self.current.as_ref().is_none_or(|a| !f.matches(a)))
+        {
+            self.focus = None;
+            eprintln!("finding_focus dropped (model changed)");
+        }
+        self.ui.focus_info = self.focus.as_ref().map(|f| viewer_ui::FocusInfo {
+            title: f.title.clone(),
+            count: f.count,
+            fetched: f.fetched,
+            instances: f.instances,
+        });
+        self.ui.focus_uv = match self.focus.as_ref() {
+            Some(f) if self.ui.mode() == viewer_ui::Mode::Basic => {
+                let segments = f
+                    .segments
+                    .iter()
+                    .filter_map(|[a, b]| self.camera.project_segment(*a, *b, width, height))
+                    .collect();
+                let points = f
+                    .points
+                    .iter()
+                    .filter_map(|p| self.camera.project(*p, width, height))
+                    .collect();
+                Some((segments, points))
+            }
+            _ => None,
+        };
+    }
     /// RIG-05: current and suggested joint positions in the viewport (and
     /// whether each is selected), for fresh results in the Rigging tab.
     #[allow(clippy::type_complexity)]
@@ -5720,6 +6194,40 @@ impl App {
         self.ui.joint_gizmo = self.joint_gizmo(view_w, view_h);
         self.ui.root_path_uv = self.root_path_overlay(view_w, view_h);
         self.ui.fit_uv = self.fit_overlay(view_w, view_h);
+        if self.smoke_focus == 1
+            && self.current.as_ref().is_some_and(|a| {
+                a.diagnostics()
+                    .as_ref()
+                    .is_ok_and(|r| r.matches(a.document()) && !r.findings.is_empty())
+            })
+        {
+            self.smoke_focus = 2;
+            let first = self.current.as_ref().and_then(|a| {
+                a.diagnostics()
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.findings.first())
+                    .map(scan::FindingKey::of)
+            });
+            if let Some(key) = first {
+                self.show_finding(key);
+            }
+        }
+        self.focus_overlay(view_w, view_h);
+        if self.smoke_focus == 2 {
+            self.smoke_focus = 3;
+            let (segments, points) = self
+                .ui
+                .focus_uv
+                .as_ref()
+                .map_or((0, 0), |(s, p)| (s.len(), p.len()));
+            let on_screen = self.ui.focus_uv.as_ref().is_some_and(|(s, p)| {
+                let inside =
+                    |q: &[f32; 2]| (0.0..=1.0).contains(&q[0]) && (0.0..=1.0).contains(&q[1]);
+                s.iter().any(|(a, b)| inside(a) || inside(b)) || p.iter().any(inside)
+            });
+            eprintln!("focus_smoke segments={segments} points={points} on_screen={on_screen}");
+        }
         // ADR-0041 model gizmo at the (previewed) bottom centre.
         // The gizmo follows the selection (owner 2026-11-25): objects
         // selected -> object gizmo on them; nothing selected -> the model.
@@ -5877,8 +6385,17 @@ impl App {
         };
         // The far plane reaches every model and the floor, also when the
         // camera is focused on one of them (owner 2026-11-29: the cut line).
+        // Owner 13.12 («невидимая стена»): in Basic too — after the camera
+        // framed a small part (a finding, an object) the far plane followed
+        // that part and cut the rest of the model, its floor and shadows.
+        let scene_bounds = compare_bounds.or_else(|| {
+            self.current
+                .as_ref()
+                .filter(|_| self.parked.is_none())
+                .map(|asset| asset.snapshot().bounds)
+        });
         self.camera
-            .reach_bounds(compare_bounds.filter(|_| !viewports_on));
+            .reach_bounds(scene_bounds.filter(|_| !viewports_on));
         let renderer = self.renderer.as_mut().expect("Drawable renderer checked");
         renderer.set_outline(outline);
         let (width, height) = frame.scene.map_or((1, 1), |r| (r.width, r.height));
@@ -6322,6 +6839,21 @@ impl App {
         if let Some((mesh, kind)) = actions.preview {
             self.request_edit(EditKind::from_repair(mesh, kind));
         }
+        if let Some(key) = actions.show_finding {
+            self.show_finding(key);
+        }
+        if let Some(level) = actions.scan {
+            self.start_scan(level);
+        }
+        if actions.save_picture {
+            self.save_picture();
+        }
+        if actions.export_cards {
+            self.choose_card_export();
+        }
+        if actions.clear_focus && self.focus.take().is_some() {
+            eprintln!("finding_focus cleared");
+        }
         if actions.discard_preview && self.pending_preview.take().is_some() {
             self.ui
                 .set_status("Предпросмотр закрыт; модель не изменена", false);
@@ -6418,6 +6950,12 @@ impl App {
             return Ok(());
         }
         self.poll_import()?;
+        // ADR-0083: before any early return, so a finished scan is taken
+        // also while an import or an edit runs.
+        self.advance_scan();
+        self.advance_card_export();
+        self.advance_picture();
+        self.refresh_model_history();
         // ADR-0075: clips play only in the Animation mode (Compare keeps
         // its own clip controls, ADR-0068).
         self.playback.rest_only = matches!(
@@ -6714,6 +7252,8 @@ impl App {
                         && frames >= *before + 5
                         && !self.smoke_crash
                         && self.restored_from.is_none()
+                        && !matches!(self.smoke_scan, 1 | 2)
+                        && !matches!(self.smoke_cards, 1..=3)
                         && self.recovering.is_none() =>
                 {
                     native::request_close(window)?;
@@ -7182,6 +7722,9 @@ fn run() -> GpuResult<()> {
     let mut smoke_morph = false;
     let mut smoke_modes = false;
     let mut smoke_move = None;
+    let mut smoke_focus = false;
+    let mut smoke_scan = false;
+    let mut smoke_cards = false;
     let mut smoke_crash = false;
     let mut smoke_recover = false;
     let mut vsync_arg = None;
@@ -7365,6 +7908,9 @@ fn run() -> GpuResult<()> {
             "--smoke-edit" => smoke_edit = true,
             "--smoke-morph" => smoke_morph = true,
             "--smoke-modes" => smoke_modes = true,
+            "--smoke-focus" => smoke_focus = true,
+            "--smoke-scan" => smoke_scan = true,
+            "--smoke-cards" => smoke_cards = true,
             "--smoke-move-to" => {
                 let value = args.next().ok_or("--smoke-move-to needs X,Y")?;
                 let (x, y) = value.split_once(',').ok_or("--smoke-move-to needs X,Y")?;
@@ -7785,6 +8331,18 @@ fn run() -> GpuResult<()> {
         smoke_crash,
         session,
         autosaves: recovery::new_autosaves(),
+        scan: None,
+        scans: scan::new_scans(),
+        scan_running: None,
+        smoke_scan: u8::from(smoke_scan),
+        exports: card_export::new_exports(),
+        exporting: false,
+        smoke_cards: u8::from(smoke_cards),
+        pictures: snapshot::new_pictures(),
+        picture_asked: None,
+        picture_last: None,
+        history_appended: 0,
+        model_history_for: None,
         autosave_folder,
         autosaved: None,
         autosave_seen: None,
@@ -7815,6 +8373,8 @@ fn run() -> GpuResult<()> {
         pending_skybox_folder: false,
         last_view: (1, 1),
         model_preview: None,
+        focus: None,
+        smoke_focus: u8::from(smoke_focus),
         model_pending: false,
         model_turning: None,
         smoke_place,

@@ -340,7 +340,9 @@ impl AssetDocument {
         };
         // ADR-0070 3b: influences and every target delta, gathered by the
         // same rank; merged source pairs accumulate (RIG-06 checks them).
-        let deform = if influences.is_some() || morph.is_some() {
+        // ADR-0081 (А4): a merge on any primitive keeps its pairs too, so a
+        // kept vertex can name every file vertex it stands for.
+        let deform = if influences.is_some() || morph.is_some() || targets.is_some() {
             let influences = match influences {
                 Some(values) => {
                     let mut out = Vec::new();
