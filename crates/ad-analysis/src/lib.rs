@@ -60,7 +60,7 @@ pub enum Element {
     Triangle,
 }
 /// Edge evidence uses vertex pairs and cannot be confused with scalar offsets.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Samples {
     Indices {
         element: Element,
@@ -83,7 +83,7 @@ pub struct ComponentSample {
     pub vertices: u32,
     pub triangles: u32,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
     pub code: Code,
     pub severity: Severity,

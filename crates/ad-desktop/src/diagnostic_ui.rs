@@ -16,6 +16,126 @@ pub struct PreviewAnchor {
     pub accent: Option<Color32>,
 }
 
+/// Owner 14.12: the findings of every part, or only of the parts selected
+/// in Work-Tree or on the model.
+#[cfg_attr(not(test), derive(Default))]
+pub struct PartFilter {
+    /// The «Выбранная деталь» switch (kept while nothing is selected).
+    pub on: bool,
+    /// The selection this frame: its name and the primitives its nodes and
+    /// their descendants draw; None when nothing is selected.
+    pub selected: Option<(String, std::collections::BTreeSet<usize>)>,
+    #[cfg(test)]
+    pub all_rect: egui::Rect,
+    #[cfg(test)]
+    pub selected_rect: egui::Rect,
+}
+#[cfg(test)]
+impl Default for PartFilter {
+    fn default() -> Self {
+        Self {
+            on: false,
+            selected: None,
+            all_rect: egui::Rect::NOTHING,
+            selected_rect: egui::Rect::NOTHING,
+        }
+    }
+}
+impl PartFilter {
+    /// The primitives the cards are limited to, when the filter is on.
+    pub fn active(&self) -> Option<&std::collections::BTreeSet<usize>> {
+        self.selected
+            .as_ref()
+            .filter(|_| self.on)
+            .map(|(_, set)| set)
+    }
+}
+
+/// The name and the primitives of the selected nodes, their descendants
+/// included (a selected group stands for its parts).
+pub fn selected_parts(
+    document: &ad_document::AssetDocument,
+    nodes: &[ad_document::NodeId],
+) -> Option<(String, std::collections::BTreeSet<usize>)> {
+    let all = document.nodes();
+    let first = nodes.iter().rev().find(|n| n.0 < all.len())?;
+    let mut meshes = std::collections::BTreeSet::new();
+    let mut seen = vec![false; all.len()];
+    let mut pending: Vec<usize> = nodes.iter().map(|n| n.0).collect();
+    while let Some(id) = pending.pop() {
+        if id >= all.len() || std::mem::replace(&mut seen[id], true) {
+            continue;
+        }
+        meshes.extend(all[id].meshes.iter().map(|m| m.0));
+        pending.extend(all[id].children.iter().map(|c| c.0));
+    }
+    let name = &all[first.0].name;
+    let name: String = if name.is_empty() {
+        format!("узел #{}", first.0)
+    } else {
+        name.chars().filter(|c| !c.is_control()).take(40).collect()
+    };
+    let more = nodes.len().saturating_sub(1);
+    Some((
+        if more > 0 {
+            format!("{name} и ещё {more}")
+        } else {
+            name
+        },
+        meshes,
+    ))
+}
+
+/// «Находки: [все детали] [выбранная деталь]».
+fn part_switch(ui: &mut egui::Ui, icons: &crate::icons::Icons, parts: &mut PartFilter) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Находки:");
+        let active = parts.active().is_some();
+        let icon = |ui: &mut egui::Ui, icon, on: bool, enabled: bool, text: &str| match icons
+            .image(icon, 24.)
+        {
+            Some(image) => ui.add_enabled(enabled, egui::Button::image(image).selected(on)),
+            None => ui.add_enabled(enabled, egui::Button::selectable(on, text)),
+        };
+        let all = icon(ui, crate::icons::Icon::AllParts, !active, true, "Все")
+            .hint("Находки всех деталей модели");
+        let selected = icon(
+            ui,
+            crate::icons::Icon::SelectedPart,
+            active,
+            parts.selected.is_some(),
+            "Выбранная",
+        )
+        .hint(if parts.selected.is_some() {
+            "Только находки выбранной детали (вложенные детали тоже). Системные карточки и итог остаются."
+        } else {
+            "Выберите деталь в Work-Tree или кликом по модели — тогда здесь останутся только её находки."
+        });
+        #[cfg(test)]
+        {
+            parts.all_rect = all.rect;
+            parts.selected_rect = selected.rect;
+        }
+        if all.clicked() {
+            parts.on = false;
+        }
+        if selected.clicked() {
+            parts.on = true;
+        }
+        match (&parts.selected, active) {
+            (Some((name, _)), true) => {
+                ui.strong(name);
+            }
+            (None, _) if parts.on => {
+                ui.weak("выберите деталь");
+            }
+            _ => {
+                ui.weak("все детали");
+            }
+        }
+    });
+}
+
 /// Which card's back is out (one at a time across the ribbons).
 fn back_owner() -> egui::Id {
     egui::Id::new("card_back_owner")
@@ -154,6 +274,11 @@ pub fn card(finding: &ad_analysis::Finding) -> Card {
     }
 }
 
+/// The rule's code («G006») for file names and logs.
+pub fn card_code(code: ad_analysis::Code) -> String {
+    format!("G{:03}", code as usize + 1)
+}
+
 /// `n` with the Russian noun form for it: `[one, few, many]`
 /// («1 ребро», «3 ребра», «11 рёбер»).
 pub fn plural(n: usize, forms: [&str; 3]) -> String {
@@ -215,6 +340,9 @@ pub struct Carousel {
     pub back_rect: egui::Rect,
     #[cfg(test)]
     pub back_section: Option<egui::Rect>,
+    /// Cards in the ribbon last frame (after the part filter).
+    #[cfg(test)]
+    pub count: usize,
 }
 impl Default for Carousel {
     fn default() -> Self {
@@ -240,6 +368,8 @@ impl Default for Carousel {
             back_rect: egui::Rect::NOTHING,
             #[cfg(test)]
             back_section: None,
+            #[cfg(test)]
+            count: 0,
         }
     }
 }
@@ -296,6 +426,8 @@ pub fn analysis(
     scanning: Option<crate::scan::Level>,
     scan_request: &mut Option<crate::scan::Level>,
     anchor: &mut Option<PreviewAnchor>,
+    parts: &mut PartFilter,
+    picture: &mut crate::snapshot::CardPicture,
 ) -> Option<PreviewRequest> {
     let mut preview = None;
     ui.weak("Исходные примитивы, включая неактивные; каждый проверен один раз. Экземпляры и преобразования просмотра не учитываются. Ремонт не выполняется.");
@@ -358,21 +490,54 @@ pub fn analysis(
                 ui.weak("Карточки готовятся…");
                 return preview;
             };
-            let [top, middle, bottom] = crate::scan::ribbons(scan);
-            for (i, (title, cards)) in [
-                ("Глубокие и полные", top),
-                ("Быстрые и баланс", middle),
-                ("Система", bottom),
+            part_switch(ui, icons, parts);
+            // Owner 14.12: only the selected part's findings; cards about
+            // the whole scan stay.
+            let only = parts.active();
+            let key = only.map(|set| set.iter().copied().collect::<Vec<_>>());
+            let key_id = egui::Id::new("card_part_filter");
+            if ui.ctx().data(|d| d.get_temp::<Option<Vec<usize>>>(key_id)) != Some(key.clone()) {
+                for carousel in carousels.iter_mut() {
+                    carousel.index = 0;
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(key_id, key));
+            }
+            let ribbons = crate::scan::ribbons(scan);
+            for (i, (title, all)) in [
+                ("Глубокие и полные", &ribbons[0]),
+                ("Быстрые и баланс", &ribbons[1]),
+                ("Система", &ribbons[2]),
             ]
             .into_iter()
             .enumerate()
             {
+                let cards: Vec<&crate::scan::ScanCard> = all
+                    .iter()
+                    .copied()
+                    .filter(|c| match (only, c.finding) {
+                        (Some(set), Some(key)) => set.contains(&key.mesh.0),
+                        _ => true,
+                    })
+                    .collect();
                 let carousel = &mut carousels[i];
                 ui.push_id(("ribbon", i), |ui| {
                     ui.add_space(6.);
-                    ui.strong(title);
+                    let findings = |cards: &[&crate::scan::ScanCard]| {
+                        cards.iter().filter(|c| c.finding.is_some()).count()
+                    };
+                    let (kept, total) = (findings(&cards), findings(all));
+                    if only.is_some() && total > 0 {
+                        ui.horizontal(|ui| {
+                            ui.strong(title);
+                            ui.weak(format!("· находок детали {kept} из {total}"));
+                        });
+                    } else {
+                        ui.strong(title);
+                    }
                     if cards.is_empty() {
-                        if i == 1 && !report.findings.is_empty() {
+                        if only.is_some() && !all.is_empty() {
+                            ui.weak("В выбранной детали находок нет.");
+                        } else if i == 1 && !report.findings.is_empty() {
                             // Owner 14.12: after a deeper scan the findings
                             // were checked again and moved up.
                             ui.weak("Все находки перепроверены глубже — они в верхней ленте.");
@@ -409,6 +574,7 @@ pub fn analysis(
                         buttons,
                         show,
                         anchor,
+                        picture,
                     ) {
                         preview = Some(request);
                     }
@@ -448,9 +614,14 @@ fn ribbon(
     buttons: &mut PreviewButtons,
     show: &mut Option<crate::scan::FindingKey>,
     anchor: &mut Option<PreviewAnchor>,
+    picture: &mut crate::snapshot::CardPicture,
 ) -> Option<PreviewRequest> {
     let mut preview = None;
     let count = cards.len();
+    #[cfg(test)]
+    {
+        carousel.count = count;
+    }
     // The panel's edge, where the card's back slides out.
     let edge = ui.max_rect().left();
     carousel.index = carousel.index.min(count - 1);
@@ -696,6 +867,38 @@ fn ribbon(
                 }
             });
             ui.weak(shown_card.level.hint());
+            // Plan step 4: the finding on the model, drawn without a window.
+            if let Some(key) = shown_card.finding {
+                picture.want = Some(key);
+                ui.add_space(4.);
+                let size = egui::vec2(
+                    crate::snapshot::WIDTH as f32,
+                    crate::snapshot::HEIGHT as f32,
+                ) * (ui.available_width().min(crate::snapshot::WIDTH as f32)
+                    / crate::snapshot::WIDTH as f32);
+                match &picture.shown {
+                    Some((shown, revision, texture))
+                        if *shown == key && *revision == document.revision() =>
+                    {
+                        ui.add(egui::Image::new(texture).fit_to_exact_size(size))
+                            .hint("Снимок без окна: деталь, элементы находки поверх в цвете подсветки; то, что закрывало находку, срезано.");
+                        let save = ui
+                            .button("Сохранить снимок…")
+                            .hint("Записать этот снимок в файл PNG. Модель не изменяется.");
+                        #[cfg(test)]
+                        {
+                            picture.save_rect = Some(save.rect);
+                        }
+                        picture.save |= save.clicked();
+                    }
+                    _ => {
+                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(rect, 4., ui.visuals().extreme_bg_color);
+                        ui.put(rect, egui::Spinner::new());
+                    }
+                }
+            }
             ui.add_space(4.);
             for line in &shown_card.back {
                 ui.add(egui::Label::new(line).wrap());

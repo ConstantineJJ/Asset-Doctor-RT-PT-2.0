@@ -244,6 +244,8 @@ pub struct Actions {
     pub scan: Option<crate::scan::Level>,
     /// ADR-0078: export the cards of the open model.
     pub export_cards: bool,
+    /// Plan step 4: save the open card's picture as PNG.
+    pub save_picture: bool,
     /// ADR-0082: stop showing it.
     pub clear_focus: bool,
     pub apply: bool,
@@ -735,6 +737,20 @@ pub struct ViewerUi {
     health_page: HealthPage,
     /// ADR-0083: the three card ribbons (Deep/Full, Fast/Balanced, System).
     carousels: [crate::diagnostic_ui::Carousel; 3],
+    /// Owner 14.12: findings of every part or of the selected one.
+    parts: crate::diagnostic_ui::PartFilter,
+    /// Plan step 4: the picture on an open card's back.
+    pub picture: crate::snapshot::CardPicture,
+    /// Plan step 4 («Параметры» о модели): the open model's materials
+    /// (read once per revision) and its history lines, newest first (filled
+    /// by the application; Err when the history cannot be read).
+    materials: Option<(ad_document::DocumentTag, Vec<crate::model_info::Material>)>,
+    pub model_history: Result<Vec<String>, String>,
+    /// «Материалы PBR» and «История модели»: headers and open sections.
+    #[cfg(test)]
+    about: Vec<(egui::Rect, Option<egui::Rect>)>,
+    #[cfg(test)]
+    verdict: String,
     /// ADR-0083: the current scan's cards, and the level running now.
     pub scan: Option<std::sync::Arc<crate::scan::Scan>>,
     pub scanning: Option<crate::scan::Level>,
@@ -970,6 +986,14 @@ impl Default for ViewerUi {
             playback: crate::rig_playback::Controls::default(),
             health_page: HealthPage::Analysis,
             carousels: Default::default(),
+            parts: Default::default(),
+            picture: Default::default(),
+            materials: None,
+            model_history: Ok(Vec::new()),
+            #[cfg(test)]
+            about: Vec::new(),
+            #[cfg(test)]
+            verdict: String::new(),
             scan: None,
             scanning: None,
             exporting: false,
@@ -2276,6 +2300,7 @@ impl ViewerUi {
         let context = self.context.clone();
         self.pointer_on_gizmo = false;
         self.side_edge = None;
+        self.picture.want = None;
         // Tab is the outline switch and Space plays / pauses the animation:
         // egui must not use them to move focus or press a focused button,
         // except inside a text field.
@@ -3771,6 +3796,157 @@ FORMAT=32-bit_rle_rgbe
         let go = ui.carousels[1].go_rect;
         click(&mut ui, Some(&asset), go, size);
         assert_eq!(ui.carousels[1].index, 1);
+    }
+    /// Plan step 4 (owner 30.11): «Параметры» in Basic tells about the open
+    /// model — the conclusion right there, the PBR materials and the
+    /// model's history beside the panel.
+    #[test]
+    fn the_parameters_tell_about_the_model() {
+        let asset = fixture("Geometry_Findings.glb");
+        let mut ui = ViewerUi {
+            tab: Tab::Params,
+            model_history: Ok(vec!["14.12.2026 06:00 · ремонт G002 · владелец".into()]),
+            ..Default::default()
+        };
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        assert!(ui.verdict.starts_with("Замечаний "), "{}", ui.verdict);
+        assert_eq!(ui.about.len(), 2, "materials and history");
+        let count = ui.materials.as_ref().unwrap().1.len();
+        assert!(count > 0);
+        for k in 0..2 {
+            let header = ui.about[k].0;
+            assert!(header.is_positive() && ui.about[k].1.is_none());
+            click(&mut ui, Some(&asset), header, size);
+            warm(&mut ui, Some(&asset), size);
+            let section = ui.about[k].1.expect("opens beside the panel");
+            assert!(section.right() <= ui.side_edge.unwrap(), "{section:?}");
+            click(&mut ui, Some(&asset), header, size);
+            warm(&mut ui, Some(&asset), size);
+        }
+    }
+    /// Plan step 4: an open card back asks for its finding's picture; once
+    /// drawn it shows there with «Сохранить снимок…».
+    #[test]
+    fn an_open_card_back_shows_its_picture() {
+        let asset = fixture("Geometry_Findings.glb");
+        let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        assert!(
+            ui.picture.want.is_none(),
+            "nothing asked while the back is closed"
+        );
+        let turn = ui.carousels[1].back_rect;
+        let mut hover = raw(size.0, size.1);
+        hover.events = vec![egui::Event::PointerMoved(turn.center())];
+        let (out, _, _) = ui.layout(hover, Some(&asset), false);
+        out.drop_without_applying_deltas();
+        click(&mut ui, Some(&asset), turn, size);
+        warm(&mut ui, Some(&asset), size);
+        let report = asset.diagnostics().as_ref().unwrap();
+        let first = crate::scan::ribbons(ui.scan.as_ref().unwrap())[1][0]
+            .finding
+            .unwrap();
+        assert_eq!(ui.picture.want, Some(first));
+        assert!(ui.picture.save_rect.is_none(), "no picture yet");
+        // The picture the worker draws.
+        let finding = first.find(report).unwrap().1;
+        let focus = crate::finding_focus::build(&asset, finding, &Default::default()).unwrap();
+        let shot = crate::snapshot::render(
+            asset.snapshot(),
+            &focus,
+            ui.focus_color,
+            crate::snapshot::WIDTH,
+            crate::snapshot::HEIGHT,
+            &Default::default(),
+        )
+        .unwrap();
+        let texture = ui.context.load_texture(
+            "card_picture",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [shot.width as usize, shot.height as usize],
+                &shot.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+        ui.picture.shown = Some((first, asset.document().revision(), texture));
+        warm(&mut ui, Some(&asset), size);
+        let save = ui.picture.save_rect.expect("the picture and its button");
+        let back = ui.carousels[1].back_section.unwrap();
+        assert!(back.contains_rect(save), "{save:?} {back:?}");
+        let mut hover = raw(size.0, size.1);
+        hover.events = vec![egui::Event::PointerMoved(save.center())];
+        let (out, _, _) = ui.layout(hover, Some(&asset), false);
+        out.drop_without_applying_deltas();
+        assert!(click(&mut ui, Some(&asset), save, size).save_picture);
+    }
+    /// Owner 14.12: with a part selected, «Выбранная деталь» keeps only
+    /// its findings in the ribbons; «Все детали» brings the rest back. With
+    /// nothing selected the switch is off.
+    #[test]
+    fn the_cards_can_be_limited_to_the_selected_part() {
+        let asset = fixture("Geometry_Findings.glb");
+        let report = asset.diagnostics().as_ref().unwrap();
+        let meshes: std::collections::BTreeSet<usize> =
+            report.findings.iter().map(|f| f.mesh.0).collect();
+        assert!(meshes.len() >= 2, "findings on several parts: {meshes:?}");
+        let mesh = *meshes.first().unwrap();
+        let node = asset
+            .document()
+            .nodes()
+            .iter()
+            .position(|n| n.meshes.iter().any(|m| m.0 == mesh))
+            .expect("a node draws the part");
+        let mut ui = ViewerUi::default();
+        with_scan(&mut ui, &asset);
+        let size = (1300., 1000.);
+        warm(&mut ui, Some(&asset), size);
+        let shown = |ui: &ViewerUi| -> Vec<usize> {
+            crate::scan::ribbons(ui.scan.as_ref().unwrap())[1]
+                .iter()
+                .filter_map(|c| c.finding)
+                .filter(|k| ui.parts.active().is_none_or(|set| set.contains(&k.mesh.0)))
+                .map(|k| k.mesh.0)
+                .collect()
+        };
+        assert!(ui.parts.selected.is_none());
+        let rect = ui.parts.selected_rect;
+        click(&mut ui, Some(&asset), rect, size);
+        assert!(ui.parts.active().is_none(), "nothing selected: no filter");
+        ui.tree.select_only(Some(ad_document::NodeId(node)));
+        warm(&mut ui, Some(&asset), size);
+        let rect = ui.parts.selected_rect;
+        click(&mut ui, Some(&asset), rect, size);
+        warm(&mut ui, Some(&asset), size);
+        let only = shown(&ui);
+        assert!(
+            !only.is_empty() && only.iter().all(|m| *m == mesh),
+            "{only:?}"
+        );
+        assert!(only.len() < report.findings.len());
+        let on_part = report.findings.iter().filter(|f| f.mesh.0 == mesh).count();
+        assert_eq!(
+            ui.carousels[1].count, on_part,
+            "the ribbon shows the part's cards"
+        );
+        // The ribbon turns through the part's cards only.
+        let card = ui
+            .scan
+            .as_ref()
+            .unwrap()
+            .cards
+            .iter()
+            .position(|c| c.finding.is_some_and(|k| k.mesh.0 == mesh));
+        assert!(card.is_some());
+        assert_eq!(ui.carousels[1].index, 0);
+        let rect = ui.parts.all_rect;
+        click(&mut ui, Some(&asset), rect, size);
+        warm(&mut ui, Some(&asset), size);
+        assert!(ui.parts.active().is_none());
+        assert_eq!(shown(&ui).len(), report.findings.len());
+        assert_eq!(ui.carousels[1].count, report.findings.len());
     }
     /// Owner 14.12: «i» at the bottom left of a card turns it over — the
     /// back slides out left of the panel at the card's height; another click

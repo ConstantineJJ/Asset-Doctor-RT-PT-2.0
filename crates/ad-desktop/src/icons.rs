@@ -74,9 +74,14 @@ pub enum Icon {
     /// Owner 14.12: the mini icon of «Объём проверок» (service_log.png from
     /// the Crimson_Minimal_Neon set).
     ServiceLog,
+    /// Owner 14.12: findings of every part / of the selected part only
+    /// (diagnose_all_parts.png, diagnose_selected_part.png from the
+    /// Crimson_Minimal_Style set).
+    AllParts,
+    SelectedPart,
 }
 
-const ALL: [(Icon, &str, &[u8]); 39] = [
+const ALL: [(Icon, &str, &[u8]); 41] = [
     (
         Icon::Basic,
         "basic",
@@ -271,6 +276,16 @@ const ALL: [(Icon, &str, &[u8]); 39] = [
         Icon::ServiceLog,
         "service-log",
         include_bytes!("../../../assets/icons/service-log.png"),
+    ),
+    (
+        Icon::AllParts,
+        "all-parts",
+        include_bytes!("../../../assets/icons/all-parts.png"),
+    ),
+    (
+        Icon::SelectedPart,
+        "selected-part",
+        include_bytes!("../../../assets/icons/selected-part.png"),
     ),
 ];
 

@@ -44,7 +44,7 @@ pub fn suggested(model: &str) -> String {
     format!("{stem}.cards.jsonl")
 }
 
-fn write(path: &Path, text: &str) -> AssetResult<()> {
+pub fn write(path: &Path, text: impl AsRef<[u8]>) -> AssetResult<()> {
     let failed = |e: std::io::Error| {
         AssetError::new(
             ErrorCode::Io,
@@ -79,10 +79,29 @@ pub fn export(input: &ExportInput, cancel: &ad_document::Cancellation) -> AssetR
 }
 
 /// Asks where to write the cards (the system asks before replacing a file).
-#[cfg(windows)]
 pub fn choose_path(
     window: &winit::window::Window,
     suggested: &str,
+) -> Result<Option<PathBuf>, String> {
+    choose_save(
+        window,
+        suggested,
+        "Карточки AD (*.jsonl)\0*.jsonl\0\0",
+        "Экспорт карточек (рядом будет .txt)",
+        "jsonl",
+    )
+}
+
+/// The system's «Save as» dialog: `filter` is the dialog's NUL-separated
+/// list, `extension` the one added when none is typed. The system asks
+/// before replacing a file.
+#[cfg(windows)]
+pub fn choose_save(
+    window: &winit::window::Window,
+    suggested: &str,
+    filter: &str,
+    title: &str,
+    extension: &str,
 ) -> Result<Option<PathBuf>, String> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
@@ -91,13 +110,9 @@ pub fn choose_path(
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return Err("Expected Win32 file-dialog owner".into());
     };
-    let filter: Vec<u16> = "Карточки AD (*.jsonl)\0*.jsonl\0\0"
-        .encode_utf16()
-        .collect();
-    let title: Vec<u16> = "Экспорт карточек (рядом будет .txt)\0"
-        .encode_utf16()
-        .collect();
-    let extension: Vec<u16> = "jsonl\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let extension: Vec<u16> = extension.encode_utf16().chain([0]).collect();
     let mut path = vec![0u16; 32768];
     for (slot, unit) in path.iter_mut().zip(suggested.encode_utf16().take(260)) {
         *slot = unit;
@@ -134,7 +149,13 @@ pub fn choose_path(
     Ok(Some(OsString::from_wide(&path[..end]).into()))
 }
 #[cfg(not(windows))]
-pub fn choose_path(_: &winit::window::Window, _: &str) -> Result<Option<PathBuf>, String> {
+pub fn choose_save(
+    _: &winit::window::Window,
+    _: &str,
+    _: &str,
+    _: &str,
+    _: &str,
+) -> Result<Option<PathBuf>, String> {
     Err("Native save dialog currently targets Windows".into())
 }
 

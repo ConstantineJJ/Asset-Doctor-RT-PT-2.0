@@ -1597,7 +1597,7 @@ impl ViewerUi {
                 if matches!(mode, Mode::Rig | Mode::Animation) && self.mode_params {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .show(ui, |ui| self.params_tab(ui, actions));
+                        .show(ui, |ui| self.params_tab(ui, asset, actions));
                 } else if matches!(mode, Mode::Rig | Mode::Animation) {
                     let part = if mode == Mode::Rig {
                         super::rig_ui::Part::Rig
@@ -1625,7 +1625,7 @@ impl ViewerUi {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match self.tab {
                             Tab::Health => self.health_tab(ui, asset, loading, actions),
-                            Tab::Params => self.params_tab(ui, actions),
+                            Tab::Params => self.params_tab(ui, asset, actions),
                             Tab::Info => self.info_tab(ui, asset),
                         });
                 }
@@ -1638,7 +1638,12 @@ impl ViewerUi {
     /// Basic: the colour of a finding shown on the model (ADR-0082) and how
     /// a second model opens; Rig: the skeleton and the joint gizmo;
     /// Animation: the first clip at opening and the root path.
-    fn params_tab(&mut self, ui: &mut egui::Ui, actions: &mut Actions) {
+    fn params_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        asset: Option<&PreparedAsset>,
+        actions: &mut Actions,
+    ) {
         let mode = self.mode();
         ui.strong(format!("Параметры · {}", mode.label()));
         ui.add_space(6.);
@@ -1672,7 +1677,12 @@ impl ViewerUi {
                 )
                 .hint("Линия, по которой корень скелета (или выбранный сустав) проходит за клип.");
             }
-            _ => self.basic_params(ui, actions),
+            _ => {
+                self.basic_params(ui, actions);
+                if let Some(asset) = asset {
+                    self.about_model(ui, asset);
+                }
+            }
         }
     }
 
@@ -1725,6 +1735,200 @@ impl ViewerUi {
         ui.weak(
             "Видна на светлых и тёмных материалах по-разному: выберите заметный для своих моделей.",
         );
+    }
+
+    /// Plan step 4 (owner 30.11): about the open model — the conclusion and
+    /// recommendations from the analysis, its PBR materials and its history.
+    fn about_model(&mut self, ui: &mut egui::Ui, asset: &PreparedAsset) {
+        use crate::model_info;
+        let document = asset.document();
+        ui.add_space(8.);
+        ui.separator();
+        Self::heading(ui, "О модели");
+        // Conclusion and recommendations.
+        match asset.diagnostics() {
+            Ok(report) if report.matches(document) => {
+                let level = self
+                    .scan
+                    .as_deref()
+                    .filter(|s| s.document == document.id() && s.revision == document.revision())
+                    .map(|s| s.level);
+                let c = model_info::conclusion(document, report, level);
+                #[cfg(test)]
+                {
+                    self.verdict = c.verdict.clone();
+                }
+                let verdict = RichText::new(&c.verdict).strong().size(15.);
+                ui.add(
+                    egui::Label::new(if c.warning {
+                        verdict.color(Color32::from_rgb(255, 190, 120))
+                    } else {
+                        verdict.color(crate::accent::pastel::MINT)
+                    })
+                    .wrap(),
+                );
+                ui.add_space(2.);
+                for line in &c.recommendations {
+                    ui.add(egui::Label::new(format!("— {line}")).wrap());
+                }
+            }
+            Ok(_) => {
+                ui.weak("Заключение появится после анализа этой правки.");
+            }
+            Err(error) => {
+                ui.colored_label(
+                    Color32::from_rgb(255, 190, 120),
+                    format!("Анализ не завершён: {}", error.message),
+                );
+            }
+        }
+        ui.add_space(6.);
+        // PBR materials (read from the file once per revision).
+        if self
+            .materials
+            .as_ref()
+            .is_none_or(|(tag, _)| *tag != document.tag())
+        {
+            self.materials = Some((document.tag(), model_info::materials(document)));
+        }
+        #[cfg(test)]
+        self.about.clear();
+        let materials = self
+            .materials
+            .as_ref()
+            .map_or(&[][..], |(_, m)| m.as_slice());
+        let icon = self.icons.image(Icon::ServiceLog, crate::flyout::MINI_ICON);
+        let shown = crate::flyout::show(
+            ui,
+            "materials",
+            &format!("Материалы PBR · {}", materials.len()),
+            crate::flyout::Side::Left,
+            icon,
+            |ui| {
+                if !materials.iter().any(model_info::Material::is_pbr) {
+                    ui.weak("PBR-данных нет: у материалов только базовые цвета.");
+                    ui.add_space(4.);
+                }
+                for (k, m) in materials.iter().enumerate() {
+                    if k > 0 {
+                        ui.separator();
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let c = m.base_color;
+                        let srgb = |v: f32| {
+                            let v = v.clamp(0., 1.);
+                            let v = if v <= 0.003_130_8 {
+                                v * 12.92
+                            } else {
+                                1.055 * v.powf(1. / 2.4) - 0.055
+                            };
+                            (v * 255.).round() as u8
+                        };
+                        let (swatch, _) =
+                            ui.allocate_exact_size(egui::vec2(18., 18.), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            swatch,
+                            3.,
+                            Color32::from_rgb(srgb(c[0]), srgb(c[1]), srgb(c[2])),
+                        );
+                        ui.strong(&m.name);
+                        ui.weak(format!(
+                            "{} · деталей {}",
+                            m.index.map_or("материала нет".into(), |i| format!(
+                                "glTF materials[{i}]"
+                            )),
+                            m.primitives.len()
+                        ));
+                    });
+                    let c = m.base_color;
+                    ui.label(format!(
+                        "Базовый цвет ({:.2}, {:.2}, {:.2}) · альфа {:.2} · металл {:.2} · шероховатость {:.2}",
+                        c[0], c[1], c[2], c[3], m.metallic, m.roughness
+                    ));
+                    if m.textures.is_empty() {
+                        ui.weak("Текстур нет.");
+                    } else {
+                        ui.label(format!(
+                            "Текстуры: {}",
+                            m.textures
+                                .iter()
+                                .map(|(slot, w, h)| format!("{slot} {w}×{h}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    let mut extra = Vec::new();
+                    if m.textures.iter().any(|t| t.0 == "нормали") {
+                        extra.push(format!("сила нормалей {:.2}", m.normal_scale));
+                    }
+                    if m.textures.iter().any(|t| t.0 == "затенение (AO)") {
+                        extra.push(format!("сила AO {:.2}", m.occlusion));
+                    }
+                    if m.emissive != [0.; 3] {
+                        let e = m.emissive;
+                        extra.push(format!("излучение ({:.2}, {:.2}, {:.2})", e[0], e[1], e[2]));
+                    }
+                    extra.push(format!("прозрачность {}", m.alpha));
+                    extra.push(
+                        if m.double_sided {
+                            "двусторонний"
+                        } else {
+                            "односторонний"
+                        }
+                        .into(),
+                    );
+                    ui.weak(extra.join(" · "));
+                    if !m.extensions.is_empty() {
+                        ui.weak(format!("Расширения: {}", m.extensions.join(", ")));
+                    }
+                    ui.weak(format!(
+                        "Детали AD: {}",
+                        m.primitives
+                            .iter()
+                            .map(|p| format!("#{p}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            },
+        );
+        #[cfg(test)]
+        self.about.push((shown.header.rect, shown.section));
+        let _ = shown;
+        // History of this model (from the repair history file).
+        let (title, lines) = match &self.model_history {
+            Ok(lines) => (format!("История модели · {}", lines.len()), Some(lines)),
+            Err(_) => ("История модели".to_owned(), None),
+        };
+        let icon = self.icons.image(Icon::ServiceLog, crate::flyout::MINI_ICON);
+        let error = self.model_history.as_ref().err().cloned();
+        let shown = crate::flyout::show(
+            ui,
+            "model_history",
+            &title,
+            crate::flyout::Side::Left,
+            icon,
+            |ui| match (lines, error) {
+                (Some(lines), _) if lines.is_empty() => {
+                    ui.weak("Правок и сохранений этой модели ещё не было.");
+                }
+                (Some(lines), _) => {
+                    ui.weak(
+                        "Новые сверху; все модели — «Здоровье» → «Ремонт» → «История ремонта…».",
+                    );
+                    for line in lines {
+                        ui.add(egui::Label::new(line).wrap());
+                    }
+                }
+                (None, Some(error)) => {
+                    ui.colored_label(Color32::from_rgb(255, 190, 120), error);
+                }
+                (None, None) => {}
+            },
+        );
+        #[cfg(test)]
+        self.about.push((shown.header.rect, shown.section));
+        let _ = shown;
     }
 
     /// Owner 14.12: the repair queue lives in «Ремонт» (it was a window):
@@ -1810,6 +2014,9 @@ impl ViewerUi {
         let mut buttons = Vec::new();
         let preview = match self.health_page {
             HealthPage::Analysis => {
+                self.parts.selected = asset.and_then(|a| {
+                    crate::diagnostic_ui::selected_parts(a.document(), &self.tree.all_selected())
+                });
                 let preview = crate::diagnostic_ui::analysis(
                     ui,
                     asset,
@@ -1822,7 +2029,10 @@ impl ViewerUi {
                     self.scanning,
                     &mut actions.scan,
                     &mut self.preview_anchor,
+                    &mut self.parts,
+                    &mut self.picture,
                 );
+                actions.save_picture |= std::mem::take(&mut self.picture.save);
                 // ADR-0078: the cards as files for a person or an agent.
                 let ready = asset.is_some_and(|a| {
                     a.diagnostics()

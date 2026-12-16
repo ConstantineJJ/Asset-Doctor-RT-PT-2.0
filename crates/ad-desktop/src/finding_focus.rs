@@ -241,7 +241,7 @@ pub fn build_on(
     Ok(focus)
 }
 
-trait CheckEvery {
+pub trait CheckEvery {
     fn check_every(&self, n: u32) -> AssetResult<()>;
 }
 impl CheckEvery for Cancellation {

@@ -34,6 +34,7 @@ mod lamp;
 mod log;
 mod measure;
 mod model_gizmo;
+mod model_info;
 mod native;
 mod picking;
 mod queue;
@@ -44,6 +45,7 @@ mod saving;
 mod scan;
 mod skybox;
 mod skybox_library;
+mod snapshot;
 mod ui_model;
 mod updates;
 mod viewer_ui;
@@ -368,8 +370,18 @@ struct App {
     exports: card_export::Exports,
     exporting: bool,
     /// ADR-0078 smoke: 0 off, 1 export when the report is ready, 2 waiting,
-    /// 3 done.
+    /// 3 the first finding's picture is being drawn, 4 done.
     smoke_cards: u8,
+    /// Plan step 4: pictures of findings drawn without a window, and the
+    /// one asked last (finding, revision, colour).
+    pictures: snapshot::Pictures,
+    picture_asked: Option<(scan::FindingKey, u64, [u8; 3])>,
+    /// The picture shown on the card back (kept for «Сохранить снимок…»).
+    picture_last: Option<snapshot::Picture>,
+    /// Plan step 4: records appended this run, and the model revision and
+    /// count the model's history in «Параметры» was read for.
+    history_appended: u64,
+    model_history_for: Option<(ad_document::DocumentTag, u64)>,
     autosave_folder: Option<PathBuf>,
     autosaved: Option<ad_document::DocumentStamp>,
     autosave_seen: Option<(ad_document::DocumentTag, Instant)>,
@@ -562,7 +574,7 @@ impl App {
                     || (self.smoke_edit && !self.edit_smoke_done)
                     || (self.smoke_queue && !self.queue_smoke_done)
                     || matches!(self.smoke_scan, 1 | 2)
-                    || matches!(self.smoke_cards, 1 | 2)
+                    || matches!(self.smoke_cards, 1..=3)
                     || !matches!(self.smoke_guard, 0 | 3)
                     || mesh_frames < 15
                     || (pbr_required && pbr_frames < 15)
@@ -3208,10 +3220,13 @@ impl App {
         };
         record.session = history.session;
         match history.append(&record) {
-            Ok(()) => eprintln!(
-                "history_append action={} rule={} ok=true",
-                record.action, record.rule
-            ),
+            Ok(()) => {
+                self.history_appended += 1;
+                eprintln!(
+                    "history_append action={} rule={} ok=true",
+                    record.action, record.rule
+                );
+            }
             Err(error) => {
                 eprintln!("history_append action={} ok=false", record.action);
                 self.ui.set_status(error, true);
@@ -5089,6 +5104,16 @@ impl App {
                     );
                     if self.smoke_cards == 2 {
                         self.smoke_cards = 3;
+                        // Then the first finding's picture, the way an open
+                        // card back asks for it.
+                        self.ui.picture.want = self.current.as_ref().and_then(|a| {
+                            a.diagnostics()
+                                .as_ref()
+                                .ok()
+                                .and_then(|r| r.findings.first())
+                                .map(scan::FindingKey::of)
+                        });
+                        self.advance_picture();
                         let lines = std::fs::read_to_string(&exported.jsonl)
                             .map(|t| t.lines().count())
                             .unwrap_or(0);
@@ -5106,7 +5131,7 @@ impl App {
                     self.ui
                         .set_status(format!("Карточки не записаны: {}", error.message), true);
                     if self.smoke_cards == 2 {
-                        self.smoke_cards = 3;
+                        self.smoke_cards = 4;
                     }
                 }
             }
@@ -5124,6 +5149,154 @@ impl App {
             self.start_card_export(path);
         }
         self.ui.exporting = self.exporting;
+    }
+    /// Plan step 4: the open model's own history for «Параметры», read again
+    /// after an edit or a new record.
+    fn refresh_model_history(&mut self) {
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        let key = (asset.document().tag(), self.history_appended);
+        if self.model_history_for == Some(key) {
+            return;
+        }
+        self.model_history_for = Some(key);
+        let name = asset.document().name();
+        self.ui.model_history = match self.history.as_ref() {
+            None => Err("История ремонта отключена в этом запуске".into()),
+            Some(history) => history.load().map(|(records, _)| {
+                records
+                    .iter()
+                    .rev()
+                    .filter(|r| r.model == name)
+                    .map(model_info::history_line)
+                    .collect()
+            }),
+        };
+    }
+    /// Plan step 4: writes the picture on the open card back as PNG.
+    fn save_picture(&mut self) {
+        let (Some(asset), Some(window), Some(picture)) = (
+            self.current.as_ref(),
+            self.window.as_ref(),
+            self.picture_last.as_ref(),
+        ) else {
+            return;
+        };
+        if picture.revision != asset.document().revision() {
+            self.ui
+                .set_status("Снимок устарел: модель изменилась", true);
+            return;
+        }
+        let name = asset.document().name();
+        let stem = name
+            .strip_suffix(".glb")
+            .or_else(|| name.strip_suffix(".GLB"))
+            .unwrap_or(name);
+        let rule = diagnostic_ui::card_code(picture.key.code);
+        let suggested = format!("{stem}-{rule}-AD{}.png", picture.key.mesh.0);
+        let path = match card_export::choose_save(
+            window,
+            &suggested,
+            "Снимок PNG (*.png)\0*.png\0\0",
+            "Сохранить снимок находки",
+            "png",
+        ) {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(error) => {
+                native::show_error(&error);
+                return;
+            }
+        };
+        let written = snapshot::png(&picture.shot)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| card_export::write(&path, bytes).map_err(|e| e.message));
+        match written {
+            Ok(()) => {
+                eprintln!("picture_saved {}", path.display());
+                self.ui
+                    .set_status(format!("Снимок записан: {}", path.display()), false);
+            }
+            Err(error) => self
+                .ui
+                .set_status(format!("Снимок не записан: {error}"), true),
+        }
+    }
+    /// Plan step 4: draws the picture an open card back asks for, in the
+    /// background, and hands the finished one to the UI.
+    fn advance_picture(&mut self) {
+        if let Some(done) = self.pictures.poll()
+            && done.ticket == self.pictures.ticket()
+        {
+            match done.result {
+                Ok(picture) => {
+                    eprintln!(
+                        "picture_done width={} height={} model={} highlighted={} ms={}",
+                        picture.shot.width,
+                        picture.shot.height,
+                        picture.shot.model,
+                        picture.shot.highlighted,
+                        picture.millis
+                    );
+                    if self.smoke_cards == 3 {
+                        self.smoke_cards = 4;
+                        eprintln!(
+                            "picture_smoke width={} height={} model={} highlighted={}",
+                            picture.shot.width,
+                            picture.shot.height,
+                            picture.shot.model,
+                            picture.shot.highlighted
+                        );
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [picture.shot.width as usize, picture.shot.height as usize],
+                        &picture.shot.rgba,
+                    );
+                    let texture = self.ui.context.load_texture(
+                        "card_picture",
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.ui.picture.shown = Some((picture.key, picture.revision, texture));
+                    self.picture_last = Some(picture);
+                }
+                Err(error) => {
+                    eprintln!("picture_failed {}", error.message);
+                    if self.smoke_cards == 3 {
+                        self.smoke_cards = 4;
+                    }
+                }
+            }
+        }
+        let Some(key) = self.ui.picture.want else {
+            return;
+        };
+        let Some(asset) = self.current.as_ref() else {
+            return;
+        };
+        let revision = asset.document().revision();
+        let color = self.ui.focus_color;
+        if self.picture_asked == Some((key, revision, color)) {
+            return;
+        }
+        let finding = match asset.diagnostics() {
+            Ok(report) if report.matches(asset.document()) => {
+                key.find(report).map(|(_, f)| f.clone())
+            }
+            _ => None,
+        };
+        let Some(finding) = finding else {
+            return;
+        };
+        self.picture_asked = Some((key, revision, color));
+        self.pictures.request(snapshot::PictureInput {
+            session: asset.session.clone(),
+            scene: asset.snapshot().clone(),
+            finding,
+            key,
+            color,
+        });
     }
     /// ADR-0083: the current model's scan — a finished deeper scan of this
     /// revision, else Fast from its report; a stale running scan is dropped.
@@ -6672,6 +6845,9 @@ impl App {
         if let Some(level) = actions.scan {
             self.start_scan(level);
         }
+        if actions.save_picture {
+            self.save_picture();
+        }
         if actions.export_cards {
             self.choose_card_export();
         }
@@ -6778,6 +6954,8 @@ impl App {
         // also while an import or an edit runs.
         self.advance_scan();
         self.advance_card_export();
+        self.advance_picture();
+        self.refresh_model_history();
         // ADR-0075: clips play only in the Animation mode (Compare keeps
         // its own clip controls, ADR-0068).
         self.playback.rest_only = matches!(
@@ -7075,7 +7253,7 @@ impl App {
                         && !self.smoke_crash
                         && self.restored_from.is_none()
                         && !matches!(self.smoke_scan, 1 | 2)
-                        && !matches!(self.smoke_cards, 1 | 2)
+                        && !matches!(self.smoke_cards, 1..=3)
                         && self.recovering.is_none() =>
                 {
                     native::request_close(window)?;
@@ -8160,6 +8338,11 @@ fn run() -> GpuResult<()> {
         exports: card_export::new_exports(),
         exporting: false,
         smoke_cards: u8::from(smoke_cards),
+        pictures: snapshot::new_pictures(),
+        picture_asked: None,
+        picture_last: None,
+        history_appended: 0,
+        model_history_for: None,
         autosave_folder,
         autosaved: None,
         autosave_seen: None,
